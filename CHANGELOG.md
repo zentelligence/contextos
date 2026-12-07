@@ -8,6 +8,14 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 
 ## [Unreleased]
 
+### Security
+
+- Update `rustix` from 1.1.5 to 1.1.6 for RUSTSEC-2026-0486, in which its extended-attribute functions marked bytes as initialised that the system call had not written.
+
+### Changed
+
+- Update the MCP SDK, `rmcp`, from 3.9.0 to 3.10.0. The server negotiates the same protocol revisions as before: 2026-07-28, and the legacy `initialize` revisions back to 2024-11-05. The release fixes how a tool schema with `dependentRequired` or `dependencies` is checked for `x-mcp-header` annotations; no tool here uses them.
+
 ## [0.24.0] - 2026-11-13
 
 ### Security

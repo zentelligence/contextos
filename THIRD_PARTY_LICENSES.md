@@ -1341,7 +1341,7 @@ Used by:
 Used by:
 
 - linux-raw-sys 0.12.1
-- rustix 1.1.5
+- rustix 1.1.6
 
 ```text
 
@@ -7497,7 +7497,7 @@ Used by:
 - regex-automata 0.4.18
 - regex-syntax 0.8.11
 - regex 1.13.1
-- rustix 1.1.5
+- rustix 1.1.6
 - rustls-native-certs 0.8.5
 - rustls 0.23.46
 - scopeguard 1.2.0
@@ -9345,8 +9345,8 @@ Used by:
 - ref-cast 1.0.27
 - rhai 1.27.0
 - rhai_codegen 3.3.0
-- rmcp-macros 3.9.0
-- rmcp 3.9.0
+- rmcp-macros 3.10.0
+- rmcp 3.10.0
 - rustc-hash 2.1.3
 - rustversion 1.0.23
 - ryu-js 1.0.3
