@@ -111,3 +111,42 @@ fn a_fixed_time_the_clock_repeats_runs_once_at_its_first_occurrence() -> Result<
     assert_eq!(after_first, Some(datetime!(2027-04-05 02:30 +10:00)));
     Ok(())
 }
+
+#[test]
+fn a_weekday_or_month_name_outside_its_own_field_is_rejected() {
+    // Each of these once parsed as the number the name stands for, and ran on a schedule nobody wrote.
+    for expression in ["0 0 * * jan", "0 0 * mon *", "mon * * * *"] {
+        assert!(
+            matches!(
+                CronSchedule::parse(expression),
+                Err(CronScheduleError::InvalidPattern { .. })
+            ),
+            "{expression} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn a_bare_last_in_the_day_of_week_field_is_rejected() {
+    // `L` in day-of-week must follow a weekday (`5L`, the last Friday); alone it named no day and was dropped.
+    for expression in ["0 0 * * L", "0 0 * * 1,L"] {
+        assert!(
+            matches!(
+                CronSchedule::parse(expression),
+                Err(CronScheduleError::InvalidPattern { .. })
+            ),
+            "{expression} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn a_sunday_to_sunday_range_fires_on_sundays_only() -> Result<(), String> {
+    // Tuesday 2026-09-08; the next Sunday is 2026-09-13.
+    let schedule = CronSchedule::parse("0 0 * * SUN-SUN").map_err(|error| error.to_string())?;
+    let Some(next) = schedule.next_fire_after(datetime!(2026-09-08 00:00:00 UTC), &OperatorTimeZone::utc()) else {
+        return Err("expected a next occurrence".to_owned());
+    };
+    assert_eq!(next, datetime!(2026-09-13 00:00:00 UTC));
+    Ok(())
+}

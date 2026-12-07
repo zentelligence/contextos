@@ -405,11 +405,12 @@ impl McpClient {
         self.pid
     }
 
-    /// A generic liveness probe: `tools/list` is a capability every MCP
-    /// server supports (unlike a ContextOS-specific tool such as
-    /// `vault_info`, which a third-party `[[mcp_server]]` entry has no
-    /// obligation to expose), so it is the cheapest transport-agnostic way
-    /// to tell a session that is still genuinely responding from one whose
+    /// A generic liveness probe: `tools/list` is a method any MCP server
+    /// answers, with its tools or, when it offers none, with a refusal
+    /// (unlike a ContextOS-specific tool such as `vault_info`, which a
+    /// third-party `[[mcp_server]]` entry has no obligation to expose). Either
+    /// answer proves the session is still responding, so it is the cheapest
+    /// transport-agnostic way to tell such a session from one whose
     /// underlying process or connection has died since the initial
     /// handshake. Used by the `/server/settings/` MCP servers pane to show each
     /// configured entry's live status rather than only its static
@@ -427,6 +428,10 @@ impl McpClient {
     /// (no `cursor` follow-up): a status-bar tool count is a coarse
     /// operator-facing figure, not a total a paginating server's tool
     /// catalogue must be exhaustively walked to report.
+    ///
+    /// Tools are an optional capability, and a server that offers none
+    /// refuses `tools/list`. A refusal is still an answer, so such a server is
+    /// reachable with no tools; only a transport failure is unreachable.
     #[must_use]
     pub async fn status(&self) -> ClientStatus {
         let _call = self.calls.read().await;
@@ -435,8 +440,8 @@ impl McpClient {
                 reachable: true,
                 tool_count: result.tools.len(),
             },
-            Err(_source) => ClientStatus {
-                reachable: false,
+            Err(source) => ClientStatus {
+                reachable: matches!(classify_call_failure(&self.name, source), McpCallError::Refused { .. }),
                 tool_count: 0,
             },
         }

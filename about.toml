@@ -8,6 +8,7 @@ accepted = [
     "Apache-2.0 WITH LLVM-exception",
     "MIT",
     "BSD-3-Clause",
+    "BSD-2-Clause",
     "ISC",
     "Zlib",
     "Unicode-3.0",
@@ -35,19 +36,3 @@ ignore-build-dependencies = true
 
 # The workspace's own crates are covered by LICENSE and NOTICE.
 private = { ignore = true }
-
-# ring declares no SPDX expression and its source files carry per-file headers, so cargo-about would
-# otherwise attribute whole source files as licence texts. Pin attribution to its two licence files;
-# the checksums force a review whenever an upgrade changes either of them.
-[ring.clarify]
-license = "Apache-2.0 AND ISC"
-
-[[ring.clarify.files]]
-path = "LICENSE-BoringSSL"
-license = "Apache-2.0"
-checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d"
-
-[[ring.clarify.files]]
-path = "LICENSE-other-bits"
-license = "ISC"
-checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"

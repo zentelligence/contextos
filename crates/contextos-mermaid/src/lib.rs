@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-use merman_core::{Engine, Error as MermanError, MermaidConfig, ParseOptions, ParsedDiagram};
-use merman_render::svg::{SvgRenderOptions, render_layouted_svg};
-use merman_render::{Error as RenderError, LayoutOptions, layout_parsed};
+use merman_core::{Engine, Error as MermanError, MermaidConfig, ParseOptions, ParsedDiagramRender};
+use merman_render::environment::RenderEnvironment;
+use merman_render::svg::{SvgDebugOptions, SvgPipeline, SvgRenderOptions};
+use merman_render::{Error as RenderError, LayoutOptions, family};
 use serde_json::json;
 
 /// One actionable Mermaid diagnostic, returned by [`ParsesMermaid::validate`]
@@ -84,11 +85,15 @@ impl MermanParser {
         }))
     }
 
-    fn parse(&self, source: &str) -> Result<ParsedDiagram, Vec<MermaidDiagnostic>> {
+    /// Parses `source` into the model the renderer lays out, so `validate` accepts exactly what `render` can parse.
+    fn parse(&self, source: &str) -> Result<ParsedDiagramRender, Vec<MermaidDiagnostic>> {
         if let Some(diagnostic) = oversized_source_diagnostic(source) {
             return Err(vec![diagnostic]);
         }
-        match self.engine.parse_diagram_sync(source, ParseOptions::strict()) {
+        match self
+            .engine
+            .parse_diagram_for_render_model_sync(source, ParseOptions::strict())
+        {
             Ok(Some(diagram)) => Ok(diagram),
             Ok(None) => Err(vec![no_diagram_diagnostic()]),
             Err(error) => Err(vec![MermaidDiagnostic::from(error)]),
@@ -99,7 +104,8 @@ impl MermanParser {
 /// Diagram source larger than this is rejected before parsing or layout even
 /// begins (the brief's "must not allocate or lay out past a configured size
 /// cap" rule; unbounded diagrams are a CPU/memory `DoS` shape). Matches
-/// `merman_render::RenderResourceLimits::interactive`'s own `max_source_bytes`
+/// the `max_source_bytes` of `merman_render::RenderResourcePolicy::interactive`, the policy
+/// `RenderEnvironment::deterministic` renders under,
 /// so `validate` and `render` reject the same inputs at the same boundary,
 /// rather than `render` alone catching it after an unbounded parse.
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -132,15 +138,20 @@ impl ParsesMermaid for MermanParser {
 impl RendersMermaid for MermanParser {
     fn render(&self, source: &str) -> Result<Vec<u8>, Vec<MermaidDiagnostic>> {
         let parsed = self.parse(source)?;
-        let layout_options = LayoutOptions::default();
-        let layouted = layout_parsed(&parsed, &layout_options).map_err(|error| vec![MermaidDiagnostic::from(error)])?;
-        let svg = render_layouted_svg(
-            &layouted,
-            layout_options.text_measurer.as_ref(),
-            &SvgRenderOptions::default(),
-        )
-        .map_err(|error| vec![MermaidDiagnostic::from(error)])?;
-        Ok(svg.into_bytes())
+        // Fixed clock, time zone, and seed, so the same source always renders the same bytes.
+        let session = RenderEnvironment::deterministic()
+            .begin_session()
+            .map_err(|error| vec![MermaidDiagnostic::from(MermanError::from(error))])?;
+        let rendered = family::prepare(parsed, &LayoutOptions::headless_svg_defaults(), session)
+            .and_then(|artifact| artifact.render_svg(&SvgRenderOptions::default(), &SvgDebugOptions::default()))
+            // `htmlLabels: false` does not reach every diagram type: a mindmap writes each label as HTML in a
+            // `<foreignObject>` whatever the configuration says. The resvg-safe pipeline rewrites every HTML label
+            // as native SVG text, strips any `<foreignObject>` left, and sanitises styles and links, for every
+            // diagram type.
+            .and_then(|rendered| rendered.finalize_resvg(&SvgPipeline::resvg_safe()))
+            .map_err(|error| vec![MermaidDiagnostic::from(error)])?;
+        let (svg, _family, _metadata, _session) = rendered.into_parts();
+        Ok(svg.into_string().into_bytes())
     }
 }
 
@@ -166,9 +177,15 @@ impl From<MermanError> for MermaidDiagnostic {
                 path: diagram_type.clone(),
                 message: error.to_string(),
             },
+            MermanError::OperationCancelled(_) | MermanError::RuntimePolicy(_) => Self {
+                code: "mermaid/render".to_owned(),
+                path: String::new(),
+                message: error.to_string(),
+            },
             MermanError::MalformedFrontMatter
             | MermanError::InvalidDirectiveJson { .. }
             | MermanError::InvalidFrontMatterYaml { .. }
+            | MermanError::ThemeColor(_)
             | MermanError::DetectType(_) => Self {
                 code: "mermaid/preprocess".to_owned(),
                 path: String::new(),
@@ -181,11 +198,14 @@ impl From<MermanError> for MermaidDiagnostic {
 impl From<RenderError> for MermaidDiagnostic {
     fn from(error: RenderError) -> Self {
         let code = match &error {
-            RenderError::UnsupportedDiagram { .. } => "mermaid/unsupported-diagram",
-            RenderError::ResourceLimitExceeded(_) => "mermaid/resource-limit",
-            RenderError::InvalidModel { .. } | RenderError::SvgPostprocess { .. } | RenderError::Json(_) => {
-                "mermaid/render"
+            RenderError::UnsupportedDiagram { .. } | RenderError::MissingCapability { .. } => {
+                "mermaid/unsupported-diagram"
             }
+            RenderError::ResourceLimitExceeded(_) | RenderError::OperationResourceTerminal(_) => {
+                "mermaid/resource-limit"
+            }
+            // The enum is non-exhaustive: any failure merman adds later still reports as a render failure.
+            _ => "mermaid/render",
         };
         Self {
             code: code.to_owned(),

@@ -123,6 +123,30 @@ async fn in_process_session(name: &str) -> Result<McpClient, Box<dyn std::error:
 }
 
 #[tokio::test]
+async fn a_server_that_offers_no_tools_reads_as_reachable_with_none() -> Result<(), Box<dyn std::error::Error>> {
+    // Tools are an optional capability: a server without them refuses `tools/list`, and that refusal is an answer.
+    let client = in_process_session("no-tools").await?;
+
+    assert_eq!(
+        client.status().await,
+        ClientStatus {
+            reachable: true,
+            tool_count: 0
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_session_reads_as_unreachable() -> Result<(), Box<dyn std::error::Error>> {
+    let client = in_process_session("closed").await?;
+    client.close().await;
+
+    assert!(!client.status().await.reachable);
+    Ok(())
+}
+
+#[tokio::test]
 async fn closing_a_shared_session_closes_it_for_every_owner() -> Result<(), Box<dyn std::error::Error>> {
     let client = Arc::new(in_process_session("test").await?);
     let other_owner = Arc::clone(&client);

@@ -75,8 +75,16 @@ pub struct SystemProcessDetector;
 
 impl DetectsRunningProcesses for SystemProcessDetector {
     fn is_running(&self, name_needle: &str) -> bool {
+        // sysinfo refuses only on a platform it cannot list processes on, where earlier releases listed none.
+        // That is still the answer, since nothing else can be said there; the warning says the check did not run.
         let mut system =
-            System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()));
+            match System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing())) {
+                Ok(system) => system,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot list running processes; assuming the host is not running");
+                    return false;
+                }
+            };
         system.refresh_processes(ProcessesToUpdate::All, true);
         let needle = name_needle.to_ascii_lowercase();
         system

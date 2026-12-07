@@ -11,10 +11,21 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 ### Security
 
 - Update `rustix` from 1.1.5 to 1.1.6 for RUSTSEC-2026-0486, in which its extended-attribute functions marked bytes as initialised that the system call had not written.
+- `mermaid_render` no longer returns HTML inside a mindmap. A mindmap wrote each label as HTML in a `<foreignObject>` whatever `htmlLabels` said, so its SVG could carry embedded HTML the hardened configuration is there to keep out. Every diagram is now finished through the renderer's resvg-safe pipeline, which writes every HTML label as SVG text, strips any `<foreignObject>` left, and sanitises styles and links.
+- `chrono`, flagged unmaintained by RUSTSEC-2026-0543, is no longer built: `rmcp` 3.12 makes it optional, and the cron parser never needed it.
 
 ### Changed
 
-- Update the MCP SDK, `rmcp`, from 3.9.0 to 3.10.0. The server negotiates the same protocol revisions as before: 2026-07-28, and the legacy `initialize` revisions back to 2024-11-05. The release fixes how a tool schema with `dependentRequired` or `dependencies` is checked for `x-mcp-header` annotations; no tool here uses them.
+- Update the MCP SDK, `rmcp`, from 3.9.0 to 3.12.1. The server negotiates the same protocol revisions as before: 2026-07-28, and the legacy `initialize` revisions back to 2024-11-05. A server built on it refuses a method for a capability it does not offer, such as `tools/list` from a server with no tools.
+- Update the Mermaid renderer, `merman`, from 0.8.0-alpha.3 to 0.8.0. A flowchart now takes Mermaid 12.1's look: the "Recursive Variable" font (falling back to Arial), a 14 px size, and darker text. Every diagram type stays available.
+- Update the cron parser, `croner`, from 4 to 5. A schedule that names a weekday or month outside its own field (`0 0 * * jan`, which ran on Mondays) or has a bare `L` in the day-of-week field (`0 0 * * L`, which never ran) is now refused, so a saved job using one fails validation until its schedule is corrected. `SUN-SUN` now means Sundays only, not every day.
+- Update the local embedding runtime, `fastembed`, from 5.17 to 7.8, with ONNX Runtime's `ort` from 2.0.0-rc.13 to rc.15. The tokeniser keeps the same regular-expression engine, so existing vector indexes stay valid and need no rebuild.
+- Update `rusqlite` from 0.42.0 to 0.43.0 (the bundled SQLite stays 3.54.1), `jiff` from 0.2 to 1.1, `sysinfo` from 0.39 to 0.40, `tower-http` from 0.6 to 0.7, `jsonschema` from 0.60 to 0.64, `process-wrap` from 10 to 11, `fjall` from 3.1.8 to 3.1.13, `sse-stream` from 0.2.4 to 0.2.6, and `trash` from 5.2.9 to 5.4.0, plus every compatible update in the lock file.
+
+### Fixed
+
+- The web interface showed an MCP server that offers no tools as not responding. Its status check asks for the server's tools, and a server without them refuses the request; a refusal is now read as an answer, so the server shows as connected with no tools, and only a connection that fails reads as not responding.
+- Building on Linux and the BSDs with `trash` 5.3 or later, which compiles no platform backend unless one is chosen: `contextos-fs` now chooses its freedesktop backend there.
 
 ## [0.24.0] - 2026-11-13
 
