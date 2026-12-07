@@ -8,6 +8,8 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-08
+
 ### Security
 
 - Update `rustix` from 1.1.5 to 1.1.6 for RUSTSEC-2026-0486, in which its extended-attribute functions marked bytes as initialised that the system call had not written.
