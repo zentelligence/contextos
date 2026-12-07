@@ -47,8 +47,9 @@ impl StdioTransport {
         #[cfg(windows)]
         {
             command
+                // `CreationFlags` takes the raw flag bits; the constant names them.
                 .wrap(process_wrap::tokio::CreationFlags(
-                    windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+                    windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP.0,
                 ))
                 .wrap(process_wrap::tokio::JobObject);
         }
