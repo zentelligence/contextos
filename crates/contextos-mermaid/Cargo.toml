@@ -10,7 +10,8 @@ publish.workspace = true
 
 [dependencies]
 merman-core.workspace = true
-merman-render.workspace = true
+# Every diagram type, and the cytoscape layout mindmaps use. 0.8.0 compiles in no diagram type by default.
+merman-render = { workspace = true, features = ["all-diagrams", "layout-cytoscape"] }
 serde_json.workspace = true
 
 [lints]

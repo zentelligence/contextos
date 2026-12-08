@@ -35,6 +35,7 @@ fn structured(
 
 const VALID_FLOWCHART: &str = include_str!("../../../fixtures/obsidian-formats/mermaid/valid-flowchart.mmd");
 const INVALID_FLOWCHART: &str = include_str!("../../../fixtures/obsidian-formats/mermaid/invalid-flowchart.mmd");
+const VALID_MINDMAP: &str = include_str!("../../../fixtures/obsidian-formats/mermaid/valid-mindmap.mmd");
 
 #[tokio::test]
 async fn catalogue_advertises_mermaid_tools_with_object_schemas() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
@@ -214,31 +215,35 @@ async fn render_returns_an_embedded_svg_resource_free_of_foreign_object_and_scri
     let vault = tempfile::Builder::new().prefix("vault").tempdir()?;
     let server = ContextOsServer::try_from(support::scoped_config(vec![vault.path().to_path_buf()])?)?;
 
-    let result = call_tool(
-        server,
-        "mermaid_render",
-        serde_json::from_value(json!({"source": VALID_FLOWCHART}))?,
-    )
-    .await?;
+    // A mindmap writes its labels as HTML whatever `htmlLabels` says, so it proves the output is cleaned for
+    // every diagram type, not only those that honour the configuration.
+    for source in [VALID_FLOWCHART, VALID_MINDMAP] {
+        let result = call_tool(
+            server.clone(),
+            "mermaid_render",
+            serde_json::from_value(json!({"source": source}))?,
+        )
+        .await?;
 
-    assert_eq!(result.is_error, Some(false));
-    let resource = result
-        .content
-        .first()
-        .and_then(rmcp::model::ContentBlock::as_resource)
-        .ok_or_else(|| std::io::Error::other("render did not return an embedded resource"))?;
-    let (mime_type, svg) = match &resource.resource {
-        rmcp::model::ResourceContents::TextResourceContents { mime_type, text, .. } => {
-            (mime_type.clone(), text.clone())
-        }
-        _ => {
-            return Err(std::io::Error::other("render returned a blob, not text SVG").into());
-        }
-    };
-    assert_eq!(mime_type.as_deref(), Some("image/svg+xml"));
-    assert!(svg.trim_start().starts_with("<svg"), "{svg}");
-    assert!(!svg.contains("<foreignObject"), "{svg}");
-    assert!(!svg.contains("<script"), "{svg}");
+        assert_eq!(result.is_error, Some(false), "{source}");
+        let resource = result
+            .content
+            .first()
+            .and_then(rmcp::model::ContentBlock::as_resource)
+            .ok_or_else(|| std::io::Error::other("render did not return an embedded resource"))?;
+        let (mime_type, svg) = match &resource.resource {
+            rmcp::model::ResourceContents::TextResourceContents { mime_type, text, .. } => {
+                (mime_type.clone(), text.clone())
+            }
+            _ => {
+                return Err(std::io::Error::other("render returned a blob, not text SVG").into());
+            }
+        };
+        assert_eq!(mime_type.as_deref(), Some("image/svg+xml"));
+        assert!(svg.trim_start().starts_with("<svg"), "{svg}");
+        assert!(!svg.contains("<foreignObject"), "{svg}");
+        assert!(!svg.contains("<script"), "{svg}");
+    }
     Ok(())
 }
 

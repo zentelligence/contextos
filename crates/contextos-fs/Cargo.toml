@@ -27,6 +27,9 @@ walkdir.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+trash = { workspace = true, features = ["freedesktop"] }
+
 [target.'cfg(windows)'.dependencies]
 trash = { workspace = true, features = ["coinit_apartmentthreaded"] }
 

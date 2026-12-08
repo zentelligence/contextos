@@ -154,10 +154,10 @@ time = { workspace = true, features = ["formatting", "parsing", "macros"] }
 
 # Already used by rmcp; retain group ownership so timeout escalation also kills
 # launcher descendants (for example, uvx's Python server).
-process-wrap = { version = "10.0.1", default-features = false, features = ["tokio1", "process-group", "kill-on-drop", "job-object", "creation-flags"] }
+process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop", "job-object", "creation-flags"] }
 
-# The process creation flag type process-wrap's `CreationFlags` holds, so a child is started in its own process group
-# by name rather than by a bare number. The same version process-wrap uses, so no second copy is built.
+# Names the process creation flag whose bits process-wrap's `CreationFlags` takes, so a child is started in its own
+# process group by name rather than by a bare number. The same version process-wrap uses, so no second copy is built.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Threading"] }
 
