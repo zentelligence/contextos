@@ -37,3 +37,4 @@ licences-check:
 ci: fmt clippy test performance audit licences-check plugin-skill
     shellcheck .claude/scripts/*.sh .claude/hooks/*.sh
     bash .claude/scripts/check-markdown-links-test.sh
+    bash .claude/scripts/check-glibc-floor-test.sh

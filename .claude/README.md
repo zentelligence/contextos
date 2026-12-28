@@ -28,7 +28,8 @@ anything to them.
 │   ├── markdown-check.sh
 │   ├── no-commit-attribution.sh
 │   ├── no-tracking-ids.sh
-│   └── rustfmt-check.sh
+│   ├── rustfmt-check.sh
+│   └── target-size.sh
 ├── rules/
 │   ├── 00-index.md
 │   ├── architecture.md
@@ -63,7 +64,8 @@ anything to them.
 - **Hooks** (`hooks/`, wired in `settings.json`) run automatically after every `Edit`/`Write`:
   `rustfmt-check.sh` reports Rust formatting drift on `.rs` files, and `markdown-check.sh` reports
   trailing whitespace on `.md` files, so both classes of drift surface immediately rather than only
-  at the completion gate.
+  at the completion gate. After every commit, `target-size.sh` warns if the build folder is over
+  its limit (50 GB, or `CONTEXTOS_TARGET_LIMIT_GB`); it never clears the folder itself.
 - **`scripts/check.sh`** is the completion gate: guidance checks (required files, trailing
   whitespace, local Markdown links, shellcheck) followed by `just ci` once a Cargo workspace
   exists.

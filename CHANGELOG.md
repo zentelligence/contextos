@@ -8,6 +8,12 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-28
+
+### Fixed
+
+- The Linux release starts again on distributions with a glibc older than 2.43, such as Debian 13. The 0.25.0 `contextos` needed the glibc of the newest build image, so `contextos-launcher install` failed with `failed to run command "contextos" for version validation`. Linux releases now need glibc 2.39 or later, the release build fails if a program needs a newer one, and each release is installed on Debian 13 before it is promoted.
+
 ## [0.25.0] - 2026-12-08
 
 ### Security

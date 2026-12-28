@@ -12,6 +12,8 @@ Download the archive for your platform from [Releases](https://github.com/zentel
 
 On Windows, run `bin\contextos-launcher.exe install`. Then open a new terminal.
 
+The Linux release needs an x86-64 distribution with glibc 2.39 or later and OpenSSL 3, such as Ubuntu 24.04 or Debian 13. `ldd --version` shows the glibc version. On an older one the programs cannot start, so `install` fails and leaves nothing installed; [build from source](#from-source) there instead.
+
 `install` downloads and verifies the channel's current release set, keeps it in `~/.local/share/contextos` on Linux and macOS or `%LOCALAPPDATA%\contextos` on Windows, and sets up the commands. `CONTEXTOS_INSTALL_ROOT` chooses another folder for the release sets. `--version` installs an exact release, for CI and automation, and must name the channel's current release.
 
 The commands are copies of the launcher named `contextos`, `contextos-web`, and `contextos-launcher`, in `~/.local/bin` on Linux and macOS and `%LOCALAPPDATA%\contextos\bin` on Windows. The launcher behaves according to its file name: under a program's name it passes every argument to that program, and under any other name it manages the installation, so a downloaded copy saved as `contextos-launcher (1)` still works.

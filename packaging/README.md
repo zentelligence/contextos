@@ -22,6 +22,8 @@ Open a terminal in the folder you unpacked this package into, and run one comman
 ./bin/contextos-launcher install
 ```
 
+On Linux, you need an x86-64 distribution with glibc 2.39 or later and OpenSSL 3, such as Ubuntu 24.04 or Debian 13. Run `ldd --version` to see your glibc version.
+
 **Windows (PowerShell)**
 
 ```powershell
