@@ -34,6 +34,13 @@ name: Release
 # triple below natively, so there is nothing to gain from cross-compiling
 # instead.
 #
+# The Linux image is pinned, never `ubuntu-latest`: a Linux binary needs at
+# least the glibc of the image that built it, so a moving image silently drops
+# support for older distributions. `LINUX_GLIBC` is the version the operator
+# documentation promises, and the build fails if a binary needs a newer one.
+# `verify-install` runs on that same oldest glibc, and `verify-install-debian`
+# on Debian 13, because the build image alone cannot show it.
+#
 # `workflow_dispatch` allows a manual dry run of the build and packaging
 # matrix (e.g. from main, with no tag) without publishing a GitHub Release:
 # the jobs after `build` only run for an actual tag push.
@@ -49,6 +56,7 @@ permissions:
 
 env:
   MINIMUM_LAUNCHER_VERSION: "0.23.7"
+  LINUX_GLIBC: "2.39"
 
 jobs:
   build:
@@ -57,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
           - os: windows-latest
@@ -89,13 +97,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          # The image is part of the key because cached native objects are tied to the glibc they were compiled against.
+          key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build contextos, contextos-web, and contextos-launcher (release)
         run: |
           cargo build --release --locked -p contextos-mcp --bin contextos --target ${{ matrix.target }}
           cargo build --release --locked -p contextos-web --bin contextos-web --target ${{ matrix.target }}
           cargo build --release --locked -p contextos-launcher --bin contextos-launcher --target ${{ matrix.target }}
+
+      - name: Check the glibc the Linux binaries need
+        if: runner.os == 'Linux'
+        run: |
+          bash .claude/scripts/check-glibc-floor.sh "${LINUX_GLIBC}" \
+            target/${{ matrix.target }}/release/{contextos,contextos-web,contextos-launcher}
 
       - name: Assemble the release set and generate release.json
         shell: bash
@@ -297,7 +312,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             suffix: ""
@@ -376,9 +391,50 @@ jobs:
             exit 1
           fi
 
+  verify-install-debian:
+    name: verify install (Debian 13)
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    container: debian:13
+    timeout-minutes: 15
+    steps:
+      - name: Install the published release set and run its programs
+        shell: bash
+        env:
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl libssl3t64 libstdc++6 zlib1g
+
+          version="${GITHUB_REF_NAME}"
+          export CONTEXTOS_UPDATE_URL="${RELEASE_URL}/latest.json"
+          work="$(mktemp -d)"
+          curl --fail --silent --show-error --location --retry 3 --output "${work}/release.tar.gz" \
+            "${RELEASE_URL}/contextos-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "${work}/release.tar.gz" -C "${work}"
+
+          # Run directly first: the launcher reports only that a program failed, not the loader's reason.
+          "${work}/bin/contextos" --version
+          "${work}/bin/contextos-web" --version
+          "${work}/bin/contextos-launcher" install
+
+          expect() {
+            local actual
+            actual="$("${HOME}/.local/bin/$1" --version)"
+            if [ "${actual}" != "$2" ]; then
+              echo "::error::$1 reported '${actual}', expected '$2'"
+              exit 1
+            fi
+          }
+          expect contextos "ContextOS ${version}"
+          expect contextos-web "ContextOS Web ${version}"
+          expect contextos-launcher "ContextOS Launcher ${version}"
+
   promote:
     name: promote to latest
-    needs: verify-install
+    needs: [verify-install, verify-install-debian]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5

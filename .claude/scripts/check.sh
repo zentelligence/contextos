@@ -52,6 +52,7 @@ fi
 
 shellcheck .claude/scripts/*.sh .claude/hooks/*.sh
 bash "${script_dir}/check-markdown-links-test.sh"
+bash "${script_dir}/check-glibc-floor-test.sh"
 
 if [[ ! -f Cargo.toml ]]; then
   printf 'Guidance checks passed. Cargo workspace not yet present; Rust checks skipped.\n'

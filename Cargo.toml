@@ -24,7 +24,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.25.0"
+version = "0.25.1"
 edition = "2024"
 rust-version = "1.96"
 authors = ["Zentelligence Pty Ltd"]
@@ -223,3 +223,6 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+# Every fallible conversion between project types is a `TryFrom`, text included, so callers have one conversion trait to
+# rely on. This lint asks for `FromStr` instead.
+try_from_instead_of_from_str = "allow"
