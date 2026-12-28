@@ -9,8 +9,9 @@ ContextOS gives AI assistants safe, structured access to your ContextOS knowledg
 | `bin/contextos-launcher` | Installs, updates, and removes ContextOS. It also starts the other two programs, so updates take effect without changing your setup. |
 | `bin/contextos` | The MCP server. AI assistants connect to it to read, search, and change your vaults. It also holds the setup and health check commands. |
 | `bin/contextos-web` | The web interface, served on your own machine. It shows your vaults, hosts your apps, and runs your scheduled workflows. |
+| `lib/` | Linux only: ONNX Runtime, which `contextos` uses for semantic search, with its licence. Keep it beside `bin/`. |
 
-On Windows, each of these ends in `.exe`.
+On Windows, each program ends in `.exe`.
 
 ## Install
 

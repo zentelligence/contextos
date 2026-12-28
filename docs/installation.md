@@ -12,7 +12,7 @@ Download the archive for your platform from [Releases](https://github.com/zentel
 
 On Windows, run `bin\contextos-launcher.exe install`. Then open a new terminal.
 
-The Linux release needs an x86-64 distribution with glibc 2.39 or later and OpenSSL 3, such as Ubuntu 24.04 or Debian 13. `ldd --version` shows the glibc version. On an older one the programs cannot start, so `install` fails and leaves nothing installed; [build from source](#from-source) there instead.
+The Linux release needs an x86-64 distribution with glibc 2.39 or later and OpenSSL 3, such as Ubuntu 24.04 or Debian 13. It does not need a CPU with AVX, and semantic search uses AVX2 or AVX-512 where the CPU has them. `ldd --version` shows the glibc version. On an older one the programs cannot start, so `install` fails and leaves nothing installed; [build from source](#from-source) there instead.
 
 `install` downloads and verifies the channel's current release set, keeps it in `~/.local/share/contextos` on Linux and macOS or `%LOCALAPPDATA%\contextos` on Windows, and sets up the commands. `CONTEXTOS_INSTALL_ROOT` chooses another folder for the release sets. `--version` installs an exact release, for CI and automation, and must name the channel's current release.
 
@@ -56,6 +56,8 @@ cargo install --path crates/contextos-web
 ```
 
 A source build does not use the launcher or the updater.
+
+On x86-64 Linux and Windows, a source build links a prebuilt ONNX Runtime that needs a CPU with AVX2, and `contextos` can stop with an illegal instruction on one without it. On Linux, link Microsoft's build instead, as the release does: unpack `onnxruntime-linux-x64` from its [releases](https://github.com/microsoft/onnxruntime/releases), in the version `ONNX_RUNTIME_VERSION` names in `.github/workflows/release.yml`, and set `ORT_LIB_PATH` to its `lib` folder and `ORT_PREFER_DYNAMIC_LINK=1` for the build. Keep that folder, and name it in `LD_LIBRARY_PATH` when running `contextos`.
 
 ## First run
 
