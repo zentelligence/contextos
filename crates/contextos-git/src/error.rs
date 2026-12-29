@@ -68,6 +68,8 @@ pub enum GitError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    ReadRecord(#[from] contextos_core::RecordStoreError),
     #[error("restore target could not be inspected: {path}")]
     WalkRestoreTarget {
         path: PathBuf,
@@ -106,6 +108,7 @@ impl GitError {
             Self::NonUtf8Restore { .. }
             | Self::NonUtf8Current { .. }
             | Self::ReadRestoreTarget { .. }
+            | Self::ReadRecord(_)
             | Self::WalkRestoreTarget { .. }
             | Self::UnsupportedRestoreObject
             | Self::DestructiveRestoreDisabled

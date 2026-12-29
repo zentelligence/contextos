@@ -716,10 +716,12 @@ pub(super) async fn validation_sources(
     Ok((decision_ids, entities.into_iter().map(|entity| entity.slug).collect()))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct Refusal {
     #[serde(default)]
     pub(super) code: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
 }
 
 fn conflict_reason() -> String {

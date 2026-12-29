@@ -232,3 +232,47 @@ async fn left_behind_child() -> Result<(), BoxError> {
     assert!(!vault.path(FIRST).exists());
     Ok(())
 }
+
+#[test]
+fn a_restore_goes_on_past_an_edited_note_and_keeps_its_text_in_the_trash() -> Result<(), BoxError> {
+    let home = tempfile::tempdir()?;
+    sandboxed("restore_child", home.path())?;
+    assert_eq!(trashed(home.path())?, [EDITED]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_child() -> Result<(), BoxError> {
+    if std::env::var_os(SANDBOX).is_none() {
+        return Ok(());
+    }
+    let vault = RecordVault::declared(NOTES)?;
+    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    config.vaults[0].git.enabled = true;
+    let server = contextos_mcp::ContextOsServer::try_from(config)?;
+    ok(&server, "git_init", json!({})).await?;
+    for _ in 0..2 {
+        ok(&server, "base_record_create", book("next")).await?;
+    }
+    server.flush_git()?;
+    let baseline = git2::Repository::open(vault.vault.path())?
+        .head()?
+        .peel_to_commit()?
+        .id()
+        .to_string();
+    for path in [FIRST, SECOND] {
+        ok(&server, "frontmatter_update", paged(path, 6)).await?;
+    }
+    vault.put(FIRST, EDITED)?;
+
+    let request = json!({"path": "memory/reading", "ref": baseline});
+    let codes = warned(&server, "git_restore", request, FIRST).await?;
+
+    assert_eq!(codes, ["records/note-edited"]);
+    for path in [FIRST, SECOND] {
+        let record = read(&server, path).await?;
+        assert!(!record.contains("pages: 6"), "{path}: {record}");
+        assert_eq!(vault.file(path)?, record, "{path}");
+    }
+    Ok(())
+}

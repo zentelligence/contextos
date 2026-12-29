@@ -81,6 +81,8 @@ pub enum DoctorKind {
     RecordDatabaseUnnamed,
     // More than one record database names a base as its owner.
     RecordDatabaseAmbiguous,
+    // A base whose filters name a folder that does not hold all its records.
+    RecordFolderChanged,
     // A base that declares SQLite its primary store while its records are still its notes.
     RecordImportIncomplete,
     // A record database that no base names.
@@ -147,6 +149,7 @@ impl Display for DoctorKind {
             Self::RecordSidecarStranded => "Record sidecar stranded",
             Self::RecordDatabaseUnnamed => "Record database unnamed",
             Self::RecordDatabaseAmbiguous => "Record database ambiguous",
+            Self::RecordFolderChanged => "Record folder changed",
             Self::RecordImportIncomplete => "Record import incomplete",
             Self::RecordDatabaseUnused => "Record database unused",
         })

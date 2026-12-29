@@ -88,6 +88,8 @@ pub(crate) enum RecordIssue {
     SidecarStranded { sidecar: String },
     #[error("a record database holds the records of {base}, but its sidecar is gone or no longer declares sqlite")]
     DatabaseUnnamed { base: String },
+    #[error("the filters of {base} no longer name a folder that holds all its records, which are in {folder}")]
+    FolderChanged { base: String, folder: String },
     #[error("{path} cannot be moved there without parting a base of records from its sidecar or its records")]
     BaseMoveUnsupported { path: String },
     #[error("{base} has a record database that its sidecar does not name yet, so it cannot be moved")]
@@ -132,6 +134,7 @@ impl RecordIssue {
             Self::DatabaseAmbiguous { .. } => "records/database-ambiguous",
             Self::SidecarStranded { .. } => "records/sidecar-stranded",
             Self::DatabaseUnnamed { .. } => "records/database-unnamed",
+            Self::FolderChanged { .. } => "records/folder-changed",
             Self::BaseMoveUnsupported { .. } => "records/base-move-unsupported",
             Self::BaseUnstamped { .. } => "records/base-unstamped",
             Self::SidecarMoveUnsupported { .. } => "records/sidecar-move-unsupported",
@@ -164,7 +167,7 @@ impl RecordIssue {
                 "Correct each note named, outside the server or with primary: notes restored so that the tools can write to them, then declare primary: sqlite and retry."
             }
             Self::PrimaryChanged { .. } => {
-                "Put primary: sqlite back in the sidecar. To keep notes instead, put it back, delete the records, and then remove both primary and database_id."
+                "Put primary: sqlite back in the sidecar. Deleting a record deletes its note, so to keep notes instead, first put it back and copy the text of every record out of the folder; then delete the records and remove primary, secondary, and database_id."
             }
             Self::OutsideScope { .. } => {
                 "Omit folder and filename, or name a .md path among this base's own records, and retry."
@@ -185,7 +188,10 @@ impl RecordIssue {
                 "Give the sidecar its base's name: move it beside that .base file as <name>.md, or rename the .base file back."
             }
             Self::DatabaseUnnamed { .. } => {
-                "Put back the base's .md sidecar with primary: sqlite and its template; the database is found again by itself. To keep notes instead, delete the records through the base first."
+                "Put back the base's .md sidecar with primary: sqlite and its template; the database is found again by itself."
+            }
+            Self::FolderChanged { .. } => {
+                "Put back the folder, and whether folders below it are included, in the filters of the .base file. To use another folder, move the records there while the filters name one that holds both."
             }
             Self::BaseMoveUnsupported { .. } => {
                 "Move the .base file, within its vault and outside dot folders, keeping its .base extension; its sidecar goes with it. Move a folder of records separately."

@@ -133,12 +133,13 @@ pub(super) async fn create_record(context: &ManagementContext<'_>, register: &Re
                     return Outcome::Wrote { location };
                 }
                 Ok(result) => {
-                    let code = result.into_typed::<Refusal>().ok().and_then(|refusal| refusal.code);
-                    format!(
-                        "The {} could not be created{}.",
-                        kind.value(),
-                        code.map(|code| format!(" ({code})")).unwrap_or_default()
-                    )
+                    let Refusal { code, message } = result.into_typed().unwrap_or_default();
+                    let code = code.map(|code| format!(" ({code})")).unwrap_or_default();
+                    let kind = kind.value();
+                    match message {
+                        Some(message) => format!("The {kind} could not be created: {message}{code}"),
+                        None => format!("The {kind} could not be created{code}."),
+                    }
                 }
                 Err(McpCallError::Unreachable { .. } | McpCallError::Refused { .. }) => {
                     return Outcome::from(unreachable());

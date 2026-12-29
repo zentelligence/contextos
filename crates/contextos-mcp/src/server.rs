@@ -303,7 +303,7 @@ impl ContextOsServer {
             filesystem: filesystem.clone(),
             clock: clock.clone(),
         });
-        let git = Arc::new(compose::git_services(&value, &roots, &clock)?);
+        let git = Arc::new(compose::git_services(&value, &roots, &clock, &records)?);
         let indexes = Arc::new(compose::index_services(&compose::IndexWiring {
             config: &value,
             roots: &roots,

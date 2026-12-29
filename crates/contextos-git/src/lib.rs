@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use contextos_core::{
-    Clock, OperationEvent, OperationWarning, VaultPath, VaultPathInput, VaultRoot, VaultSet, VersionsVault,
+    Clock, OperationEvent, OperationWarning, RecordStore, VaultPath, VaultPathInput, VaultRoot, VaultSet, VersionsVault,
 };
 use git2::{Repository, Signature, Time};
 
@@ -58,6 +58,7 @@ pub struct Git2Vault<C> {
     author_email: String,
     allow_destructive_restore: bool,
     protected_restore_paths: Vec<PathBuf>,
+    records: Option<Arc<dyn RecordStore>>,
     pending: Arc<Mutex<PendingBatch>>,
 }
 
@@ -108,8 +109,19 @@ impl<C> TryFrom<Git2VaultConfig<C>> for Git2Vault<C> {
             author_email: value.author_email,
             allow_destructive_restore: value.allow_destructive_restore,
             protected_restore_paths: value.protected_restore_paths,
+            records: None,
             pending: Arc::new(Mutex::new(PendingBatch::default())),
         })
+    }
+}
+
+impl<C> Git2Vault<C> {
+    /// This adapter with the records of `store`: a restore of a path that holds a record starts from the record, as
+    /// writes there do, and not from a note generated from it, which may have been edited since.
+    #[must_use]
+    pub fn with_record_store(mut self, store: Arc<dyn RecordStore>) -> Self {
+        self.records = Some(store);
+        self
     }
 }
 

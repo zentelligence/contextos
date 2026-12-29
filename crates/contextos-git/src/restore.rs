@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use contextos_core::{
-    Clock, ContentHash, DeleteMode, DeleteMutation, OperationEvent, OperationWarning, Origin, RestoreMutation,
-    VaultPath, WritesVault,
+    Clock, ContentHash, DeleteMode, DeleteMutation, OperationEvent, OperationWarning, Origin, RecordStore,
+    RestoreMutation, VaultPath, WritesVault,
 };
 use git2::Repository;
 use sha2::{Digest, Sha256};
@@ -36,7 +36,11 @@ struct RestorePlan {
 }
 
 /// Carries out `plan` through the shared write pipeline, each file as its own mutation.
-fn apply_restore<W>(writer: &W, plan: RestorePlan) -> Result<GitRestoreResult, GitWriteError<W::Error>>
+fn apply_restore<W>(
+    writer: &W,
+    records: Option<&dyn RecordStore>,
+    plan: RestorePlan,
+) -> Result<GitRestoreResult, GitWriteError<W::Error>>
 where
     W: WritesVault,
     W::Error: std::error::Error + 'static,
@@ -44,7 +48,7 @@ where
     let mut events = Vec::new();
     let mut warnings = Vec::new();
     for (path, content) in plan.writes {
-        let (_, expected_hash) = current_text_and_hash(&path)?;
+        let (_, expected_hash) = current_text_and_hash(records, &path)?;
         let result = writer
             .restore(&RestoreMutation {
                 path,
@@ -107,7 +111,7 @@ where
                 warnings: Vec::new(),
             });
         }
-        apply_restore(writer, plan)
+        apply_restore(writer, self.records.as_deref(), plan)
     }
 
     /// Works out what restoring `request` would write and delete, and the diff that shows it, without changing
@@ -133,7 +137,7 @@ where
         let mut diff = String::new();
         for (path, content) in historical {
             let vault_path = self.vault_path_for_relative(&path)?;
-            let (current, _) = current_text_and_hash(&vault_path)?;
+            let (current, _) = current_text_and_hash(self.records.as_deref(), &vault_path)?;
             if current == content {
                 continue;
             }
@@ -272,7 +276,14 @@ fn historical_blob(repository: &Repository, id: git2::Oid, path: &Path) -> Resul
         .to_owned())
 }
 
-fn current_text_and_hash(path: &VaultPath) -> Result<(String, Option<ContentHash>), GitError> {
+/// What is at `path` now: the record there, if there is one, and otherwise the file.
+fn current_text_and_hash(
+    records: Option<&dyn RecordStore>,
+    path: &VaultPath,
+) -> Result<(String, Option<ContentHash>), GitError> {
+    if let Some(record) = records.map(|records| records.read(path)).transpose()?.flatten() {
+        return Ok((record.content, Some(record.entry.content_hash)));
+    }
     let target = <&Path>::from(path);
     match contextos_fs::read_regular_file(target) {
         Ok(bytes) => {

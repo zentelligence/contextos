@@ -170,6 +170,7 @@ pub(crate) fn git_services(
     config: &Config,
     roots: &VaultSet,
     clock: &VaultClock,
+    records: &Arc<VaultRecords>,
 ) -> Result<Vec<Option<ManagedGit>>, ServerBuildError> {
     config
         .vaults
@@ -194,7 +195,7 @@ pub(crate) fn git_services(
                     protected_restore_paths,
                 ),
             })
-            .map(Some)
+            .map(|git| Some(git.with_record_store(Arc::clone(records) as Arc<dyn RecordStore>)))
             .map_err(ServerBuildError::Git)
         })
         .collect()

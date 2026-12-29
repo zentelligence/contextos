@@ -25,6 +25,17 @@ pub(crate) enum CheckKind {
     VectorStore,
     ReleaseIntegrity,
     PackageStore,
+    RecordDatabases,
+    RecordDatabaseMissing,
+    RecordDatabaseDamaged,
+    RecordDatabaseUnreadable,
+    RecordDatabaseShared,
+    RecordSidecarStranded,
+    RecordDatabaseUnnamed,
+    RecordDatabaseAmbiguous,
+    RecordFolderChanged,
+    RecordImportIncomplete,
+    RecordDatabaseUnused,
     /// A kind a newer server reports that this build has no name for. Shown under its own code so it is never
     /// silently hidden.
     Unrecognised(String),
@@ -49,6 +60,17 @@ impl From<&str> for CheckKind {
             "vector_store" => Self::VectorStore,
             "release_integrity" => Self::ReleaseIntegrity,
             "package_store" => Self::PackageStore,
+            "record_databases" => Self::RecordDatabases,
+            "record_database_missing" => Self::RecordDatabaseMissing,
+            "record_database_damaged" => Self::RecordDatabaseDamaged,
+            "record_database_unreadable" => Self::RecordDatabaseUnreadable,
+            "record_database_shared" => Self::RecordDatabaseShared,
+            "record_sidecar_stranded" => Self::RecordSidecarStranded,
+            "record_database_unnamed" => Self::RecordDatabaseUnnamed,
+            "record_database_ambiguous" => Self::RecordDatabaseAmbiguous,
+            "record_folder_changed" => Self::RecordFolderChanged,
+            "record_import_incomplete" => Self::RecordImportIncomplete,
+            "record_database_unused" => Self::RecordDatabaseUnused,
             other => Self::Unrecognised(other.to_owned()),
         }
     }
@@ -74,6 +96,17 @@ impl CheckKind {
             Self::VectorStore => "Vector store",
             Self::ReleaseIntegrity => "Workflow releases",
             Self::PackageStore => "Package store",
+            Self::RecordDatabases => "Record databases",
+            Self::RecordDatabaseMissing => "Record database missing",
+            Self::RecordDatabaseDamaged => "Record database damaged",
+            Self::RecordDatabaseUnreadable => "Record database unreadable",
+            Self::RecordDatabaseShared => "Base copied with its record database",
+            Self::RecordSidecarStranded => "Sidecar without its base",
+            Self::RecordDatabaseUnnamed => "Record database not named by its base",
+            Self::RecordDatabaseAmbiguous => "Two record databases for one base",
+            Self::RecordFolderChanged => "Records outside their base's folder",
+            Self::RecordImportIncomplete => "Notes not yet in the record database",
+            Self::RecordDatabaseUnused => "Record database no base uses",
             Self::Unrecognised(code) => code,
         }
     }
@@ -82,7 +115,21 @@ impl CheckKind {
         match self {
             Self::Configuration | Self::VaultAccess | Self::FenceVocabulary => CheckGroup::Setup,
             Self::ManagedIndexes | Self::GitRecovery | Self::UncommittedChanges => CheckGroup::Recovery,
-            Self::Frontmatter | Self::DuplicateIds | Self::RecordConformance | Self::TeamConfig => CheckGroup::Content,
+            Self::Frontmatter
+            | Self::DuplicateIds
+            | Self::RecordConformance
+            | Self::TeamConfig
+            | Self::RecordDatabases
+            | Self::RecordDatabaseMissing
+            | Self::RecordDatabaseDamaged
+            | Self::RecordDatabaseUnreadable
+            | Self::RecordDatabaseShared
+            | Self::RecordSidecarStranded
+            | Self::RecordDatabaseUnnamed
+            | Self::RecordDatabaseAmbiguous
+            | Self::RecordFolderChanged
+            | Self::RecordImportIncomplete
+            | Self::RecordDatabaseUnused => CheckGroup::Content,
             Self::SemanticSearch | Self::TextIndexStore | Self::LinkGraphStore | Self::VectorStore => {
                 CheckGroup::Search
             }

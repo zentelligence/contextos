@@ -102,6 +102,13 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
             DoctorKind::RecordDatabaseAmbiguous,
             &RecordIssue::DatabaseAmbiguous { base: base.clone() },
         ),
+        DatabaseFinding::FolderChanged { base, folder } => refused(
+            DoctorKind::RecordFolderChanged,
+            &RecordIssue::FolderChanged {
+                base: base.clone(),
+                folder: folder.clone(),
+            },
+        ),
         DatabaseFinding::ImportIncomplete { base, unfit } => import_check(base, unfit),
         DatabaseFinding::Unused { database, condition } => unused_check(database.as_ref(), condition),
     }

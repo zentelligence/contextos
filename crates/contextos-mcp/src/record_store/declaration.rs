@@ -11,7 +11,7 @@ use contextos_obsidian::{
     BaseDocument, BaseSidecar, BaseSidecarError, FrontmatterDocument, RecordStore as DeclaredStore, RecordsFolder,
     records_folder,
 };
-use contextos_records::{DatabaseId, DatabaseRole, RecordColumns, database_ids, database_summary};
+use contextos_records::{DatabaseId, DatabaseRole, RecordColumns, database_ids, database_summary, record_paths};
 use serde_json::{Map, Value};
 
 use super::error::RecordIssue;
@@ -74,6 +74,20 @@ impl DeclaringVault<'_> {
                 !marked
             }
         }
+    }
+
+    /// The folder the primary database `id` last had its records in, when `folder` does not hold every one of them. A
+    /// database that cannot be read says so when it is used.
+    fn folder_left(&self, id: &DatabaseId, folder: &Folder) -> Option<Folder> {
+        let summary = database_summary(self.state_directory, id).ok().flatten()?;
+        let recorded = Folder {
+            path: summary.owner.folder,
+            includes_subfolders: summary.owner.includes_subfolders,
+        };
+        let left = summary.role == DatabaseRole::Primary
+            && recorded != *folder
+            && record_paths(self.state_directory, id).is_ok_and(|paths| paths.iter().any(|path| !folder.holds(path)));
+        left.then_some(recorded)
     }
 
     /// The databases that record the base at `base` as their owner. One that cannot be read can be attributed to no
@@ -337,7 +351,18 @@ impl From<BaseToRead<'_>> for Declared {
             // The events base refuses SQLite in either position.
             Err(issue @ RecordIssue::EventsUnsupported { .. }) => Declaration::Unusable(Arc::new(issue)),
             sqlite if copied => Declaration::Copied(sqlite.map_err(Arc::new)),
-            Ok(sqlite) => Declaration::Sqlite(sqlite),
+            Ok(sqlite) => match sqlite.id.as_ref().and_then(|id| vault.folder_left(id, &sqlite.folder)) {
+                // The folder that holds the records stays claimed, so that nothing there passes for a note.
+                Some(left) => {
+                    let issue = RecordIssue::FolderChanged {
+                        base: base.to_owned(),
+                        folder: left.path.clone(),
+                    };
+                    declared.folder = Some(left);
+                    Declaration::Unusable(Arc::new(issue))
+                }
+                None => Declaration::Sqlite(sqlite),
+            },
             Err(issue) => Declaration::Unusable(Arc::new(issue)),
         };
         declared

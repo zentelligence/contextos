@@ -54,6 +54,10 @@ pub(crate) enum DatabaseFinding {
     Ambiguous {
         base: String,
     },
+    FolderChanged {
+        base: String,
+        folder: String,
+    },
     ImportIncomplete {
         base: String,
         unfit: Unfit,
@@ -122,6 +126,12 @@ impl VaultRecords {
                         }),
                         RecordIssue::DatabaseUnnamed { .. } => {
                             report.findings.push(DatabaseFinding::Unnamed { base });
+                        }
+                        RecordIssue::FolderChanged { folder, .. } => {
+                            report.findings.push(DatabaseFinding::FolderChanged {
+                                base,
+                                folder: folder.clone(),
+                            });
                         }
                         _ => {}
                     }

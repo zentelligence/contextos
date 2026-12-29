@@ -176,6 +176,25 @@ pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Optio
         .ok_or_else(|| RecordsError::Incompatible { base: name() })
 }
 
+/// Returns the path of every record in the database with `id`, none when there is no such database. Nothing is written.
+///
+/// # Errors
+///
+/// Returns why the file cannot be read as a record database.
+pub fn record_paths(state_directory: &Path, id: &DatabaseId) -> Result<Vec<String>, RecordsError> {
+    if database_summary(state_directory, id)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let connection = connect_existing(&database_file(state_directory, id), id.as_ref())?;
+    let read = || {
+        connection
+            .prepare("SELECT _path FROM records")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    };
+    read().map_err(|source| storage_error(id.as_ref(), source))
+}
+
 /// What an open database says of itself, or `None` when it names no owner.
 pub(crate) fn read_summary(connection: &Connection) -> rusqlite::Result<Option<DatabaseSummary>> {
     let Some(owner) = read_owner(connection)? else {

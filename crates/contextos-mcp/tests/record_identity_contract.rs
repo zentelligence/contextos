@@ -447,3 +447,77 @@ async fn a_base_whose_records_are_all_deleted_may_go_back_to_notes() -> Result<(
     assert!(vault.path(SECOND).exists());
     Ok(())
 }
+
+/// Points the reading base's filters at `folder`, as anything outside the server would.
+fn refolder(vault: &RecordVault, from: &str, to: &str) -> Result<(), BoxError> {
+    let held = vault.file("memory/reading.base")?;
+    let changed = held.replace(from, to);
+    assert_ne!(held, changed, "{held}");
+    vault.put("memory/reading.base", &changed)
+}
+
+#[tokio::test]
+async fn filters_that_leave_records_outside_their_folder_refuse_the_base_until_they_hold_them_again()
+-> Result<(), BoxError> {
+    let shelved = "memory/reading/shelf/book-002.md";
+    for (from, to) in [
+        // Another folder, and the same one without the folders below it.
+        ("file.inFolder(\"memory/reading\")", "file.inFolder(\"memory/library\")"),
+        ("file.inFolder(\"memory/reading\")", "file.folder == \"memory/reading\""),
+    ] {
+        let (vault, running) = one_book().await?;
+        ok(
+            &running,
+            "fs_write_file",
+            json!({"path": shelved, "content": note("BOOK-002", "a")}),
+        )
+        .await?;
+        refolder(&vault, from, to)?;
+
+        for server in [&running, &server(&vault)?] {
+            for (tool, arguments) in [
+                ("fs_read_text_file", json!({"path": FIRST})),
+                ("fs_read_text_file", json!({"path": shelved})),
+                (
+                    "fs_write_file",
+                    json!({"path": shelved, "content": note("BOOK-002", "b")}),
+                ),
+                ("fs_list_directory", json!({"path": "memory/reading"})),
+                ("base_query", json!({"path": "memory/reading.base"})),
+                ("base_record_create", book("next")),
+            ] {
+                let code = refused(server, tool, arguments).await?;
+                assert_eq!(code, "records/folder-changed", "{tool} with {to}");
+            }
+            let report = ok(server, "doctor", json!({})).await?;
+            let found = report["checks"]
+                .as_array()
+                .is_some_and(|checks| checks.iter().any(|check| check["kind"] == "record_folder_changed"));
+            assert!(found, "{report}");
+        }
+        assert!(!vault.path(shelved).exists(), "nothing was written as a note");
+
+        refolder(&vault, to, from)?;
+        ok(&running, "fs_read_text_file", json!({"path": shelved})).await?;
+        let created = ok(&running, "base_record_create", book("next")).await?;
+        assert_eq!(created["key"], json!("BOOK-003"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_may_change_to_any_folder_that_holds_every_record() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    let (below, direct) = ("file.inFolder(\"memory/reading\")", "file.folder == \"memory/reading\"");
+    refolder(&vault, below, direct)?;
+    ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
+    refolder(&vault, direct, below)?;
+    ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
+    ok(&server, "fs_delete_file", json!({"path": FIRST, "hard": true})).await?;
+
+    refolder(&vault, below, "file.inFolder(\"library\")")?;
+    let created = ok(&server, "base_record_create", book("next")).await?;
+
+    assert_eq!(created["path"], json!("library/book-002.md"));
+    Ok(())
+}

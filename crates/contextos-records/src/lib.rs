@@ -16,7 +16,7 @@ pub use error::RecordsError;
 pub use exports::{Export, Exporting};
 pub use identity::{
     DatabaseId, DatabaseRole, DatabaseSummary, InvalidDatabaseId, NewDatabase, Owner, database_file, database_ids,
-    database_summary,
+    database_summary, record_paths,
 };
 pub use replace::{HostFiles, PlacesFiles, Replacement};
 pub use store::{Record, RecordDatabase, RecordEntry, SqliteRecords, StoredRecord};
