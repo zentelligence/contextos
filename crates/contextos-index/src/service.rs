@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use contextos_core::{
-    Clock, ENTITIES_PATH, EntitiesFile, EntityRoster, ListsVault, MaintainsIndexes, MoveMutation, MovesVault,
-    NoCreationReports, OperationEvent, OperationWarning, Origin, ReadsVault, ReportsCreation, RoutesOperations,
-    SystemClock, VaultChildInput, VaultEntry, VaultEntryKind, VaultPath, VaultPathInput, VaultRoot, VaultRootId,
-    VaultSet, WriteMutation, WritesVault, frontmatter_timestamp,
+    Clock, ENTITIES_PATH, EntitiesFile, EntityRoster, FolderWalk, ListsVault, MaintainsIndexes, MoveMutation,
+    MovesVault, NoCreationReports, OperationEvent, OperationWarning, Origin, ReadsVault, ReportsCreation,
+    RoutesOperations, SystemClock, VaultChildInput, VaultEntry, VaultEntryKind, VaultPath, VaultPathInput, VaultRoot,
+    VaultRootId, VaultSet, WriteMutation, WritesVault, frontmatter_timestamp,
 };
 
 use crate::document::{IndexDocument, IndexReconcileInput};
@@ -323,8 +323,9 @@ where
         let existing_source = existing.as_ref().map(|text| text.content.as_str());
         let directory_path = directory.portable_relative();
         let mut rows = Vec::with_capacity(entries.len());
+        let walk = self.reader.walk_folder(directory);
         for entry in entries.iter().filter(|entry| entry.name != "index.md") {
-            rows.push(self.build_index_entry(directory, entry)?);
+            rows.push(self.build_index_entry(directory, entry, &walk)?);
         }
         let directory_name = directory
             .relative()
@@ -453,6 +454,7 @@ where
         &self,
         directory: &VaultPath,
         entry: &VaultEntry,
+        walk: &FolderWalk,
     ) -> Result<IndexEntry, IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
         let is_markdown = Path::new(&entry.name)
             .extension()
@@ -462,7 +464,7 @@ where
             VaultEntryKind::File if is_markdown => {
                 let child = self.child_path(directory, &entry.name)?;
                 self.reader
-                    .read_optional_text(&child)
+                    .read_optional_text_in(walk, &child)
                     .map_err(IndexServiceError::Read)?
                     .map(|text| text.content)
             }

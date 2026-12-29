@@ -49,4 +49,6 @@ pub use routing::{
     NoSubstrateServices, OperationRoute, OperationRouter, OperationRouterConfig, OperationService, ProjectsDefinitions,
     RecordsEvents, RoutedEvents, RoutesOperations, ScopedService, ScopedWarning, UpdatesSearch, VersionsVault,
 };
-pub use vault::{AppendsVault, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText, WritesVault};
+pub use vault::{
+    AppendsVault, FolderWalk, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText, WritesVault,
+};

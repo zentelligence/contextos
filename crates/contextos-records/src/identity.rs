@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use crate::marker::EXTENSION as MARKER_EXTENSION;
 use crate::store::{connect_as, connect_existing, storage_error, time_text};
 use crate::{Access, RecordsError, SqliteRecords};
 
@@ -128,6 +129,49 @@ pub fn database_file(state_directory: &Path, id: &DatabaseId) -> PathBuf {
     state_directory.join(FOLDER).join(format!("{}.sqlite", id.as_ref()))
 }
 
+/// What the folder of record databases held when it was listed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordsFolderListing {
+    pub databases: BTreeSet<DatabaseId>,
+    /// The file of every marker, in order. A marker is only ever replaced whole, so one whose file has not changed
+    /// says what it said.
+    pub markers: Vec<PathBuf>,
+}
+
+/// Lists the databases and markers of the state directory in one reading of their folder, none when it has never held
+/// one.
+///
+/// # Errors
+///
+/// Returns the failure to read that folder.
+pub fn list_records_folder(state_directory: &Path) -> std::io::Result<RecordsFolderListing> {
+    let entries = match std::fs::read_dir(state_directory.join(FOLDER)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RecordsFolderListing::default()),
+        Err(error) => return Err(error),
+    };
+    let mut listing = RecordsFolderListing::default();
+    for entry in entries {
+        let path = entry?.path();
+        let Some(extension) = path.extension() else {
+            continue;
+        };
+        if extension == MARKER_EXTENSION {
+            listing.markers.push(path);
+        } else if extension == "sqlite"
+            // A journal beside a database comes and goes with each write to it.
+            && let Some(Ok(id)) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(DatabaseId::try_from)
+        {
+            listing.databases.insert(id);
+        }
+    }
+    listing.markers.sort();
+    Ok(listing)
+}
+
 /// The id of every record database in the state directory, none when it has never held one. Another process may have
 /// created some of them.
 ///
@@ -135,25 +179,7 @@ pub fn database_file(state_directory: &Path, id: &DatabaseId) -> PathBuf {
 ///
 /// Returns the failure to read the folder that holds them.
 pub fn database_ids(state_directory: &Path) -> std::io::Result<BTreeSet<DatabaseId>> {
-    let entries = match std::fs::read_dir(state_directory.join(FOLDER)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error),
-    };
-    let mut ids = BTreeSet::new();
-    for entry in entries {
-        let path = entry?.path();
-        // A journal beside a database comes and goes with each write to it.
-        if path.extension().is_some_and(|extension| extension == "sqlite")
-            && let Some(Ok(id)) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(DatabaseId::try_from)
-        {
-            ids.insert(id);
-        }
-    }
-    Ok(ids)
+    Ok(list_records_folder(state_directory)?.databases)
 }
 
 /// Returns the owner of the database with `id` and whether it holds any record, or `None` when there is no such

@@ -109,6 +109,8 @@ The text you read back is rendered in one order: the standard fields first, then
 
 A `.md` file put into the records folder from outside the server is not a record. It reads as the file it is, and a write to it is refused with `records/unrecorded-file`.
 
+A `base_query` or an index rebuild reads many notes of a folder at a time. It asks once for each folder whether a SQLite base, or one that is refused, reaches the files directly in it, and reads those of a folder none reaches as plain files. A base declared, changed, or damaged while such a call is running is therefore seen by the next call. A note that has gone by the time it is read is asked about after all.
+
 Records keep their paths. If the base's `filters` are changed so that their folder no longer holds every record, the base and the folder its records are in are refused with `records/folder-changed` until the filters are put back. To use another folder, let the filters name one that holds both, move the records, and then narrow the filters.
 
 When one SQLite base cannot be served, its own folder refuses every call with the reason. Listings and searches of the wider vault carry on without its records, so a record missing from them may belong to a base that needs attention: run `doctor`.

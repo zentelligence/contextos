@@ -19,11 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{DatabaseId, DatabaseRole, database_ids};
+use contextos_records::{DatabaseId, DatabaseRole, list_records_folder};
 
 use super::declaration::{Asked, BaseToRead, DATABASE_ID, Declaration, Declared, DeclaringVault, Folder, sidecar_of};
 use super::discovery::{discover, exists_exactly, unpaired_notes};
 use super::error::RecordIssue;
+use super::record_name;
 
 mod marked;
 
@@ -106,6 +107,8 @@ pub(super) enum Concern<'a> {
     Every,
     /// The base or sidecar at this path, and the bases whose folder holds it.
     Path(&'a str),
+    /// What [`Concern::Path`] needs for each file directly in this folder.
+    Folder(&'a str),
 }
 
 impl Concern<'_> {
@@ -120,6 +123,13 @@ impl Concern<'_> {
                         .folder
                         .as_ref()
                         .is_some_and(|folder| folder.holds(path) || folder.covers(path))
+            }
+            Self::Folder(walked) => {
+                // The base's sidecar lies beside it, and a records folder may bear the name of a note.
+                parent_of(base) == walked
+                    || declared.folder.as_ref().is_some_and(|folder| {
+                        folder.covers(walked) || (parent_of(&folder.path) == walked && record_name(&folder.path))
+                    })
             }
         }
     }
@@ -145,6 +155,9 @@ pub(super) struct Catalogue {
     /// Databases no base names that could not yet be read, each with the code of why. Each was asked at this very
     /// question, so nothing need wait on a locked one twice.
     unread_databases: BTreeMap<DatabaseId, &'static str>,
+    /// How many times the bases have been asked about, for tests of what a walk of a folder costs.
+    #[cfg(test)]
+    pub(super) refreshes: usize,
 }
 
 impl Catalogue {
@@ -154,11 +167,18 @@ impl Catalogue {
     }
 
     pub(super) fn refresh(&mut self, vault: DeclaringVault<'_>, concern: Concern<'_>) {
-        // Listed before the search, so that a database appearing during it brings about another.
-        let databases = database_ids(vault.state_directory).unwrap_or_else(|error| {
-            tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
-            self.databases.clone()
-        });
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
+        }
+        // Listed before the search, so that a database appearing during it brings about another. The markers are
+        // taken from the same reading of the folder.
+        let listing = list_records_folder(vault.state_directory)
+            .inspect_err(|error| tracing::warn!(kind = %error.kind(), "the record databases could not be listed"))
+            .ok();
+        let databases = listing
+            .as_ref()
+            .map_or_else(|| self.databases.clone(), |listing| listing.databases.clone());
         // A database that has gone may have been all that was keeping a base from passing for one of notes.
         let mut searched = !self.discovered || databases != self.databases;
         if searched {
@@ -178,7 +198,8 @@ impl Catalogue {
             self.retry_unread(vault);
         }
         self.mark_copies(vault);
-        self.find_marked(vault, concern);
+        let markers = listing.as_ref().map(|listing| listing.markers.as_slice());
+        self.find_marked(vault, concern, markers);
     }
 
     /// Searches the vault again at the next question, whatever has changed.
@@ -435,6 +456,11 @@ impl Catalogue {
             self.bases.contains_key(&base) || self.stranded.contains_key(&base)
         })
     }
+}
+
+/// The folder the vault-relative `path` is directly in.
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 fn versions(vault: DeclaringVault<'_>, base: &str, template: Option<&str>) -> Seen {

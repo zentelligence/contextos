@@ -225,6 +225,13 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Whether a record of the store, or a refusal in place of one, may be at a file directly in `folder`, so that a
+    /// reader of many of them can ask once. `false` promises that [`RecordStore::read`] would find nothing at each of
+    /// them as the store now stands. A store that cannot tell says `true`, which is always correct.
+    fn may_hold_files_in(&self, _folder: &VaultPath) -> bool {
+        true
+    }
+
     /// Every record of the vault root, in any order.
     ///
     /// # Errors

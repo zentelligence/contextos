@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::identity::FOLDER;
+use crate::identity::{FOLDER, list_records_folder};
 use crate::{DatabaseId, HostFiles, Owner, PlacesFiles, RecordsError};
 
 /// What one marker says.
@@ -25,7 +25,7 @@ pub struct PrimaryMarker {
 }
 
 /// The extension of a marker, `<id>.primary`, beside the database `<id>` in the records folder.
-const EXTENSION: &str = "primary";
+pub(crate) const EXTENSION: &str = "primary";
 /// Longer than any marker: it holds two vault paths, each far shorter than half of this.
 const LONGEST: u64 = 8192;
 
@@ -113,21 +113,9 @@ fn marker_of(state_directory: &Path, id: &DatabaseId) -> PathBuf {
 ///
 /// Returns [`RecordsError::Marker`] when the folder cannot be read.
 pub fn marker_files(state_directory: &Path) -> Result<Vec<PathBuf>, RecordsError> {
-    let folder = state_directory.join(FOLDER);
-    let entries = match std::fs::read_dir(&folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(failed(&folder, source)),
-    };
-    let mut files = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|source| failed(&folder, source))?.path();
-        if path.extension().is_some_and(|extension| extension == EXTENSION) {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
+    list_records_folder(state_directory)
+        .map(|listing| listing.markers)
+        .map_err(|source| failed(&state_directory.join(FOLDER), source))
 }
 
 /// Returns every marker in the state directory, in id order, none when it has never held a records folder.

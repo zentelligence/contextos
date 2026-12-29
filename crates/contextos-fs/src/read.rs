@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use contextos_core::{ContentHash, Origin, RecordStore, VaultPath, VaultSet};
+use contextos_core::{ContentHash, FolderWalk, Origin, RecordStore, VaultPath, VaultSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -450,6 +450,17 @@ impl Filesystem {
         if let Some(record) = self.record(&request.path)? {
             return self.read_record_text(request, expected_version, &record);
         }
+        self.read_file_text(request, expected_version, hook)
+    }
+
+    /// The whole or line read of the file at a path already authorised, whatever the record store holds there.
+    fn read_file_text(
+        &self,
+        request: &ReadTextRequest,
+        expected_version: Option<&FileVersion>,
+        hook: ReadHook<'_>,
+    ) -> Result<ReadTextResult, FsError> {
+        let path: &std::path::Path = (&request.path).into();
         let inspected = match path.metadata() {
             Ok(metadata) => metadata,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -537,6 +548,33 @@ impl Filesystem {
             });
         }
         Ok(())
+    }
+
+    /// What to pass to [`Filesystem::read_text_in`] while reading the files directly in `folder`: the record store is
+    /// asked about the folder once here, so that a folder it has nothing in costs no question for each file.
+    #[must_use]
+    pub fn walk_folder(&self, folder: &VaultPath) -> FolderWalk {
+        match &self.records {
+            Some(store) if store.may_hold_files_in(folder) => FolderWalk::default(),
+            _ => FolderWalk::of_plain_files(folder.clone()),
+        }
+    }
+
+    /// Reads UTF-8 text as [`Filesystem::read_text`] does, for one file of a walk of its folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Filesystem::read_text`].
+    pub fn read_text_in(&self, walk: &FolderWalk, request: &ReadTextRequest) -> Result<ReadTextResult, FsError> {
+        if !walk.reads_plainly(&request.path) {
+            return self.read_text(request);
+        }
+        self.authorise(&request.path)?;
+        match self.read_file_text(request, None, &mut |_| {}) {
+            // A note that has gone since the walk began may have become a record, so the store is asked after all.
+            Err(FsError::NotFound { .. }) => self.read_text(request),
+            read => read,
+        }
     }
 
     /// Reads a bounded batch without promoting item failures to batch failure.

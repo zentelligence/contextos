@@ -96,3 +96,29 @@ fn listing_databases_finds_each_one_and_neither_journals_nor_other_files() -> Re
     assert_eq!(database_ids(state.path())?, BTreeSet::from([first, second]));
     Ok(())
 }
+
+#[test]
+fn one_listing_of_the_records_folder_tells_its_databases_and_markers_apart() -> Result<(), Box<dyn Error>> {
+    let state = tempfile::tempdir()?;
+    assert_eq!(list_records_folder(state.path())?, RecordsFolderListing::default());
+    let folder = state.path().join("records");
+    std::fs::create_dir(&folder)?;
+    let first = id(datetime!(2026-12-29 10:00:00 +11:00), "memory/a.base");
+    let names = [
+        format!("{}.sqlite", first.as_ref()),
+        format!("{}.sqlite-journal", first.as_ref()),
+        "b.primary".to_owned(),
+        "a.primary".to_owned(),
+        "a.primary.new".to_owned(),
+        "not-an-id.sqlite".to_owned(),
+    ];
+    for name in &names {
+        std::fs::write(folder.join(name), "")?;
+    }
+
+    let listing = list_records_folder(state.path())?;
+
+    assert_eq!(listing.databases, BTreeSet::from([first]));
+    assert_eq!(listing.markers, [folder.join("a.primary"), folder.join("b.primary")]);
+    Ok(())
+}

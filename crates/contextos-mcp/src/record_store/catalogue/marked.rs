@@ -32,11 +32,11 @@ use contextos_records::{
     DatabaseId, DatabaseRole, DatabaseSummary, PrimaryMarker, RecordsError, marker_files, primaries,
 };
 
-use super::super::declaration::{Declaration, Declared, DeclaringVault, Ownership, SqliteBase, sidecar_of};
+use super::super::declaration::{Declaration, Declared, DeclaringVault, Folder, Ownership, SqliteBase, sidecar_of};
 use super::super::discovery::exists_exactly;
 use super::super::error::RecordIssue;
 use super::super::scan::{Place, holds_notes};
-use super::{Catalogue, Concern};
+use super::{Catalogue, Concern, parent_of};
 
 /// The refusal of one base, standing in place of what the base itself declares.
 #[derive(Debug)]
@@ -102,8 +102,9 @@ impl Catalogue {
         })
     }
 
-    /// Judges again every base the question concerns whose sidecar names no database or calls it a copy.
-    pub(super) fn find_marked(&mut self, vault: DeclaringVault<'_>, concern: Concern<'_>) {
+    /// Judges again every base the question concerns whose sidecar names no database or calls it a copy. `listed` is
+    /// the marker files there are, when the records folder has just been listed.
+    pub(super) fn find_marked(&mut self, vault: DeclaringVault<'_>, concern: Concern<'_>, listed: Option<&[PathBuf]>) {
         let candidates = self.candidates(concern);
         let refused: BTreeSet<String> = self.marked.keys().cloned().collect();
         let bases = &self.bases;
@@ -119,7 +120,7 @@ impl Catalogue {
         if candidates.is_empty() {
             return;
         }
-        let markers = match self.markers(vault) {
+        let markers = match self.markers(vault, listed) {
             Ok(markers) => markers,
             Err(error) => {
                 self.refuse_unmarked(vault, &candidates, &Arc::new(RecordIssue::Database(error)));
@@ -187,7 +188,7 @@ impl Catalogue {
         base: &str,
         origin: &str,
     ) -> Result<Vec<DatabaseId>, RecordsError> {
-        let markers = self.markers(vault)?;
+        let markers = self.markers(vault, None)?;
         Ok(markers
             .iter()
             .filter(|marker| marker.owner.base == origin && self.speaks(vault, base, true, marker))
@@ -299,7 +300,7 @@ impl Catalogue {
         vault: DeclaringVault<'_>,
         base: &str,
     ) -> Result<Option<RecordIssue>, RecordsError> {
-        let markers = self.markers(vault)?;
+        let markers = self.markers(vault, None)?;
         let candidate = Candidate {
             base: base.to_owned(),
             named: None,
@@ -314,8 +315,16 @@ impl Catalogue {
 
     /// Every marker, read again only when one was added, removed, or replaced: a base of notes asks at each of its
     /// files.
-    fn markers(&mut self, vault: DeclaringVault<'_>) -> Result<Arc<[PrimaryMarker]>, RecordsError> {
-        let versions: Vec<_> = marker_files(vault.state_directory)?
+    fn markers(
+        &mut self,
+        vault: DeclaringVault<'_>,
+        listed: Option<&[PathBuf]>,
+    ) -> Result<Arc<[PrimaryMarker]>, RecordsError> {
+        let files = match listed {
+            Some(files) => files.to_vec(),
+            None => marker_files(vault.state_directory)?,
+        };
+        let versions: Vec<_> = files
             .into_iter()
             .map(|file| {
                 let version = std::fs::metadata(&file)
@@ -362,12 +371,13 @@ impl Catalogue {
 
     /// Whether the question is about a path that a base of a narrower folder, naming its database, answers for.
     fn answered_by_a_narrower_base(&self, concern: Concern<'_>, base: &str, declared: &Declared) -> bool {
-        let Concern::Path(path) = concern else {
-            return false;
+        // Whether the base of a narrower folder reaches the files in question.
+        let reaches = |folder: &Folder| match concern {
+            Concern::Every => false,
+            Concern::Path(path) => path != base && path != sidecar_of(base) && folder.holds(path),
+            // A base defined in the folder itself is judged, as it is when its own two files are asked about.
+            Concern::Folder(walked) => parent_of(base) != walked && folder.covers(walked),
         };
-        if path == base || path == sidecar_of(base) {
-            return false;
-        }
         let depth = declared.folder.as_ref().map_or(0, |folder| folder.path.len());
         self.bases.values().any(|watched| {
             watched.declared.as_ref().is_some_and(|other| {
@@ -377,7 +387,7 @@ impl Catalogue {
                     && other
                         .folder
                         .as_ref()
-                        .is_some_and(|folder| folder.path.len() > depth && folder.holds(path))
+                        .is_some_and(|folder| folder.path.len() > depth && reaches(folder))
             })
         })
     }

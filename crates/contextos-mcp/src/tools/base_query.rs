@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use contextos_core::{VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet};
+use contextos_core::{FolderWalk, VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet};
 use contextos_fs::{Filesystem, FsError, ReadTextRequest, SearchFilesRequest};
 use contextos_obsidian::{
     FileMetadata, FrontmatterDocument, LinkCollection, QueryDefinition, QueryFormat, RowContext, ScanRootHint, SortKey,
@@ -267,6 +267,8 @@ fn scan(
         scan_root,
         directories: HashMap::new(),
     };
+    // Each folder is asked about once, at its first candidate, and the answer is dropped with the scan.
+    let mut walks: HashMap<PathBuf, FolderWalk> = HashMap::new();
 
     // `candidates` is bounded only by `MAX_SCANNED_FILES` (search_candidates'
     // own `max_results`), a DoS/memory safety valve far above any realistic
@@ -282,8 +284,16 @@ fn scan(
     let mut diagnostics = Vec::new();
     for candidate in candidates {
         let relative = format!("{prefix}{candidate}");
-        let path = paths.entry(candidate)?;
-        let Some(row) = load_row(filesystem, &path, &relative, graph, keep_body, &mut diagnostics)? else {
+        let ScanEntry { path, folder } = paths.entry(candidate)?;
+        let walk = walks
+            .entry(folder.relative().to_path_buf())
+            .or_insert_with(|| filesystem.walk_folder(&folder));
+        let source = CandidateSource {
+            filesystem,
+            walk,
+            path: &path,
+        };
+        let Some(row) = load_row(&source, &relative, graph, keep_body, &mut diagnostics)? else {
             continue;
         };
         if evaluate_filters(filters, &row.row_context())? {
@@ -571,6 +581,19 @@ fn join_relative(roots: &VaultSet, root_id: VaultRootId, suffix: &str) -> Result
     Ok(VaultPath::try_from(VaultPathInput { roots, raw })?)
 }
 
+/// One candidate's validated path and that of the folder it is directly in.
+struct ScanEntry {
+    path: VaultPath,
+    folder: VaultPath,
+}
+
+/// What one candidate is read through: its folder's walk, and its own path.
+struct CandidateSource<'a> {
+    filesystem: &'a Filesystem,
+    walk: &'a FolderWalk,
+    path: &'a VaultPath,
+}
+
 /// The paths of one scan's candidates, built from the directory the scan walked: each directory on the way to a
 /// candidate is validated once, and each candidate then costs one inspection of its own entry, rather than every
 /// candidate resolving its whole ancestry from the vault root again.
@@ -583,7 +606,7 @@ struct ScanPaths<'a> {
 
 impl ScanPaths<'_> {
     /// The validated path of `candidate`, a path relative to the scan root as the walk reported it.
-    fn entry(&mut self, candidate: &str) -> Result<VaultPath, ToolError> {
+    fn entry(&mut self, candidate: &str) -> Result<ScanEntry, ToolError> {
         let candidate = Path::new(candidate);
         let mut directory = self.scan_root.clone();
         let mut walked = PathBuf::new();
@@ -596,11 +619,15 @@ impl ScanPaths<'_> {
                 .to_str()
                 .ok_or(ToolError::Invalid("vault path must be valid UTF-8"))?;
             if names.peek().is_none() {
-                return Ok(VaultPath::try_from(VaultChildInput {
+                let path = VaultPath::try_from(VaultChildInput {
                     roots: self.roots,
                     parent: &directory,
                     name,
-                })?);
+                })?;
+                return Ok(ScanEntry {
+                    path,
+                    folder: directory,
+                });
             }
             walked.push(name);
             directory = if let Some(known) = self.directories.get(&walked) {
@@ -665,17 +692,17 @@ fn candidate_directory(hint: &str) -> Option<&str> {
 /// scanning) fails the whole query rather than silently reporting empty
 /// backlinks as a real answer.
 fn load_row(
-    filesystem: &Filesystem,
-    path: &VaultPath,
+    candidate: &CandidateSource<'_>,
     relative: &str,
     graph: Option<&VaultSearchService>,
     keep_body: bool,
     diagnostics: &mut Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
 ) -> Result<Option<MatchedRow>, ToolError> {
-    let source = match filesystem.read_text(&ReadTextRequest {
-        path: path.clone(),
+    let request = ReadTextRequest {
+        path: candidate.path.clone(),
         limit: None,
-    }) {
+    };
+    let source = match candidate.filesystem.read_text_in(candidate.walk, &request) {
         Ok(source) => source,
         Err(error @ FsError::Record { .. }) => return Err(error.into()),
         Err(_) => return Ok(None),

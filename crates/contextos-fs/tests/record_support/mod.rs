@@ -210,6 +210,19 @@ impl RecordStore for MemoryRecords {
         }))
     }
 
+    /// Says as a store does of a folder no record is in or below a scope of.
+    fn may_hold_files_in(&self, folder: &VaultPath) -> bool {
+        let relative = folder.portable_relative();
+        let state = self.state();
+        SCOPES
+            .iter()
+            .any(|scope| relative.starts_with(scope.trim_end_matches('/')))
+            || state
+                .records
+                .keys()
+                .any(|record| record.rsplit_once('/').map_or("", |(parent, _)| parent) == relative)
+    }
+
     fn check_folder(&self, folder: &VaultPath) -> Result<(), RecordStoreError> {
         if self.state().unusable.as_deref() == Some(folder.portable_relative().as_str()) {
             return Err(refusal());

@@ -10,6 +10,32 @@ pub struct VaultText {
     pub content_hash: ContentHash,
 }
 
+/// What was told of one folder at one moment, for one walk of the files directly in it. It is kept no longer than that
+/// walk, so that a change made since is seen by the next.
+///
+/// The default says nothing, so that every file is read as a single read would read it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FolderWalk {
+    plain: Option<VaultPath>,
+}
+
+impl FolderWalk {
+    /// A walk of a folder in which there is nothing at the paths directly in it but the files themselves.
+    #[must_use]
+    pub const fn of_plain_files(folder: VaultPath) -> Self {
+        Self { plain: Some(folder) }
+    }
+
+    /// Whether the file at `path` is read as it is on disk, with nothing else asked: only ever a file directly in the
+    /// walked folder.
+    #[must_use]
+    pub fn reads_plainly(&self, path: &VaultPath) -> bool {
+        self.plain.as_ref().is_some_and(|folder| {
+            folder.root_id() == path.root_id() && path.relative().parent() == Some(folder.relative())
+        })
+    }
+}
+
 /// Filesystem kind exposed through the vault discovery port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VaultEntryKind {
@@ -34,6 +60,21 @@ pub trait ReadsVault: Send + Sync {
     ///
     /// Returns the adapter's typed error for every failure other than absence.
     fn read_optional_text(&self, path: &VaultPath) -> Result<Option<VaultText>, Self::Error>;
+
+    /// What to pass to [`ReadsVault::read_optional_text_in`] while reading the files directly in `folder`, for an
+    /// adapter that would otherwise ask the same question at each of them.
+    fn walk_folder(&self, _folder: &VaultPath) -> FolderWalk {
+        FolderWalk::default()
+    }
+
+    /// As [`ReadsVault::read_optional_text`], for one file of a walk of its folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReadsVault::read_optional_text`].
+    fn read_optional_text_in(&self, _walk: &FolderWalk, path: &VaultPath) -> Result<Option<VaultText>, Self::Error> {
+        self.read_optional_text(path)
+    }
 }
 
 /// Consumer-owned port for direct-child discovery.

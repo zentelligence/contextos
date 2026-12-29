@@ -70,6 +70,31 @@ impl contextos_core::ReadsVault for Filesystem {
             Err(error) => Err(error),
         }
     }
+
+    fn walk_folder(&self, folder: &contextos_core::VaultPath) -> contextos_core::FolderWalk {
+        Self::walk_folder(self, folder)
+    }
+
+    fn read_optional_text_in(
+        &self,
+        walk: &contextos_core::FolderWalk,
+        path: &contextos_core::VaultPath,
+    ) -> Result<Option<contextos_core::VaultText>, Self::Error> {
+        match self.read_text_in(
+            walk,
+            &ReadTextRequest {
+                path: path.clone(),
+                limit: None,
+            },
+        ) {
+            Ok(result) => Ok(Some(contextos_core::VaultText {
+                content: result.content,
+                content_hash: result.content_hash,
+            })),
+            Err(FsError::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl contextos_core::ListsVault for Filesystem {

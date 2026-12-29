@@ -80,6 +80,22 @@ impl VaultRecords {
             .collect())
     }
 
+    /// Whether [`Self::governing`] could answer anything but `None` for a file directly in `folder`: whether a base
+    /// that keeps records, or cannot be served, names a folder reaching there. The bases are brought up to date as for
+    /// each of those files, and everything else that question weighs only takes files away from such a base.
+    pub(super) fn any_claim_in(&self, folder: &VaultPath) -> bool {
+        let relative = folder.portable_relative();
+        // Unable to tell, each file is asked about, and says why.
+        let Ok((vault, mut catalogue)) = self.catalogue(folder.root_id()) else {
+            return true;
+        };
+        catalogue.refresh(vault, Concern::Folder(&relative));
+        catalogue.bases().any(|(_, declared)| {
+            !matches!(declared.declaration, Declaration::Notes | Declaration::Copied(_))
+                && declared.folder.as_ref().is_some_and(|folder| folder.covers(&relative))
+        })
+    }
+
     /// The records of `base` that are its own to show: not an index, a sidecar, or a path a narrower base holds.
     pub(super) fn entries_of(&self, root: VaultRootId, base: &SqliteBase) -> Result<Vec<RecordEntry>, RecordIssue> {
         let entries = self.with_database(root, base, |records| {
@@ -289,3 +305,7 @@ impl From<&Declared> for Standing {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "claims_test.rs"]
+mod tests;

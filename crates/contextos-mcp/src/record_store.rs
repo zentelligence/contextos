@@ -410,6 +410,10 @@ impl RecordStore for VaultRecords {
             }))
     }
 
+    fn may_hold_files_in(&self, folder: &VaultPath) -> bool {
+        self.any_claim_in(folder)
+    }
+
     fn check_folder(&self, folder: &VaultPath) -> Result<(), RecordStoreError> {
         let relative = folder.portable_relative();
         let root = folder.root_id();
@@ -630,6 +634,11 @@ impl RecordStore for DerivedReads {
             Err(_) if self.files_where_refused => Ok(None),
             read => read,
         }
+    }
+
+    /// A refused base claims its folder, so this holds whether or not refused records are read as their files.
+    fn may_hold_files_in(&self, folder: &VaultPath) -> bool {
+        self.records.may_hold_files_in(folder)
     }
 
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {
