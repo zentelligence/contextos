@@ -970,6 +970,7 @@ dependencies = [
  "contextos-logging",
  "contextos-markdown",
  "contextos-mcp",
+ "contextos-obsidian",
  "contextos-packages",
  "contextos-service",
  "contextos-workflows",

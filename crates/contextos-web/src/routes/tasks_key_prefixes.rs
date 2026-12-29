@@ -8,6 +8,7 @@
 //! prefixes, degrades to the original behaviour: every task takes the first
 //! configured type and the tasks base's own default series assigns its id.
 
+use contextos_obsidian::BaseSidecar;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -33,10 +34,20 @@ struct FrontmatterReadResult {
     frontmatter: Map<String, Value>,
 }
 
-/// The id prefixes the tasks sidecar declares: the keys of its
-/// `key_prefixes` map, or, for a sidecar still in the single-series form,
-/// its one `key_prefix`. Empty when it declares neither.
+/// The id prefixes a base's sidecar declares, in declaration order, as the server's own codec reads them: a
+/// `key_prefixes` map, the list a base with SQLite as its primary store may use instead, or the single `key_prefix` of
+/// the single-series form.
+///
+/// A sidecar the codec refuses still offers what can be seen without it (the keys of a `key_prefixes` map, else the one
+/// `key_prefix`), so the server is the one to refuse the create and say why.
 pub(super) fn declared_prefixes(frontmatter: &Map<String, Value>) -> Vec<String> {
+    if let Ok(sidecar) = BaseSidecar::try_from(frontmatter) {
+        return sidecar
+            .series()
+            .iter()
+            .map(|series| series.prefix().to_owned())
+            .collect();
+    }
     if let Some(Value::Object(map)) = frontmatter.get("key_prefixes") {
         return map.keys().cloned().collect();
     }

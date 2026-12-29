@@ -411,3 +411,55 @@ async fn a_vault_declared_task_type_and_its_prefix_are_offered_and_used() -> Res
     );
     Ok(())
 }
+
+const RECORD_TASK_TEMPLATE: &str = "---\ntype: task\ncolumns:\n  task_type: {type: text}\n  state: {type: text}\n  \
+    scheduled: {type: date}\n  completed: {type: date}\n---\n";
+
+/// A vault whose tasks base keeps its records in SQLite, so its sidecar lists its prefixes, with `A` as the default.
+fn vault_of_records(prefixes: &str) -> Result<tempfile::TempDir, BoxError> {
+    let vault = tempfile::tempdir()?;
+    write(vault.path(), "index.md", "# Root\n")?;
+    write(vault.path(), "memory/tasks.base", TASKS_BASE_YAML)?;
+    write(vault.path(), "templates/task.md", RECORD_TASK_TEMPLATE)?;
+    write(
+        vault.path(),
+        "memory/tasks.md",
+        &format!(
+            "---\nkey_prefix: A\nkey_format: '{{key_prefix}}-{{key_id}}'\nkey_prefixes: {prefixes}\n\
+             primary: sqlite\ntemplate: '[[templates/task]]'\n\
+             last_create: 2026-01-01T00:00:00Z\nlast_update: 2026-01-01T00:00:00Z\n---\n"
+        ),
+    )?;
+    Ok(vault)
+}
+
+#[tokio::test]
+async fn a_tasks_base_of_records_offers_and_mints_from_its_listed_series() -> Result<(), BoxError> {
+    let vault = vault_of_records("[A, D]")?;
+    let config_dir = tempfile::tempdir()?;
+    let router = router_over(vault.path(), config_dir.path()).await?;
+
+    let (status, form) = get(&router, &format!("/{VAULT_NAME}/tasks/new")).await?;
+    assert_eq!(status, StatusCode::OK, "{form}");
+    assert!(form.contains(r#"value="decision""#), "{form}");
+    assert!(!form.contains(r#"value="question""#), "Q is not declared: {form}");
+
+    let (status, body, headers) = post(
+        &router,
+        r#"{"title": "Pick a store", "task_type": "decision", "entity": "zenith"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(redirect_of(&headers)?, format!("/{VAULT_NAME}/tasks/d-001"));
+    let (_, body, headers) = post(&router, r#"{"title": "Ship it", "entity": "zenith"}"#).await?;
+    assert_eq!(redirect_of(&headers)?, format!("/{VAULT_NAME}/tasks/a-001"), "{body}");
+    assert!(created_notes(vault.path())?.iter().all(|name| name == "index.md"));
+
+    let (status, list) = get(&router, &format!("/{VAULT_NAME}/tasks/")).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(list.contains("Pick a store") && list.contains("Ship it"), "{list}");
+    let (status, detail) = get(&router, &format!("/{VAULT_NAME}/tasks/d-001")).await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail.contains("Pick a store"), "{detail}");
+    Ok(())
+}
