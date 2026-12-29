@@ -88,6 +88,10 @@ To read a file in parts: read part 0, keep its `version`, pass it as `expected_v
 - A stale `expected_hash` is reported as `io/conflict` before the patch or body is judged.
 - The result is `path`, `content_hash` (of the note as written), and `warnings`.
 
+### Records kept in SQLite
+
+A base whose sidecar declares `primary: sqlite` keeps its records in a database in the vault's state directory. Each record has the path it would have as a note, and the tools above work on that path; `base_record_create` keeps its name and schema. A record need not exist as a file, so plain file readers and Git may not see it. See [`record-storage.md`](record-storage.md) for the declaration, what each tool does with a record, the limits, and the `records/*` codes. The bullets below about reserving a key in the sidecar describe a base of notes: for a SQLite base the database counts the keys, and a refused record spends none.
+
 ### Keyed bases and id series
 
 A `.base` has a paired `<name>.md` sidecar, created by `base_create`, that assigns record ids. It can declare several independent id series, each with its own counter: for example `A` for actions and `D` for decisions in one tasks base.
@@ -263,6 +267,8 @@ What this does not cover, so that it is not mistaken for a guarantee:
 | `mermaid_render` | Parse, lay out, and render a Mermaid diagram to SVG |
 
 ## Diagnostics and maintenance
+
+For a vault with SQLite bases, `doctor` also checks their record databases, and `doctor_resolve`, given the `.base` path of a base whose primary database is missing or damaged, rebuilds it from that base's notes. That loses data and needs the operator's approval: see [Doctor and rebuilding a lost database](record-storage.md#doctor-and-rebuilding-a-lost-database).
 
 | Tool | Purpose |
 | --- | --- |

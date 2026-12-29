@@ -98,8 +98,9 @@ resources_list_include = [
   "templates/**",
 ]
 
-# Optional override for derived state storage.
-# - null/unset: platform app-data location (recommended)
+# Optional override for the vault's state storage: derived state, and the record databases of bases kept in SQLite.
+# A primary record database is the only full copy of its records, so back it up separately (see record-storage.md).
+# - null/unset: a folder under ~/.contextos keyed to the vault's path (recommended)
 # - relative path: resolved from vault root
 # - absolute path: used as-is
 state_directory = "/absolute/path/to/derived-state"
