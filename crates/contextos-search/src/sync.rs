@@ -307,11 +307,13 @@ impl<I: IndexesText> TextSearchService<I> {
                     }
                 }
                 OpKind::Move => {
-                    if let Some(from) = event.paths.first().filter(|path| path.root_id() == self.root_id) {
-                        note(self.stage_removal(pending, from));
-                    }
-                    if let Some(to) = event.paths.get(1).filter(|path| path.root_id() == self.root_id) {
-                        note(self.stage_sync(pending, to));
+                    for (from, to) in event.relocations() {
+                        if from.root_id() == self.root_id {
+                            note(self.stage_removal(pending, from));
+                        }
+                        if to.root_id() == self.root_id {
+                            note(self.stage_sync(pending, to));
+                        }
                     }
                 }
                 OpKind::Create | OpKind::Modify | OpKind::Restore => {

@@ -54,6 +54,26 @@ pub(crate) enum RecordIssue {
     Unrepresentable { path: String },
     #[error("{base} could not be marked in its sidecar as having a record database")]
     Stamp { base: String },
+    #[error("the sidecar of {base} holds a database_id that is not one")]
+    InvalidDatabaseId { base: String },
+    #[error("{base} is a copy: another base holds the record database its sidecar names")]
+    DatabaseShared { base: String },
+    #[error("more than one record database names {base} as its owner, and its sidecar names none")]
+    DatabaseAmbiguous { base: String },
+    #[error("{sidecar} names a record database but has no .base file of its name beside it")]
+    SidecarStranded { sidecar: String },
+    #[error("a record database holds the records of {base}, but its sidecar is gone or no longer declares sqlite")]
+    DatabaseUnnamed { base: String },
+    #[error("{path} cannot be moved there without parting a base of records from its sidecar or its records")]
+    BaseMoveUnsupported { path: String },
+    #[error("{base} has a record database that its sidecar does not name yet, so it cannot be moved")]
+    BaseUnstamped { base: String },
+    #[error("{path} is the sidecar of a base of records and is not moved on its own")]
+    SidecarMoveUnsupported { path: String },
+    #[error("{path} is the sidecar of a base of records and is not deleted on its own")]
+    SidecarDeleteUnsupported { path: String },
+    #[error("{base} cannot be deleted while its database holds records")]
+    BaseHoldsRecords { base: String },
     /// The standing refusal of a base that cannot be served, shared by every question about its folder.
     #[error(transparent)]
     Held(Arc<RecordIssue>),
@@ -83,6 +103,16 @@ impl RecordIssue {
             Self::FolderSpansBases { .. } => "records/folder-spans-bases",
             Self::Unrepresentable { .. } => "records/unrepresentable",
             Self::Stamp { .. } => "records/stamp-failed",
+            Self::InvalidDatabaseId { .. } => "records/invalid-database-id",
+            Self::DatabaseShared { .. } => "records/database-shared",
+            Self::DatabaseAmbiguous { .. } => "records/database-ambiguous",
+            Self::SidecarStranded { .. } => "records/sidecar-stranded",
+            Self::DatabaseUnnamed { .. } => "records/database-unnamed",
+            Self::BaseMoveUnsupported { .. } => "records/base-move-unsupported",
+            Self::BaseUnstamped { .. } => "records/base-unstamped",
+            Self::SidecarMoveUnsupported { .. } => "records/sidecar-move-unsupported",
+            Self::SidecarDeleteUnsupported { .. } => "records/sidecar-delete-unsupported",
+            Self::BaseHoldsRecords { .. } => "records/base-holds-records",
             Self::Held(issue) => issue.code(),
             Self::Frontmatter(source) => source.code(),
             Self::Database(source) => source.code(),
@@ -110,7 +140,7 @@ impl RecordIssue {
                 "Importing notes into a database is not supported yet: remove primary: sqlite from the sidecar to keep these records as notes, or declare the sqlite records under a new base with its own folder."
             }
             Self::PrimaryChanged { .. } => {
-                "Put primary: sqlite back in the sidecar. To give up the database's records and keep notes, also remove database_created from the sidecar."
+                "Put primary: sqlite back in the sidecar. To keep notes instead, put it back, delete the records, and then remove both primary and database_id."
             }
             Self::OutsideScope { .. } => {
                 "Omit folder and filename, or name a .md path among this base's own records, and retry."
@@ -118,6 +148,32 @@ impl RecordIssue {
             Self::FolderSpansBases { .. } => "Move or delete the records of one base at a time.",
             Self::Unrepresentable { .. } => "Simplify the frontmatter's values, and retry.",
             Self::Stamp { .. } => "Check that the base's sidecar can be written, and retry.",
+            Self::InvalidDatabaseId { .. } => {
+                "Put back the database_id the server wrote, which is the file name of the base's database in the records folder of the state directory, and retry."
+            }
+            Self::DatabaseShared { .. } => {
+                "Delete the copy's .base and then its sidecar. To start a new base from a copy, remove database_id from its sidecar and give its filters their own folder."
+            }
+            Self::DatabaseAmbiguous { .. } => {
+                "Put the database_id of the database to use in the base's sidecar, and retry."
+            }
+            Self::SidecarStranded { .. } => {
+                "Give the sidecar its base's name: move it beside that .base file as <name>.md, or rename the .base file back."
+            }
+            Self::DatabaseUnnamed { .. } => {
+                "Put back the base's .md sidecar with primary: sqlite and its template; the database is found again by itself. To keep notes instead, delete the records through the base first."
+            }
+            Self::BaseMoveUnsupported { .. } => {
+                "Move the .base file, within its vault and outside dot folders, keeping its .base extension; its sidecar goes with it. Move a folder of records separately."
+            }
+            Self::BaseUnstamped { .. } => {
+                "Write any record of the base, which names its database in the sidecar, and retry."
+            }
+            Self::SidecarMoveUnsupported { .. } => "Move the .base file instead; its sidecar goes with it.",
+            Self::SidecarDeleteUnsupported { .. } => "Delete the records, then the .base file, and the sidecar last.",
+            Self::BaseHoldsRecords { .. } => {
+                "Delete the base's records first. To move the base or rename it, move its .base file."
+            }
             Self::Held(issue) => issue.remediation(),
             Self::Frontmatter(source) => source.remediation(),
             Self::Database(source) => source.remediation(),

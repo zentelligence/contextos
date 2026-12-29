@@ -33,7 +33,12 @@ async fn a_created_record_is_held_in_the_database_and_reads_as_its_note() -> Res
     assert!(!vault.path(FIRST).exists(), "a record is not also a note");
     assert_eq!(vault.databases()?.len(), 1);
     let stamped = vault.file("memory/reading.md")?;
-    assert!(stamped.contains("database_created:"), "{stamped}");
+    let id = vault.database_id("memory/reading.md")?;
+    assert_eq!(
+        vault.databases()?,
+        [vault.state.path().join("records").join(format!("{id}.sqlite"))],
+        "the database is named by the id its sidecar holds"
+    );
     assert!(
         stamped.contains("BOOK: 0"),
         "the database counts the keys, not the sidecar: {stamped}"

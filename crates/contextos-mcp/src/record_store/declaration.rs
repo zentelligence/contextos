@@ -1,6 +1,7 @@
 //! What one base declares about where its records are kept, read from its `.base` file, its sidecar, and, for a base
 //! that keeps them in SQLite, the template that declares their columns.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,14 +11,14 @@ use contextos_obsidian::{
     BaseDocument, BaseSidecar, BaseSidecarError, FrontmatterDocument, RecordStore as DeclaredStore, RecordsFolder,
     records_folder,
 };
-use contextos_records::{RecordColumns, database_file};
+use contextos_records::{DatabaseId, RecordColumns, database_ids, database_summary};
 use serde_json::{Map, Value};
 
 use super::error::RecordIssue;
 use crate::tools::base_record_template::{TemplateProblem, TemplateReader, TemplateSpec, TemplateVault};
 
-/// The sidecar key the server stamps once it has created a base's database.
-pub(super) const DATABASE_CREATED: &str = "database_created";
+/// The sidecar key holding the permanent id of a base's database, which the server stamps once it has created it.
+pub(super) const DATABASE_ID: &str = "database_id";
 
 /// One vault's files as declarations are read from them: the plain files, never the records.
 #[derive(Clone, Copy)]
@@ -40,7 +41,7 @@ impl DeclaringVault<'_> {
 
     /// The file at `relative` as text, unreadable bytes replaced, so that a damaged declaration can still be asked
     /// what it meant; with whether it was text to begin with.
-    fn text(&self, relative: &str) -> Option<(String, bool)> {
+    pub(super) fn text(&self, relative: &str) -> Option<(String, bool)> {
         let path = self.path(relative)?;
         let bytes = self.files.read_attachment(&AttachmentRequest { path }).ok()?.bytes;
         let text = String::from_utf8_lossy(&bytes);
@@ -48,8 +49,91 @@ impl DeclaringVault<'_> {
         Some((text.into_owned(), exact))
     }
 
-    fn database_exists(&self, base: &str) -> bool {
-        database_file(self.state_directory, base).try_exists().unwrap_or(true)
+    /// The databases that record the base at `base` as their owner. One that cannot be read can be attributed to no
+    /// base, so it is passed over.
+    pub(super) fn databases_owned_by(&self, base: &str) -> Vec<DatabaseId> {
+        let ids = database_ids(self.state_directory).unwrap_or_else(|error| {
+            tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
+            BTreeSet::default()
+        });
+        ids.into_iter()
+            .filter(|id| match database_summary(self.state_directory, id) {
+                Ok(summary) => summary.is_some_and(|summary| summary.owner.base == base),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "a record database could not be read");
+                    false
+                }
+            })
+            .collect()
+    }
+
+    /// What the file at `sidecar` says about a record database, or `None` when there is no such file.
+    pub(super) fn sidecar_facts(&self, sidecar: &str) -> Option<SidecarFacts> {
+        if !self.root.path().join(sidecar).is_file() {
+            return None;
+        }
+        let Some((text, exact)) = self.text(sidecar) else {
+            return Some(SidecarFacts::Unreadable { sqlite: false });
+        };
+        let parsed = FrontmatterDocument::try_from(text.as_str()).ok().filter(|_| exact);
+        let Some(document) = parsed else {
+            return Some(SidecarFacts::Unreadable {
+                sqlite: mentions_records(&text),
+            });
+        };
+        let frontmatter = document.frontmatter();
+        let named_sqlite = frontmatter.get("primary").and_then(Value::as_str) == Some("sqlite");
+        Some(SidecarFacts::Read {
+            sqlite: named_sqlite || frontmatter.contains_key(DATABASE_ID),
+            id: frontmatter
+                .get(DATABASE_ID)
+                .map_or(HeldId::Absent, |value| match SidecarId::from(value).0 {
+                    Some(id) => HeldId::Valid(id),
+                    None => HeldId::Invalid,
+                }),
+        })
+    }
+}
+
+/// What a sidecar says about a record database, read without judging the rest of its declaration.
+pub(super) enum SidecarFacts {
+    Read { sqlite: bool, id: HeldId },
+    Unreadable { sqlite: bool },
+}
+
+impl SidecarFacts {
+    /// Whether the sidecar is that of a base of records.
+    pub(super) const fn is_sqlite(&self) -> bool {
+        match self {
+            Self::Read { sqlite, .. } | Self::Unreadable { sqlite } => *sqlite,
+        }
+    }
+
+    /// The valid id the sidecar holds.
+    pub(super) const fn id(&self) -> Option<&DatabaseId> {
+        match self {
+            Self::Read {
+                id: HeldId::Valid(id), ..
+            } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// What a sidecar holds as its `database_id`.
+pub(super) enum HeldId {
+    Absent,
+    /// Something that is not an id.
+    Invalid,
+    Valid(DatabaseId),
+}
+
+/// A sidecar's `database_id`, checked before it can name a file.
+struct SidecarId(Option<DatabaseId>);
+
+impl From<&Value> for SidecarId {
+    fn from(value: &Value) -> Self {
+        Self(value.as_str().and_then(|text| DatabaseId::try_from(text).ok()))
     }
 }
 
@@ -83,11 +167,13 @@ impl Folder {
 /// A base whose records are kept in SQLite and whose declaration can be used.
 #[derive(Debug)]
 pub(super) struct SqliteBase {
-    /// The `.base` file's vault-relative path, which also names its database.
+    /// The `.base` file's vault-relative path.
     pub(super) base: String,
     pub(super) columns: RecordColumns,
-    /// Whether the sidecar says a database has been created for this base.
-    pub(super) stamped: bool,
+    /// The id of the base's database, once one has been created and the sidecar stamped with it.
+    pub(super) id: Option<DatabaseId>,
+    /// The folder the base's filters confine its records to.
+    pub(super) folder: Folder,
     /// Whether the sidecar counts any record written before there was a database.
     pub(super) assigned: bool,
     /// Whether every record is also written as a note at its path.
@@ -111,6 +197,10 @@ pub(super) struct Declared {
     pub(super) folder: Option<Folder>,
     /// The template's vault-relative path, when one was resolved, so that a change to it is noticed.
     pub(super) template: Option<String>,
+    /// The database the sidecar names, when it names one validly.
+    pub(super) id: Option<DatabaseId>,
+    /// Whether another base holds that database, so that this one is a copy of it.
+    pub(super) copy: bool,
 }
 
 /// A base to read: its vault, its `.base` file, and the folder it named when last read.
@@ -145,6 +235,8 @@ impl From<BaseToRead<'_>> for Declared {
             declaration: Declaration::Notes,
             folder,
             template: None,
+            id: None,
+            copy: false,
         };
         let sidecar = sidecar_of(base);
         if !vault.root.path().join(&sidecar).exists() {
@@ -153,18 +245,19 @@ impl From<BaseToRead<'_>> for Declared {
         let unreadable =
             || Declaration::Unusable(Arc::new(RecordIssue::UnreadableDeclaration { base: base.to_owned() }));
         let Some((text, exact)) = vault.text(&sidecar) else {
-            if vault.database_exists(base) {
+            if !vault.databases_owned_by(base).is_empty() {
                 declared.declaration = unreadable();
             }
             return declared;
         };
         let parsed = FrontmatterDocument::try_from(text.as_str()).ok().filter(|_| exact);
         let Some(frontmatter) = parsed.map(|document| document.frontmatter().clone()) else {
-            if mentions_records(&text) || vault.database_exists(base) {
+            if mentions_records(&text) || !vault.databases_owned_by(base).is_empty() {
                 declared.declaration = unreadable();
             }
             return declared;
         };
+        declared.id = frontmatter.get(DATABASE_ID).and_then(|value| SidecarId::from(value).0);
         match StorageKeys::from(&frontmatter) {
             StorageKeys::Notes => return declared,
             StorageKeys::Refused(refusal) => {
@@ -194,7 +287,7 @@ impl From<BaseToRead<'_>> for Declared {
 /// Whether a sidecar that cannot be parsed still visibly says something about a record database.
 fn mentions_records(text: &str) -> bool {
     text.lines().any(|line| {
-        line.starts_with(DATABASE_CREATED)
+        line.starts_with(DATABASE_ID)
             || ((line.starts_with("primary:") || line.starts_with("secondary:")) && line.contains("sqlite"))
     })
 }
@@ -235,7 +328,7 @@ impl From<&Map<String, Value>> for StorageKeys {
         if database_is_primary {
             return Self::Primary;
         }
-        if frontmatter.contains_key(DATABASE_CREATED) {
+        if frontmatter.contains_key(DATABASE_ID) {
             return Self::Refused(Refusal::PrimaryChanged);
         }
         Self::Notes
@@ -258,9 +351,15 @@ fn sqlite_base(
     if base == crate::events_folder::EVENTS_BASE && frontmatter.contains_key("event_kinds") {
         return Err(RecordIssue::EventsUnsupported { base: owned() });
     }
-    if folder.is_none() {
-        return Err(RecordIssue::NoFolder { base: owned() });
-    }
+    let folder = folder.cloned().ok_or_else(|| RecordIssue::NoFolder { base: owned() })?;
+    let id = frontmatter
+        .get(DATABASE_ID)
+        .map(|value| {
+            SidecarId::from(value)
+                .0
+                .ok_or_else(|| RecordIssue::InvalidDatabaseId { base: owned() })
+        })
+        .transpose()?;
     let declaration = sidecar.series_templates();
     let link = declaration
         .template_for(None)
@@ -286,7 +385,8 @@ fn sqlite_base(
         SqliteBase {
             base: owned(),
             columns,
-            stamped: frontmatter.contains_key(DATABASE_CREATED),
+            id,
+            folder,
             assigned: sidecar.series().iter().any(|series| series.last_id() > 0),
             notes: sidecar.storage().secondary() == Some(DeclaredStore::Notes),
         },

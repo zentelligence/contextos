@@ -1,12 +1,11 @@
-//! One base's records in one SQLite database, `records/<digest of the base's path>.sqlite` in the state directory.
+//! One base's records in one SQLite database, `records/<database id>.sqlite` in the state directory.
 //!
 //! When SQLite is a base's primary store this file is the only copy of its records, so it is opened for durability
 //! rather than speed: a rollback journal, which leaves one self-contained file between writes, and full syncing.
 //! Writers are already serialised by the vault's write lock. A missing or damaged file is always reported, never
 //! replaced.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,18 +13,16 @@ use contextos_core::ContentHash;
 use rusqlite::types::{Type, Value as SqlValue, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params, params_from_iter};
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::columns::ID;
 use crate::exports;
+use crate::identity::{DatabaseId, FOLDER, Owner, database_file};
 use crate::{ColumnType, RecordColumns, RecordColumnsError, RecordsError};
 
 /// The layout of the tables below, kept in `user_version`.
 const LAYOUT: i64 = 1;
-/// The folder under the state directory that holds every record database.
-const FOLDER: &str = "records";
 /// How long a statement waits for another process's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -72,55 +69,21 @@ pub struct RecordEntry {
     pub revision: i64,
 }
 
-/// Which database to open: the state directory it lives under, the base it belongs to, and the declared columns.
+/// Which database to open: the state directory it lives under, its id, the base asking for it, and the declared
+/// columns. Whether the database is that base's to use is for the caller to settle from its [`Owner`].
 #[derive(Clone, Debug)]
 pub struct RecordDatabase {
     pub state_directory: PathBuf,
-    /// The `.base` file's vault-relative path, with `/` separators.
-    pub base: String,
+    pub id: DatabaseId,
+    /// The base's `.base` file and records folder, which a new database records as its owner.
+    pub owner: Owner,
     pub columns: RecordColumns,
 }
 
 impl RecordDatabase {
     fn file(&self) -> PathBuf {
-        database_file(&self.state_directory, &self.base)
+        database_file(&self.state_directory, &self.id)
     }
-}
-
-/// Returns where the database of the base at `base` (vault-relative, with `/` separators) is kept under
-/// `state_directory`, whether or not it exists.
-#[must_use]
-pub fn database_file(state_directory: &Path, base: &str) -> PathBuf {
-    let digest = Sha256::digest(base.as_bytes());
-    let mut name = String::with_capacity(71);
-    for byte in digest {
-        let _ = write!(name, "{byte:02x}");
-    }
-    name.push_str(".sqlite");
-    state_directory.join(FOLDER).join(name)
-}
-
-/// Every record database in the state directory, none when it has never held one. Another process may have created
-/// some of them.
-///
-/// # Errors
-///
-/// Returns the failure to read the folder that holds them.
-pub fn database_files(state_directory: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
-    let entries = match std::fs::read_dir(state_directory.join(FOLDER)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(error) => return Err(error),
-    };
-    let mut files = BTreeSet::new();
-    for entry in entries {
-        let path = entry?.path();
-        // A journal beside a database comes and goes with each write to it.
-        if path.extension().is_some_and(|extension| extension == "sqlite") {
-            files.insert(path);
-        }
-    }
-    Ok(files)
 }
 
 /// An open record database.
@@ -143,11 +106,13 @@ impl SqliteRecords {
     pub fn create(database: RecordDatabase) -> Result<Self, RecordsError> {
         let file = database.file();
         let folder_failed = |source| RecordsError::Folder {
-            base: database.base.clone(),
+            base: database.owner.base.clone(),
             source,
         };
         if file.try_exists().map_err(folder_failed)? {
-            return Err(RecordsError::Exists { base: database.base });
+            return Err(RecordsError::Exists {
+                base: database.owner.base,
+            });
         }
         std::fs::create_dir_all(database.state_directory.join(FOLDER)).map_err(folder_failed)?;
         let unfinished = file.with_extension("new");
@@ -155,17 +120,15 @@ impl SqliteRecords {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(folder_failed(error)),
             _ => {}
         }
-        let connection = connect(&unfinished, OpenFlags::SQLITE_OPEN_CREATE)
-            .map_err(|source| storage_error(&database.base, source))?;
-        lay_out(&connection, &database).map_err(|source| storage_error(&database.base, source))?;
-        connection
-            .close()
-            .map_err(|(_, source)| storage_error(&database.base, source))?;
+        let failed = |source| storage_error(&database.owner.base, source);
+        let connection = connect(&unfinished, OpenFlags::SQLITE_OPEN_CREATE).map_err(failed)?;
+        lay_out(&connection, &database).map_err(failed)?;
+        connection.close().map_err(|(_, source)| failed(source))?;
         std::fs::rename(&unfinished, &file).map_err(folder_failed)?;
         Self::open(database)
     }
 
-    /// Opens a base's database, adding any column its template has gained.
+    /// Opens a database, adding any column its base's template has gained.
     ///
     /// # Errors
     ///
@@ -173,27 +136,14 @@ impl SqliteRecords {
     /// longer declares a stored column as it was, and otherwise why the file cannot be used.
     pub fn open(database: RecordDatabase) -> Result<Self, RecordsError> {
         let file = database.file();
-        let RecordDatabase { base, columns, .. } = database;
+        let RecordDatabase { owner, columns, .. } = database;
+        let base = owner.base;
         match file.try_exists() {
             Ok(true) => {}
             Ok(false) => return Err(RecordsError::Missing { base }),
             Err(source) => return Err(RecordsError::Folder { base, source }),
         }
-        let failed = |source| storage_error(&base, source);
-        let mut connection = connect(&file, OpenFlags::empty()).map_err(failed)?;
-        let layout: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(failed)?;
-        if layout != LAYOUT {
-            return Err(RecordsError::Incompatible { base });
-        }
-        let owner: Option<String> = connection
-            .query_row("SELECT base FROM owner", [], |row| row.get(0))
-            .optional()
-            .map_err(failed)?;
-        if owner.as_deref() != Some(base.as_str()) {
-            return Err(RecordsError::Incompatible { base });
-        }
+        let mut connection = connect_existing(&file, &base)?;
         add_new_columns(&mut connection, &base, &columns)?;
         Ok(Self {
             connection,
@@ -538,6 +488,19 @@ fn connect(file: &Path, extra: OpenFlags) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Connects to a database that is there, refusing one laid out in a way this server does not know.
+pub(crate) fn connect_existing(file: &Path, base: &str) -> Result<Connection, RecordsError> {
+    let failed = |source| storage_error(base, source);
+    let connection = connect(file, OpenFlags::empty()).map_err(failed)?;
+    let layout: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(failed)?;
+    if layout != LAYOUT {
+        return Err(RecordsError::Incompatible { base: base.to_owned() });
+    }
+    Ok(connection)
+}
+
 /// Creates the tables. Internal columns start with an underscore, which no declared column can.
 fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Result<()> {
     let fields: Vec<String> = database
@@ -554,7 +517,8 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
         .collect();
     connection.execute_batch(&format!(
         "BEGIN;
-         CREATE TABLE owner (base TEXT NOT NULL, revision INTEGER NOT NULL) STRICT;
+         CREATE TABLE owner (base TEXT NOT NULL, folder TEXT NOT NULL, subfolders INTEGER NOT NULL, \
+             revision INTEGER NOT NULL) STRICT;
          CREATE TABLE counters (prefix TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, last INTEGER NOT NULL) STRICT;
          CREATE TABLE declared (name TEXT NOT NULL PRIMARY KEY, type TEXT NOT NULL) STRICT;
          CREATE TABLE records (_path TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, {}, _body TEXT NOT NULL, \
@@ -565,8 +529,12 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
         exports::TABLE
     ))?;
     connection.execute(
-        "INSERT INTO owner (base, revision) VALUES (?, 0)",
-        params![database.base],
+        "INSERT INTO owner (base, folder, subfolders, revision) VALUES (?, ?, ?, 0)",
+        params![
+            database.owner.base,
+            database.owner.folder,
+            database.owner.includes_subfolders
+        ],
     )?;
     for column in database.columns.columns() {
         declare(connection, column.name(), column.column_type())?;

@@ -4,11 +4,17 @@
 //! A base's sidecar says whether it keeps its records in SQLite; the folder its filters name says which paths are its
 //! records: every `.md` path there except each folder's `index.md`, any base's sidecar, and the paths of a base of a
 //! narrower folder. A record reads as the note text rendered from its stored fields.
+//!
+//! A base's database has a permanent id, which the sidecar holds, so renaming the two files changes nothing but the
+//! path the database records as its owner, at the next write.
 
+mod base_files;
 mod catalogue;
 mod database;
 mod declaration;
+mod discovery;
 mod error;
+mod identity;
 mod note;
 mod notes;
 mod router;
@@ -17,18 +23,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, RecordEntry,
     RecordListing, RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId,
-    VaultSet, WriteMutation, WriteOutcome, frontmatter_timestamp,
+    VaultSet, WriteMutation, WriteOutcome,
 };
-use contextos_fs::{Filesystem, ReadTextRequest};
-use contextos_obsidian::FrontmatterDocument;
-use contextos_records::{Record, RecordsError, SqliteRecords, StoredRecord};
-use serde_json::{Map, Value};
+use contextos_fs::Filesystem;
+use contextos_records::{Record, RecordsError, StoredRecord};
 
 use self::catalogue::{Catalogue, Concern};
-use self::database::{DatabaseOf, Databases};
-use self::declaration::{DATABASE_CREATED, Declaration, Declared, DeclaringVault, Folder, SqliteBase, sidecar_of};
+use self::database::Databases;
+use self::declaration::{Declaration, Declared, DeclaringVault, Folder, SqliteBase};
 pub(crate) use self::error::RecordIssue;
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
 pub(crate) use self::router::NoteRouter;
@@ -113,9 +117,12 @@ impl VaultRecords {
             catalogue
                 .bases()
                 .find(|(path, _)| *path == relative)
-                .map(|(_, declared)| declared.declaration.clone())
+                .map(|(_, declared)| (declared.declaration.clone(), declared.copy))
         };
-        match declared {
+        if let Some((_, true)) = declared {
+            return Err(RecordIssue::DatabaseShared { base: relative }.into());
+        }
+        match declared.map(|(declaration, _)| declaration) {
             Some(Declaration::Unusable(issue)) => Err(issue.as_ref().into()),
             Some(Declaration::Sqlite(sqlite)) => Ok(self.with_database(root, &sqlite, |_| Ok(()))?),
             Some(Declaration::Notes) | None => Ok(()),
@@ -248,24 +255,6 @@ impl VaultRecords {
         }
     }
 
-    fn with_database<T>(
-        &self,
-        root: VaultRootId,
-        base: &SqliteBase,
-        operation: impl FnOnce(Option<&mut SqliteRecords>) -> Result<T, RecordIssue>,
-    ) -> Result<T, RecordIssue> {
-        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
-            base: base.base.clone(),
-        })?;
-        self.databases.with(
-            DatabaseOf {
-                base,
-                state_directory: vault.state_directory,
-            },
-            operation,
-        )
-    }
-
     /// The stored record at exactly `path` with the text it reads as, or `None` when there is none.
     fn stored(
         &self,
@@ -289,49 +278,6 @@ impl VaultRecords {
                 Ok((stored, note))
             })
             .transpose()
-    }
-
-    /// Creates the database of a new base and stamps its sidecar, leaving a base that has both as it is.
-    fn ready(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
-        let failed = || RecordIssue::Stamp {
-            base: base.base.clone(),
-        };
-        let (vault, _) = self.vault(root).ok_or_else(failed)?;
-        self.databases.create_if_new(DatabaseOf {
-            base,
-            state_directory: vault.state_directory,
-        })?;
-        if base.stamped {
-            return Ok(());
-        }
-        let writer = self.writer.get().and_then(Weak::upgrade).ok_or_else(failed)?;
-        let path = vault.path(&sidecar_of(&base.base)).ok_or_else(failed)?;
-        let source = self
-            .files
-            .read_text(&ReadTextRequest {
-                path: path.clone(),
-                limit: None,
-            })
-            .map_err(|_| failed())?;
-        let mut document = FrontmatterDocument::try_from(source.content.as_str())?;
-        if document.frontmatter().contains_key(DATABASE_CREATED) {
-            return Ok(());
-        }
-        let stamp = Value::String(frontmatter_timestamp(self.clock.now()));
-        document.merge_frontmatter(Map::from_iter([(DATABASE_CREATED.to_owned(), stamp)]));
-        let result = writer
-            .write_file(&WriteMutation {
-                path,
-                content: String::try_from(&document)?.into(),
-                expected_hash: Some(source.content_hash),
-                force: false,
-                origin: Origin::Internal("record-database".to_owned()),
-            })
-            .map_err(|_| failed())?;
-        for warning in result.warnings {
-            tracing::warn!(code = warning.code, "a sidecar stamp was written but not fully routed");
-        }
-        Ok(())
     }
 
     /// The base a record mutation at `path` belongs to.
@@ -358,8 +304,8 @@ impl VaultRecords {
         Ok(catalogue
             .bases()
             .filter_map(|(_, declared)| match &declared.declaration {
-                Declaration::Sqlite(base) => Some(Arc::clone(base)),
-                Declaration::Notes | Declaration::Unusable(_) => None,
+                Declaration::Sqlite(base) if !declared.copy => Some(Arc::clone(base)),
+                Declaration::Sqlite(_) | Declaration::Notes | Declaration::Unusable(_) => None,
             })
             .collect())
     }
@@ -371,10 +317,25 @@ impl VaultRecords {
         catalogue.refresh(vault, Concern::Every);
         Ok(catalogue
             .bases()
-            .filter_map(|(_, declared)| {
+            .filter_map(|(path, declared)| {
                 let folder = declared.folder.clone();
                 let base = match &declared.declaration {
                     Declaration::Notes => return None,
+                    // A copy makes nothing unreadable where the original, or another base, holds the folder.
+                    _ if declared.copy => {
+                        let held_otherwise = folder.as_ref().is_some_and(|folder| {
+                            matches!(
+                                deepest(&catalogue, |other| {
+                                    other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
+                                }),
+                                Some(Ok(Some(_)))
+                            )
+                        });
+                        if held_otherwise {
+                            return None;
+                        }
+                        Err(Arc::new(RecordIssue::DatabaseShared { base: path.to_owned() }))
+                    }
                     Declaration::Unusable(issue) => Err(Arc::clone(issue)),
                     Declaration::Sqlite(base) => {
                         let holder = folder.as_ref().and_then(|folder| {
@@ -459,27 +420,35 @@ fn record_name(path: &str) -> bool {
 }
 
 /// The base of the narrowest folder among those `applies` selects, when it is one that keeps records in SQLite or
-/// cannot be served. A base of notes claims nothing, so it narrows nothing.
+/// cannot be served. A base of notes claims nothing, so it narrows nothing. At one depth a stranded sidecar comes
+/// before a base, and a base before a copy of one.
 fn deepest(catalogue: &Catalogue, applies: impl Fn(&Declared) -> bool) -> Option<Result<Governing, RecordIssue>> {
-    let mut narrowest: Option<(usize, &str, &Declared)> = None;
+    let mut narrowest: Option<(Claim, &str, &Declared)> = None;
     let mut shared = None;
     for (base, declared) in catalogue.bases() {
         if matches!(declared.declaration, Declaration::Notes) || !applies(declared) {
             continue;
         }
-        let Some(depth) = declared.folder.as_ref().map(|folder| folder.path.len()) else {
+        let Some(folder) = declared.folder.as_ref() else {
             continue;
         };
+        let claim = Claim {
+            depth: folder.path.len(),
+            standing: Standing::from(declared),
+        };
         match narrowest {
-            Some((deepest, _, _)) if depth < deepest => {}
-            Some((deepest, other, _)) if depth == deepest => shared = Some((other, base)),
+            Some((strongest, _, _)) if claim < strongest => {}
+            Some((strongest, other, _)) if claim == strongest => shared = Some((other, base)),
             _ => {
-                narrowest = Some((depth, base, declared));
+                narrowest = Some((claim, base, declared));
                 shared = None;
             }
         }
     }
-    let (_, _, declared) = narrowest?;
+    let (claim, base, declared) = narrowest?;
+    if claim.standing == Standing::Copy {
+        return Some(Err(RecordIssue::DatabaseShared { base: base.to_owned() }));
+    }
     Some(match (shared, &declared.declaration) {
         (Some((base, other)), _) => Err(RecordIssue::FolderShared {
             base: base.to_owned(),
@@ -489,6 +458,34 @@ fn deepest(catalogue: &Catalogue, applies: impl Fn(&Declared) -> bool) -> Option
         (None, Declaration::Sqlite(sqlite)) => Ok(Some(Arc::clone(sqlite))),
         (None, Declaration::Notes) => Ok(None),
     })
+}
+
+/// How strong a base's claim to a folder is: the narrower folder first, then what kind of claimant it is.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Claim {
+    depth: usize,
+    standing: Standing,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Standing {
+    Copy,
+    Base,
+    Stranded,
+}
+
+impl From<&Declared> for Standing {
+    fn from(declared: &Declared) -> Self {
+        let stranded = matches!(&declared.declaration, Declaration::Unusable(issue)
+            if matches!(issue.as_ref(), RecordIssue::SidecarStranded { .. }));
+        if stranded {
+            Self::Stranded
+        } else if declared.copy {
+            Self::Copy
+        } else {
+            Self::Base
+        }
+    }
 }
 
 impl RecordStore for VaultRecords {
@@ -635,7 +632,7 @@ impl RecordStore for VaultRecords {
 
     fn delete(&self, request: &DeleteMutation) -> Result<DeleteOutcome, RecordStoreError> {
         let (base, relative) = self.claimed(&request.path)?;
-        self.with_database(request.path.root_id(), &base, |records| {
+        self.changing(request.path.root_id(), &base, |records| {
             let missing = || RecordsError::NotFound {
                 base: base.base.clone(),
                 path: relative.clone(),
@@ -654,10 +651,18 @@ impl RecordStore for VaultRecords {
         })
     }
 
+    fn check_move(&self, request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
+        self.companion_of(request)
+    }
+
+    fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        self.check_removal(request)
+    }
+
     fn move_record(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError> {
         let (base, from) = self.claimed(&request.source)?;
         let to = request.destination.portable_relative();
-        self.with_database(request.source.root_id(), &base, |records| {
+        self.changing(request.source.root_id(), &base, |records| {
             let records = records.ok_or_else(|| RecordsError::NotFound {
                 base: base.base.clone(),
                 path: from.clone(),
@@ -667,12 +672,13 @@ impl RecordStore for VaultRecords {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 
     fn delete_folder(&self, request: &DeleteMutation) -> Result<DeleteOutcome, RecordStoreError> {
         if let Some((base, paths)) = self.below(&request.path)? {
-            self.with_database(request.path.root_id(), &base, |records| {
+            self.changing(request.path.root_id(), &base, |records| {
                 Ok(records.map_or(Ok(()), |records| records.delete_paths(&paths))?)
             })?;
         }
@@ -687,13 +693,14 @@ impl RecordStore for VaultRecords {
         if let Some((base, _)) = self.below(&request.source)? {
             let from = request.source.portable_relative();
             let to = request.destination.portable_relative();
-            self.with_database(request.source.root_id(), &base, |records| {
+            self.changing(request.source.root_id(), &base, |records| {
                 Ok(records.map_or(Ok(0), |records| records.move_folder(&from, &to))?)
             })?;
         }
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 }
@@ -759,5 +766,13 @@ impl RecordStore for DerivedReads {
 
     fn move_folder(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError> {
         self.0.move_folder(request)
+    }
+
+    fn check_move(&self, request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
+        self.0.check_move(request)
+    }
+
+    fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        self.0.check_delete(request)
     }
 }

@@ -105,7 +105,7 @@ async fn a_secondary_store_other_than_notes_beside_sqlite_is_refused() -> Result
 
 #[tokio::test]
 async fn a_base_that_was_given_a_database_cannot_quietly_go_back_to_notes() -> Result<(), BoxError> {
-    let vault = RecordVault::declared("database_created: 2026-12-29T10:00:00+11:00\n")?;
+    let vault = RecordVault::declared("database_id: 0123456789abcdef0123456789abcdef\n")?;
 
     assert_folder_refused(&vault, "records/primary-changed").await
 }
@@ -184,7 +184,7 @@ async fn indexes_sidecars_and_narrower_bases_are_not_records_of_a_wider_one() ->
     assert!(
         sidecar_read["content"]
             .as_str()
-            .is_some_and(|text| text.contains("database_created"))
+            .is_some_and(|text| text.contains("database_id"))
     );
     assert!(vault.path("memory/reading/shelf.md").exists());
     let mut outside = book("next");

@@ -39,6 +39,7 @@ impl AppliesMutations for RecordingAdapter {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 

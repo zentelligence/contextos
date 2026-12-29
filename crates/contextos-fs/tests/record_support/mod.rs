@@ -33,6 +33,8 @@ struct State {
     refuse_mutations: bool,
     unusable: Option<String>,
     custody: BTreeMap<String, NoteCustody>,
+    /// The file the store says must move along with whatever is moved.
+    companion: Option<(VaultPath, VaultPath)>,
     calls: usize,
 }
 
@@ -93,6 +95,11 @@ impl MemoryRecords {
         self.state().unusable = Some(folder.to_owned());
     }
 
+    /// Names `companion` as the file that must move with the next file moved.
+    pub fn pair(&self, companion: (VaultPath, VaultPath)) {
+        self.state().companion = Some(companion);
+    }
+
     /// Says what becomes of the file at `path`.
     pub fn assign(&self, path: &str, custody: NoteCustody) {
         self.state().custody.insert(path.to_owned(), custody);
@@ -113,6 +120,10 @@ impl MemoryRecords {
 }
 
 impl RecordStore for MemoryRecords {
+    fn check_move(&self, _request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
+        Ok(self.state().companion.clone())
+    }
+
     fn custody(&self, path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
         let held = self.state().custody.get(&path.portable_relative()).copied();
         Ok(held.unwrap_or_default())
@@ -215,6 +226,7 @@ impl RecordStore for MemoryRecords {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 
@@ -246,6 +258,7 @@ impl RecordStore for MemoryRecords {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 }

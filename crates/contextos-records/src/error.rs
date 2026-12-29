@@ -73,7 +73,7 @@ impl RecordsError {
     pub const fn remediation(&self) -> &'static str {
         match self {
             Self::Missing { .. } => {
-                "Restore the database from a backup. A vault folder that was moved or renamed looks for its databases under a new state directory: move the old one's records folder there, or set state_directory. A renamed or moved .base file looks for a database under its new path: move it back."
+                "Restore the database from a backup. A vault folder that was moved or renamed looks for its databases under a new state directory: move the old one's records folder there, or set state_directory."
             }
             Self::Exists { .. } => "Open the existing database, or move it away first if its records are not wanted.",
             Self::Incompatible { .. } => "Update every contextos on this host to the same version, and retry.",

@@ -1,0 +1,179 @@
+//! Which database is whose. A database has a permanent id, which its base's sidecar holds and its file is named by, so
+//! that it stays the base's own however the `.base` file is renamed. The database records the base that last wrote to
+//! it, and the folder that base's filters named then.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+
+use crate::store::{connect_existing, storage_error, time_text};
+use crate::{RecordsError, SqliteRecords};
+
+/// The folder under the state directory that holds every record database.
+pub(crate) const FOLDER: &str = "records";
+/// How many hexadecimal digits an id has.
+const ID_DIGITS: usize = 32;
+
+/// A record database's permanent id: 32 lower-case hexadecimal digits.
+///
+/// An id is read from a sidecar, which anyone may have written, and becomes a file name. Nothing else is one, so no
+/// id can name a path, and no two differ only by case.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DatabaseId(String);
+
+/// The text given is not a database id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("a database id is 32 lower-case hexadecimal digits")]
+pub struct InvalidDatabaseId;
+
+impl TryFrom<&str> for DatabaseId {
+    type Error = InvalidDatabaseId;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        let plain = value.len() == ID_DIGITS && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        plain.then(|| Self(value.to_owned())).ok_or(InvalidDatabaseId)
+    }
+}
+
+impl AsRef<str> for DatabaseId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a new database's id is derived from: the base it is made for, and when.
+#[derive(Clone, Copy, Debug)]
+pub struct NewDatabase<'a> {
+    /// The `.base` file's vault-relative path, with `/` separators.
+    pub base: &'a str,
+    pub at: OffsetDateTime,
+}
+
+impl From<NewDatabase<'_>> for DatabaseId {
+    fn from(value: NewDatabase<'_>) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(value.base.as_bytes());
+        // No path holds a NUL, so the two parts cannot run into each other.
+        digest.update([0]);
+        digest.update(time_text(value.at).as_bytes());
+        let mut id = String::with_capacity(ID_DIGITS);
+        for byte in digest.finalize().iter().take(ID_DIGITS / 2) {
+            let _ = write!(id, "{byte:02x}");
+        }
+        Self(id)
+    }
+}
+
+/// The base a database belongs to, as it stood at the last write.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Owner {
+    /// The `.base` file's vault-relative path, with `/` separators.
+    pub base: String,
+    /// The vault-relative folder the base's filters confined its records to.
+    pub folder: String,
+    pub includes_subfolders: bool,
+}
+
+/// What can be told of a database without opening it for its records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DatabaseSummary {
+    pub owner: Owner,
+    pub holds_records: bool,
+}
+
+/// Returns where the database with `id` is kept under `state_directory`, whether or not it exists.
+#[must_use]
+pub fn database_file(state_directory: &Path, id: &DatabaseId) -> PathBuf {
+    state_directory.join(FOLDER).join(format!("{}.sqlite", id.as_ref()))
+}
+
+/// The id of every record database in the state directory, none when it has never held one. Another process may have
+/// created some of them.
+///
+/// # Errors
+///
+/// Returns the failure to read the folder that holds them.
+pub fn database_ids(state_directory: &Path) -> std::io::Result<BTreeSet<DatabaseId>> {
+    let entries = match std::fs::read_dir(state_directory.join(FOLDER)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        // A journal beside a database comes and goes with each write to it.
+        if path.extension().is_some_and(|extension| extension == "sqlite")
+            && let Some(Ok(id)) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(DatabaseId::try_from)
+        {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Returns the owner of the database with `id` and whether it holds any record, or `None` when there is no such
+/// database. Nothing is written.
+///
+/// # Errors
+///
+/// Returns why the file cannot be read as a record database.
+pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Option<DatabaseSummary>, RecordsError> {
+    let file = database_file(state_directory, id);
+    let name = || id.as_ref().to_owned();
+    match file.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(source) => return Err(RecordsError::Folder { base: name(), source }),
+    }
+    let failed = |source| storage_error(&name(), source);
+    let connection = connect_existing(&file, &name())?;
+    let owner = read_owner(&connection)
+        .map_err(failed)?
+        .ok_or_else(|| RecordsError::Incompatible { base: name() })?;
+    let holds_records = connection
+        .query_row("SELECT EXISTS (SELECT 1 FROM records)", [], |row| row.get(0))
+        .map_err(failed)?;
+    Ok(Some(DatabaseSummary { owner, holds_records }))
+}
+
+fn read_owner(connection: &Connection) -> rusqlite::Result<Option<Owner>> {
+    connection
+        .query_row("SELECT base, folder, subfolders FROM owner", [], |row| {
+            Ok(Owner {
+                base: row.get(0)?,
+                folder: row.get(1)?,
+                includes_subfolders: row.get(2)?,
+            })
+        })
+        .optional()
+}
+
+impl SqliteRecords {
+    /// Records `owner` as the base this database belongs to, writing nothing when it already is.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage failure.
+    pub fn claim(&mut self, owner: &Owner) -> Result<(), RecordsError> {
+        self.connection
+            .execute(
+                "UPDATE owner SET base = ?1, folder = ?2, subfolders = ?3 \
+                 WHERE base IS NOT ?1 OR folder IS NOT ?2 OR subfolders IS NOT ?3",
+                params![owner.base, owner.folder, owner.includes_subfolders],
+            )
+            .map(|_| ())
+            .map_err(|source| storage_error(&self.base, source))
+    }
+}
+
+#[cfg(test)]
+#[path = "identity_test.rs"]
+mod tests;

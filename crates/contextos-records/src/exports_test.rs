@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use time::macros::datetime;
 
 use super::*;
-use crate::{Record, RecordColumns, RecordDatabase};
+use crate::{DatabaseId, NewDatabase, Owner, Record, RecordColumns, RecordDatabase};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -34,7 +34,15 @@ fn database(state: &std::path::Path) -> Result<SqliteRecords, Box<dyn Error>> {
     let columns = json!({"columns": {"state": {"type": "text"}}});
     Ok(SqliteRecords::create(RecordDatabase {
         state_directory: state.to_path_buf(),
-        base: "memory/a.base".to_owned(),
+        id: DatabaseId::from(NewDatabase {
+            base: "memory/a.base",
+            at: datetime!(2026-12-29 10:00 +11),
+        }),
+        owner: Owner {
+            base: "memory/a.base".to_owned(),
+            folder: "memory/a".to_owned(),
+            includes_subfolders: true,
+        },
         columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
     })?)
 }

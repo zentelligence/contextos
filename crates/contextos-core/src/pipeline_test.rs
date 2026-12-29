@@ -75,3 +75,25 @@ fn binary_content_is_never_converted() {
     assert_eq!(content.as_bytes(), b"one\r\ntwo");
     assert!(!content.converted_line_endings());
 }
+
+#[test]
+fn a_move_names_each_thing_it_carried_as_a_source_and_its_destination() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::Builder::new().prefix("vault").tempdir()?;
+    let roots = crate::VaultSet::try_from(vec![crate::VaultRoot::try_from(root.path().to_path_buf())?])?;
+    let path = |raw: &str| crate::VaultPath::try_from(crate::VaultPathInput { roots: &roots, raw });
+    let paths = vec![path("a.base")?, path("b.base")?, path("a.md")?, path("b.md")?];
+    let mut event = OperationEvent {
+        kind: OpKind::Move,
+        paths: paths.clone(),
+        origin: Origin::Tool("fs_move_file".to_owned()),
+        summary: String::new(),
+        at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+
+    let carried: Vec<_> = event.relocations().collect();
+
+    assert_eq!(carried, [(&paths[0], &paths[1]), (&paths[2], &paths[3])]);
+    event.kind = OpKind::Modify;
+    assert_eq!(event.relocations().count(), 0);
+    Ok(())
+}

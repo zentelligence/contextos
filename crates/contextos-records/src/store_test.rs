@@ -2,9 +2,11 @@ use std::error::Error;
 use std::path::Path;
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use time::macros::datetime;
 
 use super::*;
+use crate::NewDatabase;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -20,7 +22,12 @@ fn object(value: Value) -> Map<String, Value> {
 fn database(state: &Path, base: &str, columns: &Value) -> Result<RecordDatabase, RecordsError> {
     Ok(RecordDatabase {
         state_directory: state.to_path_buf(),
-        base: base.to_owned(),
+        id: DatabaseId::from(NewDatabase { base, at: T0 }),
+        owner: Owner {
+            base: base.to_owned(),
+            folder: "memory/readings".to_owned(),
+            includes_subfolders: true,
+        },
         columns: RecordColumns::try_from(&object(json!({"columns": columns})))?,
     })
 }
@@ -461,20 +468,5 @@ fn a_refused_record_spends_no_key() -> TestResult {
     assert_eq!(code(records.insert(&taken, T1)), Some("records/duplicate-id"));
     assert_eq!(code(records.insert(&undeclared, T1)), Some("io/record-field"));
     assert_eq!(records.last_key("R")?, 1);
-    Ok(())
-}
-
-#[test]
-fn listing_databases_finds_each_one_and_no_journal() -> Result<(), Box<dyn std::error::Error>> {
-    let state = tempfile::tempdir()?;
-    assert!(database_files(state.path())?.is_empty());
-    let first = database_file(state.path(), "memory/first.base");
-    let second = database_file(state.path(), "memory/second.base");
-    std::fs::create_dir_all(state.path().join(FOLDER))?;
-    for file in [&first, &second, &first.with_extension("sqlite-journal")] {
-        std::fs::write(file, "")?;
-    }
-
-    assert_eq!(database_files(state.path())?, BTreeSet::from([first, second]));
     Ok(())
 }

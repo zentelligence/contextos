@@ -17,14 +17,14 @@ impl VaultSearchService {
         let mut gone = Vec::new();
         let mut arrived = Vec::new();
         for event in events {
-            let (from, to) = match event.kind {
-                OpKind::Delete => (event.paths.as_slice(), &[][..]),
-                OpKind::Move => event.paths.split_at(event.paths.len().min(1)),
+            let (from, to): (Vec<_>, Vec<_>) = match event.kind {
+                OpKind::Delete => (event.paths.iter().collect(), Vec::new()),
+                OpKind::Move => event.relocations().unzip(),
                 OpKind::Create | OpKind::Modify | OpKind::Restore => continue,
             };
-            let folder_like = |paths: &[contextos_core::VaultPath]| {
+            let folder_like = |paths: Vec<&contextos_core::VaultPath>| {
                 paths
-                    .iter()
+                    .into_iter()
                     .filter(|path| path.root_id() == self.root_id)
                     .map(contextos_core::VaultPath::portable_relative)
                     .filter(|relative| !relative.is_empty() && !is_markdown(relative))

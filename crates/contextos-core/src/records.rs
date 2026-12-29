@@ -212,6 +212,25 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// Returns [`RecordStoreError::Conflict`] when the record is not as expected, or the store's refusal of the text.
     fn write(&self, request: &WriteMutation) -> Result<WriteOutcome, RecordStoreError>;
 
+    /// Refuses a move that would part a store's own files from its records, and names the file that must move with
+    /// the one asked for, as its source and destination. Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the move is refused.
+    fn check_move(&self, _request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
+        Ok(None)
+    }
+
+    /// Refuses a delete that would take away a file a store's records depend on. Nothing is changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the delete is refused.
+    fn check_delete(&self, _request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        Ok(())
+    }
+
     /// Removes one record. The delete mode is the caller's concern: the store only removes.
     ///
     /// # Errors

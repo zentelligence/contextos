@@ -585,3 +585,33 @@ fn a_note_saved_since_it_was_looked_at_is_neither_overwritten_nor_removed() -> T
     vault.filesystem.remove_note(&path, &hash("next"))?;
     Ok(())
 }
+
+#[test]
+fn a_file_and_the_companion_a_store_names_move_both_or_neither() -> TestResult {
+    let vault = Vault::new()?;
+    vault.file("memory/a.base", "base")?;
+    vault.file("memory/a.md", "sidecar")?;
+    vault.file("memory/taken.md", "other")?;
+    let companion =
+        |from: &str, to: &str| -> Result<_, Box<dyn std::error::Error>> { Ok((vault.path(from)?, vault.path(to)?)) };
+
+    vault.records.pair(companion("memory/a.md", "memory/taken.md")?);
+    let taken = vault.rename("memory/a.base", "memory/b.base");
+    assert_eq!(code(taken), Some("io/destination-exists"));
+    assert!(vault.disk("memory/a.base").is_file());
+
+    // The first file has moved by the time the second cannot, and goes back.
+    vault.records.pair(companion("memory/gone.md", "memory/b.md")?);
+    let failed = vault.rename("memory/a.base", "memory/b.base");
+    assert_eq!(code(failed), Some("io/filesystem"));
+    assert!(vault.disk("memory/a.base").is_file());
+    assert!(!vault.disk("memory/b.base").exists());
+
+    vault.records.pair(companion("memory/a.md", "memory/b.md")?);
+    let moved = vault.rename("memory/a.base", "memory/b.base")?;
+    assert_eq!(moved.companion, Some(companion("memory/a.md", "memory/b.md")?));
+    assert!(vault.disk("memory/b.base").is_file());
+    assert!(vault.disk("memory/b.md").is_file());
+    assert!(!vault.disk("memory/a.md").exists());
+    Ok(())
+}

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::fmt::Write as _;
 use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -96,10 +97,20 @@ pub enum OpKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationEvent {
     pub kind: OpKind,
+    /// What the operation touched. A move names each source followed by its destination.
     pub paths: Vec<VaultPath>,
     pub origin: Origin,
     pub summary: String,
     pub at: OffsetDateTime,
+}
+
+impl OperationEvent {
+    /// The source and destination of everything a move carried. An event of any other kind carries nothing.
+    pub fn relocations(&self) -> impl Iterator<Item = (&VaultPath, &VaultPath)> {
+        let paths: &[VaultPath] = if self.kind == OpKind::Move { &self.paths } else { &[] };
+        let (pairs, _) = paths.as_chunks::<2>();
+        pairs.iter().map(|[source, destination]| (source, destination))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -318,6 +329,8 @@ pub struct MoveMutation {
 pub struct MoveOutcome {
     pub source: VaultPath,
     pub destination: VaultPath,
+    /// A second source and destination moved with the first, all or neither, such as a base's sidecar.
+    pub companion: Option<(VaultPath, VaultPath)>,
 }
 
 /// Persistence port implemented by the native filesystem adapter.
@@ -612,15 +625,26 @@ where
     /// not complete.
     pub fn move_path(&self, request: &MoveMutation) -> Result<PipelineResult<MoveOutcome>, A::Error> {
         let value = self.adapter.move_path(request)?;
+        let mut paths = vec![value.source.clone(), value.destination.clone()];
+        let mut summary = format!(
+            "Moved {} to {}",
+            value.source.portable_relative(),
+            value.destination.portable_relative()
+        );
+        if let Some((source, destination)) = &value.companion {
+            paths.extend([source.clone(), destination.clone()]);
+            let _ = write!(
+                summary,
+                ", and {} to {}",
+                source.portable_relative(),
+                destination.portable_relative()
+            );
+        }
         let event = OperationEvent {
             kind: OpKind::Move,
-            paths: vec![value.source.clone(), value.destination.clone()],
+            paths,
             origin: request.origin.clone(),
-            summary: format!(
-                "Moved {} to {}",
-                value.source.portable_relative(),
-                value.destination.portable_relative()
-            ),
+            summary,
             at: self.clock.now(),
         };
         Ok(PipelineResult {

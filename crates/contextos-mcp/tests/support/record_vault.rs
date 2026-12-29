@@ -85,6 +85,23 @@ impl RecordVault {
         )?)?)
     }
 
+    /// The database id the sidecar at `relative` holds.
+    pub fn database_id(&self, relative: &str) -> Result<String, BoxError> {
+        self.file(relative)?
+            .lines()
+            .find_map(|line| line.strip_prefix("database_id:"))
+            .map(|id| id.trim().trim_matches(['\'', '"']).to_owned())
+            .ok_or_else(|| format!("no database_id in {relative}").into())
+    }
+
+    /// Renames a file or folder of the vault as anything outside the server would.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), BoxError> {
+        if let Some(parent) = self.path(to).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Ok(std::fs::rename(self.path(from), self.path(to))?)
+    }
+
     /// The record databases in the state directory.
     pub fn databases(&self) -> Result<Vec<PathBuf>, BoxError> {
         let folder = self.state.path().join("records");

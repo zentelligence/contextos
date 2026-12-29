@@ -555,26 +555,27 @@ impl From<TaskBatch<'_>> for Operations {
                         }
                     }
                 }
-                (OpKind::Move, [source, destination]) => {
-                    let (from, to) = (source.portable_relative(), destination.portable_relative());
-                    if scope.holds(&from) || scope.holds(&to) {
-                        operations.list.push(Operation::Move {
-                            from,
-                            to: destination.clone(),
-                        });
-                    } else {
-                        if scope.may_reach(&from) && scope.may_reach(&to) {
-                            operations.folders_moved.push((from.clone(), to));
-                        }
-                        if scope.may_reach(&from) {
-                            operations.below.push(from);
-                        }
-                        if scope.may_reach(&destination.portable_relative()) {
-                            operations.arrived.push(destination.clone());
+                (OpKind::Move, _) => {
+                    for (source, destination) in event.relocations() {
+                        let (from, to) = (source.portable_relative(), destination.portable_relative());
+                        if scope.holds(&from) || scope.holds(&to) {
+                            operations.list.push(Operation::Move {
+                                from,
+                                to: destination.clone(),
+                            });
+                        } else {
+                            if scope.may_reach(&from) && scope.may_reach(&to) {
+                                operations.folders_moved.push((from.clone(), to));
+                            }
+                            if scope.may_reach(&from) {
+                                operations.below.push(from);
+                            }
+                            if scope.may_reach(&destination.portable_relative()) {
+                                operations.arrived.push(destination.clone());
+                            }
                         }
                     }
                 }
-                (OpKind::Move, _) => {}
             }
         }
         operations

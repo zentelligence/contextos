@@ -51,15 +51,13 @@ impl VaultSearchService {
                 }
             }
             OpKind::Move => {
-                if let Some(from) = event.paths.first()
-                    && from.root_id() == self.root_id
-                {
-                    self.remove_graph_path(graph, from)?;
-                }
-                if let Some(to) = event.paths.get(1)
-                    && to.root_id() == self.root_id
-                {
-                    self.sync_graph_path(graph, to)?;
+                for (from, to) in event.relocations() {
+                    if from.root_id() == self.root_id {
+                        self.remove_graph_path(graph, from)?;
+                    }
+                    if to.root_id() == self.root_id {
+                        self.sync_graph_path(graph, to)?;
+                    }
                 }
             }
             OpKind::Create | OpKind::Modify | OpKind::Restore => {

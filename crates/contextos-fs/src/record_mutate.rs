@@ -48,6 +48,7 @@ impl Filesystem {
             trashed: request.mode == DeleteMode::Trash,
         };
         let failed = |error| FsError::from_store(&request.path, error);
+        store.check_delete(request).map_err(failed)?;
         if let Some(record) = store.read(&request.path).map_err(failed)? {
             let custody = store.custody(&request.path).map_err(failed)?;
             self.discard_record(&request.path, &record, request.mode, custody, target)?;
@@ -170,11 +171,19 @@ impl Filesystem {
         let outcome = MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         };
         let unsupported = || FsError::RecordMoveUnsupported {
             path: source.to_path_buf(),
         };
         let failed = |error| FsError::from_store(&request.source, error);
+        if let Some(companion) = store.check_move(request).map_err(failed)? {
+            self.move_pair(store, request, &companion, source, destination)?;
+            return Ok(Some(MoveOutcome {
+                companion: Some(companion),
+                ..outcome
+            }));
+        }
         if store.entry(&request.source).map_err(failed)?.is_some() {
             if !same_store(store, &request.source, &request.destination)? {
                 return Err(unsupported());
@@ -211,6 +220,32 @@ impl Filesystem {
         require_free(store, &request.destination, destination)?;
         self.move_with_files(request, on_disk, source, destination, || store.move_folder(request))?;
         Ok(Some(outcome))
+    }
+
+    /// Moves a file together with the companion a store names for it, both or neither. Both destinations are checked
+    /// before either file moves.
+    fn move_pair(
+        &self,
+        store: &dyn RecordStore,
+        request: &MoveMutation,
+        companion: &(VaultPath, VaultPath),
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), FsError> {
+        let (from, to) = companion;
+        self.server_owned.check_subtree(from, &request.origin)?;
+        self.server_owned.check_subtree(to, &request.origin)?;
+        let (from_file, to_file) = (self.revalidate(from)?, self.revalidate(to)?);
+        require_free(store, &request.destination, destination)?;
+        require_free(store, to, &to_file)?;
+        self.rename_path(&request.destination, source.to_path_buf(), destination.to_path_buf())?;
+        if let Err(error) = self.rename_path(to, from_file, to_file) {
+            if let Err(restore) = fs::rename(destination, source) {
+                tracing::warn!(error = %restore, "a file could not be moved back after its companion could not be moved");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Moves what is on disk, when there is anything, and then what is in the store, putting the files back if the

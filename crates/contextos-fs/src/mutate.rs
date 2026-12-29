@@ -418,6 +418,7 @@ impl AppliesMutations for Filesystem {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 
@@ -598,7 +599,7 @@ impl Filesystem {
         })
     }
 
-    fn revalidate(&self, path: &VaultPath) -> Result<PathBuf, FsError> {
+    pub(crate) fn revalidate(&self, path: &VaultPath) -> Result<PathBuf, FsError> {
         let standard_path: &Path = path.into();
         if !self.roots.authorises(path) {
             return Err(FsError::OutsideRoot {
