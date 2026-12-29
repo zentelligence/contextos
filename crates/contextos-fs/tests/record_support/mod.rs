@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contextos_core::{
     Clock, ContentHash, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin,
-    RecordEntry, RecordScope, RecordStore, RecordStoreError, RecordText, VaultPath, VaultPathInput, VaultRoot,
-    VaultRootId, VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
+    RecordEntry, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText, VaultPath, VaultPathInput,
+    VaultRoot, VaultRootId, VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::{Filesystem, FilesystemConfig, FilesystemService, FilesystemServiceConfig, FsLimits};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,20 @@ struct State {
     /// The file the store says must move along with whatever is moved.
     companion: Option<(VaultPath, VaultPath)>,
     calls: usize,
+    /// How often every record was asked for.
+    lists: usize,
+    /// Run as a folder's records are about to be removed.
+    before_folder_delete: Option<Hook>,
+    /// A folder without which the records cannot be told, as when what declares them lies in it.
+    needs: Option<std::path::PathBuf>,
+}
+
+struct Hook(Box<dyn Fn() + Send>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Hook")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +123,18 @@ impl MemoryRecords {
         self.state().calls
     }
 
+    pub fn lists(&self) -> usize {
+        self.state().lists
+    }
+
+    pub fn before_folder_delete(&self, hook: impl Fn() + Send + 'static) {
+        self.state().before_folder_delete = Some(Hook(Box::new(hook)));
+    }
+
+    pub fn needs(&self, folder: std::path::PathBuf) {
+        self.state().needs = Some(folder);
+    }
+
     fn changing(&self) -> Result<MutexGuard<'_, State>, RecordStoreError> {
         let state = self.state();
         if state.refuse_mutations {
@@ -164,11 +190,28 @@ impl RecordStore for MemoryRecords {
     fn list(&self, _root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {
         let mut state = self.state();
         state.calls += 1;
+        state.lists += 1;
+        if state.needs.as_ref().is_some_and(|folder| !folder.is_dir()) {
+            return Ok(Vec::new());
+        }
         Ok(state
             .records
             .iter()
             .map(|(path, (content, revision))| entry(path, content, *revision))
             .collect())
+    }
+
+    /// Answers from the records it holds, as a store with an index over their paths does without listing them.
+    fn standing(&self, path: &VaultPath) -> Result<RecordStanding, RecordStoreError> {
+        let relative = path.portable_relative();
+        let mut state = self.state();
+        state.calls += 1;
+        Ok(state
+            .records
+            .keys()
+            .fold(RecordStanding::default(), |standing, record| {
+                standing.including(record, &relative)
+            }))
     }
 
     /// Stores the text with a trailing newline, as a store that writes records out afresh may change what it is given.
@@ -207,6 +250,7 @@ impl RecordStore for MemoryRecords {
             path: request.path.clone(),
             deleted: true,
             trashed: false,
+            warnings: Vec::new(),
         })
     }
 
@@ -232,11 +276,18 @@ impl RecordStore for MemoryRecords {
 
     fn delete_folder(&self, request: &DeleteMutation) -> Result<DeleteOutcome, RecordStoreError> {
         let below = format!("{}/", request.path.portable_relative());
-        self.changing()?.records.retain(|path, _| !path.starts_with(&below));
+        let mut state = self.changing()?;
+        if let Some(hook) = &state.before_folder_delete {
+            (hook.0)();
+        }
+        if state.needs.as_ref().is_none_or(|folder| folder.is_dir()) {
+            state.records.retain(|path, _| !path.starts_with(&below));
+        }
         Ok(DeleteOutcome {
             path: request.path.clone(),
             deleted: true,
             trashed: false,
+            warnings: Vec::new(),
         })
     }
 

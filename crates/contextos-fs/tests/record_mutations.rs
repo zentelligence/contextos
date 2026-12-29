@@ -615,3 +615,19 @@ fn a_file_and_the_companion_a_store_names_move_both_or_neither() -> TestResult {
     assert!(!vault.disk("memory/a.md").exists());
     Ok(())
 }
+
+#[test]
+fn changing_and_describing_an_ordinary_file_never_lists_the_records() -> TestResult {
+    let vault = seeded()?;
+    vault.file("notes/held.md", "kept\n")?;
+
+    vault.write("notes/plain.md", "text\n", None)?;
+    vault.rename("notes/plain.md", "notes/moved.md")?;
+    vault.delete("notes/moved.md", DeleteMode::Hard)?;
+    vault.filesystem.file_info(&contextos_fs::FileInfoRequest {
+        path: vault.path("notes/held.md")?,
+    })?;
+
+    assert_eq!(vault.records.lists(), 0);
+    Ok(())
+}

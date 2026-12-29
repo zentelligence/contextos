@@ -497,6 +497,7 @@ impl AppliesMutations for Filesystem {
             path: request.path.clone(),
             deleted: true,
             trashed: request.mode == DeleteMode::Trash,
+            warnings: Vec::new(),
         })
     }
 

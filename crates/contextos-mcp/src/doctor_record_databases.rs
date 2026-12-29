@@ -109,6 +109,7 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
                 folder: folder.clone(),
             },
         ),
+        DatabaseFinding::Refused { base, issue } => marked_check(base, issue),
         DatabaseFinding::ImportIncomplete { base, unfit } => import_check(base, unfit),
         DatabaseFinding::Unused { database, condition } => unused_check(database.as_ref(), condition),
     }
@@ -120,6 +121,31 @@ fn refused(kind: DoctorKind, issue: &RecordIssue) -> DoctorCheck {
         kind,
         format!("{issue} ({})", issue.code()),
         format!("{} doctor_resolve does not act on this.", issue.remediation()),
+    )
+}
+
+/// A base refused because of a marker, whose sidecar no longer declares what would be rebuilt, or whose markers cannot
+/// be read.
+fn marked_check(base: &str, issue: &RecordIssue) -> DoctorCheck {
+    let kind = match issue.code() {
+        "records/database-missing" => DoctorKind::RecordDatabaseMissing,
+        "records/database-damaged" => DoctorKind::RecordDatabaseDamaged,
+        "records/invalid-marker" | "records/storage" => DoctorKind::RecordDatabases,
+        _ => DoctorKind::RecordDatabaseUnreadable,
+    };
+    let declare = match kind {
+        DoctorKind::RecordDatabaseMissing | DoctorKind::RecordDatabaseDamaged => {
+            "Put primary: sqlite and its template back in the base's sidecar before asking doctor_resolve. "
+        }
+        _ => "",
+    };
+    DoctorCheck::fail(
+        kind,
+        format!("{base}: {issue} ({})", issue.code()),
+        format!(
+            "{declare}{} doctor_resolve does not act on this as it stands.",
+            issue.remediation()
+        ),
     )
 }
 
@@ -222,7 +248,10 @@ fn unused_check(database: &str, condition: &DatabaseCondition) -> DoctorCheck {
                     "no base names {file}, last used by {}; it holds no record that is not elsewhere",
                     summary.owner.base
                 ),
-                "It may be removed by hand. doctor_resolve does not act on this.",
+                format!(
+                    "It may be removed by hand, along with its marker records/{database}.primary if there is one. \
+                     doctor_resolve does not act on this."
+                ),
             )
         }
         DatabaseCondition::Sound(summary) => DoctorCheck::fail(

@@ -4,7 +4,7 @@
 use contextos_core::{Clock, Origin, VaultRootId, WriteMutation};
 use contextos_fs::ReadTextRequest;
 use contextos_obsidian::FrontmatterDocument;
-use contextos_records::{DatabaseId, NewDatabase, Owner, RecordDatabase, SqliteRecords};
+use contextos_records::{DatabaseId, NewDatabase, Owner, RecordDatabase, SqliteRecords, mark_primary};
 use serde_json::{Map, Value};
 
 use super::VaultRecords;
@@ -45,7 +45,7 @@ impl VaultRecords {
     }
 
     /// As [`Self::with_database`], for a change: the database first takes the base's present path as its owner, which
-    /// is how a renamed base is recorded.
+    /// is how a renamed base is recorded, and its marker is made to say the same.
     pub(super) fn changing<T>(
         &self,
         root: VaultRootId,
@@ -55,9 +55,26 @@ impl VaultRecords {
         self.with_database(root, base, |mut records| {
             if let Some(records) = records.as_deref_mut() {
                 records.claim(&Owner::from(base))?;
+                // Only a primary is ever handed here, and one that lacks its marker gains it now.
+                self.mark(root, base)?;
             }
             operation(records)
         })
+    }
+
+    /// Marks the database of `base` as its primary one.
+    fn mark(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
+        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+            base: base.base.clone(),
+        })?;
+        let id = match &base.id {
+            Some(id) => Some(id.clone()),
+            None => self.adoptable(root, &base.base)?,
+        };
+        if let Some(id) = id {
+            mark_primary(vault.state_directory, &id, &base.base)?;
+        }
+        Ok(())
     }
 
     /// The database a sidecar with no id may take: the one that records the base's path as its owner and that no

@@ -115,3 +115,44 @@ fn rows_go_with_their_records_when_they_move() -> TestResult {
     assert_eq!(records.pending_exports(Exporting::Every)?, Vec::<String>::new());
     Ok(())
 }
+
+#[test]
+fn what_each_write_asks_of_the_rows_is_answered_from_indexes_the_database_keeps() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let records = database(state.path())?;
+    for sql in [
+        pending_sql(Exporting::Every),
+        pending_sql(Exporting::Removals),
+        crate::copy::COPIES.to_owned(),
+    ] {
+        let plan = records
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Each row is looked up in the records, neither by reading all of them for it nor by way of an automatic
+        // index, which SQLite builds over every record for one statement and then throws away.
+        let looked_up =
+            |step: &String| !(step.contains("AUTOMATIC") || step.starts_with("SCAN r ") && step.ends_with("LEFT-JOIN"));
+        assert!(plan.iter().all(looked_up), "{plan:#?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_folder_takes_the_rows_of_notes_whose_records_are_gone() -> TestResult {
+    let state = tempfile::tempdir()?;
+    let mut records = database(state.path())?;
+    records.insert(&record("memory/a/old/kept.md", "a", "1"), T0)?;
+    records.insert(&record("memory/a/old/gone.md", "b", "1"), T0)?;
+    let row = export(&records, "memory/a/old/gone.md", T1)?;
+    records.record_export("memory/a/old/gone.md", &row)?;
+    records.delete("memory/a/old/gone.md", &hash_of("1"))?;
+
+    records.move_folder("memory/a/old", "memory/a/new")?;
+
+    assert_eq!(records.export("memory/a/new/gone.md")?, Some(row));
+    assert_eq!(records.export("memory/a/old/gone.md")?, None);
+    assert_eq!(records.pending_exports(Exporting::Removals)?, ["memory/a/new/gone.md"]);
+    Ok(())
+}

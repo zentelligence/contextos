@@ -56,7 +56,7 @@ fn clean_pass() -> ProjectionReport {
 fn a_repair_whose_finding_is_gone_from_a_clean_reassessment_is_resolved() {
     let finding = stale("claude");
 
-    let outcomes = performed(&[remedy(&finding)], &Ok(clean_pass()), &after(Vec::new()));
+    let outcomes = performed(&[remedy(&finding)], &Ok(clean_pass()), Some(&after(Vec::new())));
 
     assert!(outcomes[0].resolved, "{}", outcomes[0].message);
 }
@@ -74,7 +74,7 @@ fn a_reassessment_that_found_the_lock_busy_leaves_every_projection_remedy_unreso
     let outcomes = performed(
         &[remedy(&first), remedy(&second)],
         &Ok(clean_pass()),
-        &after(vec![busy]),
+        Some(&after(vec![busy])),
     );
 
     assert_eq!(outcomes.len(), 2);
@@ -101,7 +101,7 @@ fn a_reassessment_that_could_not_open_the_lock_leaves_every_projection_remedy_un
         "projection/lock-failed: the agent host projection lock could not be opened",
     );
 
-    let outcomes = performed(&[remedy(&finding)], &Ok(clean_pass()), &after(vec![failed]));
+    let outcomes = performed(&[remedy(&finding)], &Ok(clean_pass()), Some(&after(vec![failed])));
 
     assert!(!outcomes[0].resolved, "{}", outcomes[0].message);
     assert!(
@@ -124,7 +124,7 @@ fn a_remedy_whose_repair_returned_a_warning_for_its_host_and_slug_is_never_resol
         failures: vec![failure("reviewer")],
     });
 
-    let outcomes = performed(&[remedy(&claude), remedy(&codex)], &pass, &after(Vec::new()));
+    let outcomes = performed(&[remedy(&claude), remedy(&codex)], &pass, Some(&after(Vec::new())));
 
     assert!(!outcomes[0].resolved, "{}", outcomes[0].message);
     assert!(
@@ -150,7 +150,21 @@ fn a_warning_for_another_slug_does_not_unresolve_a_remedy() {
         failures: vec![failure("critic")],
     });
 
-    let outcomes = performed(&[remedy(&finding)], &pass, &after(Vec::new()));
+    let outcomes = performed(&[remedy(&finding)], &pass, Some(&after(Vec::new())));
 
     assert!(outcomes[0].resolved, "{}", outcomes[0].message);
+}
+
+#[test]
+fn a_repair_with_no_closing_report_is_left_unresolved_and_says_why() {
+    let finding = stale("claude");
+
+    let outcomes = performed(&[remedy(&finding)], &Ok(clean_pass()), None);
+
+    assert!(!outcomes[0].resolved, "{}", outcomes[0].message);
+    assert!(
+        outcomes[0].message.contains("closing doctor report could not be made"),
+        "{}",
+        outcomes[0].message
+    );
 }

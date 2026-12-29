@@ -13,7 +13,7 @@ use std::sync::{Arc, PoisonError};
 use contextos_core::{Clock, VaultPath, VaultRootId};
 use contextos_records::{
     DatabaseCondition, DatabaseId, DatabaseRole, HostFiles, Owner, RecordDatabase, Replacement, SqliteRecords,
-    inspect_database,
+    inspect_database, mark_primary,
 };
 use thiserror::Error;
 
@@ -22,6 +22,7 @@ use super::catalogue::Concern;
 use super::declaration::{Declaration, SqliteBase};
 use super::error::{RecordIssue, Unfit};
 use super::health::Loss;
+use super::identity::Stamp;
 use super::promotion::verify;
 use super::scan::Scanned;
 
@@ -94,6 +95,8 @@ pub(crate) struct Rebuilt {
     pub(crate) kept: Vec<PathBuf>,
     /// The paths of the records rebuilt.
     pub(crate) records: Vec<VaultPath>,
+    /// The code of why the sidecar could not be given the database's id.
+    pub(crate) unstamped: Option<&'static str>,
 }
 
 impl VaultRecords {
@@ -105,16 +108,24 @@ impl VaultRecords {
     /// hold, and one that cannot be served.
     pub(crate) fn rebuildable(&self, root: VaultRootId, relative: &str) -> Result<Rebuildable, RebuildRefusal> {
         let name = || relative.to_owned();
-        let declared = {
+        let (declared, marked) = {
             let (vault, mut catalogue) = self.catalogue(root)?;
             if vault.root.path().join(relative).is_file() {
                 catalogue.watch(relative);
             }
             catalogue.refresh(vault, Concern::Every);
-            catalogue
+            let declared = catalogue
                 .bases()
                 .find(|(path, _)| *path == relative)
-                .map(|(_, declared)| (declared.declaration.clone(), declared.copy))
+                .map(|(_, declared)| (declared.declaration.clone(), declared.copy));
+            (declared, catalogue.marked(relative))
+        };
+        // A base refused for its marker is rebuilt under the marker's id, while its sidecar still declares what the
+        // database holds.
+        let marked = marked.and_then(|marked| marked.database.zip(marked.sqlite));
+        let declared = match &marked {
+            Some((_, sqlite)) => Some((Declaration::Sqlite(Arc::clone(sqlite)), false)),
+            None => declared,
         };
         let base = match declared {
             Some((_, true)) => return Err(RecordIssue::DatabaseShared { base: name() }.into()),
@@ -125,9 +136,9 @@ impl VaultRecords {
             }
         };
         self.sole_holder(root, &base)?;
-        let id = match &base.id {
-            Some(id) => Some(id.clone()),
-            None => self.adoptable(root, relative)?,
+        let id = match (&marked, &base.id) {
+            (Some((id, _)), _) | (None, Some(id)) => Some(id.clone()),
+            (None, None) => self.adoptable(root, relative)?,
         };
         let not_yet = || RebuildRefusal::NotLost {
             base: name(),
@@ -145,7 +156,7 @@ impl VaultRecords {
             });
         }
         // A copy holds nothing its notes do not, and is never what a rebuild is for.
-        if base.marked_copy {
+        if base.marked_copy && marked.is_none() {
             return Err(not_yet());
         }
         let loss = if condition == DatabaseCondition::Missing {
@@ -190,6 +201,7 @@ impl VaultRecords {
         let (vault, _) = self.vault(root).ok_or_else(|| RebuildRefusal::NotInDatabase {
             base: relative.to_owned(),
         })?;
+        let stamped = id.clone();
         let replacement = Replacement {
             state_directory: vault.state_directory.to_path_buf(),
             id: id.clone(),
@@ -210,6 +222,7 @@ impl VaultRecords {
         verify(&base, &records, &scanned)?;
         records.promote().map_err(database)?;
         drop(records);
+        mark_primary(vault.state_directory, &replacement.id, &replacement.base).map_err(database)?;
         let kept = replacement.install(&HostFiles).map_err(database)?;
         // What was held to be said of the lost database no longer holds.
         self.unreported
@@ -217,11 +230,29 @@ impl VaultRecords {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(held_root, held_base, _)| *held_root != root || *held_base != base.base);
         tracing::info!("a lost record database was rebuilt from its base's notes");
+        // A sidecar that lost the id, or called the database a copy, is put right. The database is in place already,
+        // so a failure is one to report, and the next write to the base tries again.
+        let unstamped = self
+            .stamp(
+                vault,
+                Stamp {
+                    base: &base,
+                    id: &stamped,
+                    copy: false,
+                },
+            )
+            .err()
+            .map(|issue| issue.code());
         let records = scanned
             .fit
             .iter()
             .filter_map(|note| vault.path(&note.record.path))
             .collect();
-        Ok(Rebuilt { loss, kept, records })
+        Ok(Rebuilt {
+            loss,
+            kept,
+            records,
+            unstamped,
+        })
     }
 }

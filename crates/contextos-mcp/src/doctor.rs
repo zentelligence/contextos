@@ -1,4 +1,5 @@
 use std::fmt::{self, Display, Formatter};
+use std::sync::Arc;
 
 use contextos_core::{
     Clock, LocalClock, NoCreationReports, NoSubstrateServices, OperatorTimeZone, Origin, SystemClock, TimeZoneSource,
@@ -19,7 +20,7 @@ use crate::doctor_kind::DoctorKind;
 use crate::doctor_projection::ProjectionChecks;
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
-use crate::record_store::VaultRecords;
+use crate::record_store::{DerivedReads, VaultRecords};
 use crate::server::semantic_config;
 use crate::{Config, ConfigError};
 pub(crate) use links::LinkSources;
@@ -85,11 +86,21 @@ impl DoctorReport {
         );
         let mut checks = vec![configuration];
 
-        let records = record_databases::inspector(value, &roots, &filesystem)?;
+        let records = Arc::new(record_databases::inspector(value, &roots, &filesystem)?);
+        // What the checks of a vault's files read: they cover the records that have no note.
+        let whole = |files_where_refused| {
+            filesystem.clone().with_record_store(Arc::new(DerivedReads {
+                records: Arc::clone(&records),
+                files_where_refused,
+            }))
+        };
+        let (indexed, files) = (whole(false), whole(true));
         let context = VaultContext {
             records: &records,
             roots: &roots,
             filesystem: &filesystem,
+            indexed: &indexed,
+            files: &files,
             writer: &writer,
             clock: &clock,
             links,
@@ -124,6 +135,10 @@ impl DoctorReport {
 struct VaultContext<'a> {
     roots: &'a VaultSet,
     filesystem: &'a Filesystem,
+    /// The vault with its records, as the managed indexes are written from.
+    indexed: &'a Filesystem,
+    /// The vault with its records, each file of a refused base as it is on disk.
+    files: &'a Filesystem,
     writer: &'a FilesystemService<LocalClock>,
     clock: &'a LocalClock,
     links: LinkSources<'a>,
@@ -174,6 +189,8 @@ fn vault_checks(
         clock,
         links,
         records,
+        indexed,
+        files,
     } = context;
     let name = root.name();
     let mut checks = vec![
@@ -194,7 +211,9 @@ fn vault_checks(
         checks.extend(record_databases::checks(records, index, name)?);
         return Ok(checks);
     }
-    checks.push(index_check(vault, root, roots, filesystem, writer, clock)?.for_vault(index, name));
+    // Asked first: reading a record may finish a write another process left half done, which is one to report.
+    let databases = record_databases::checks(records, index, name)?;
+    checks.push(index_check(vault, root, roots, indexed, writer, clock)?.for_vault(index, name));
     checks.push(git_check(vault, root, roots).for_vault(index, name));
     checks.push(uncommitted_check(vault, root, roots).for_vault(index, name));
     checks.push(semantic_check(vault, root)?.for_vault(index, name));
@@ -203,13 +222,13 @@ fn vault_checks(
             .into_iter()
             .map(|check| check.for_vault(index, name)),
     );
-    checks.push(frontmatter_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(duplicate_ids::duplicate_id_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(record_conformance::record_conformance_check(root, roots, filesystem)?.for_vault(index, name));
+    checks.push(frontmatter_check(root, roots, files)?.for_vault(index, name));
+    checks.push(duplicate_ids::duplicate_id_check(root, roots, files)?.for_vault(index, name));
+    checks.push(record_conformance::record_conformance_check(root, roots, files)?.for_vault(index, name));
     checks.push(crate::doctor_team::team_config_check(root, roots, filesystem)?.for_vault(index, name));
     checks.push(crate::doctor_fences::fence_vocabulary_check(root, roots, filesystem)?.for_vault(index, name));
     checks.push(link_integrity_check(*links, vault, root, index).for_vault(index, name));
-    checks.extend(record_databases::checks(records, index, name)?);
+    checks.extend(databases);
     checks.extend(event_checks_of(index, root, roots, filesystem)?);
     Ok(checks)
 }

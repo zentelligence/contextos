@@ -5,7 +5,7 @@
 
 use contextos_core::ContentHash;
 use rusqlite::types::Type;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -40,24 +40,7 @@ impl SqliteRecords {
     ///
     /// Returns a storage failure.
     pub fn pending_exports(&self, exporting: Exporting) -> Result<Vec<String>, RecordsError> {
-        let ahead = match exporting {
-            Exporting::Every => {
-                "SELECT r._path AS path FROM records r \
-                 LEFT JOIN exports e ON e.path = r._path COLLATE BINARY \
-                 WHERE e.path IS NULL OR e.revision <> r._revision \
-                 UNION "
-            }
-            Exporting::Removals => "",
-        };
-        self.paths(
-            &format!(
-                "{ahead}SELECT e.path AS path FROM exports e \
-                 LEFT JOIN records r ON r._path = e.path COLLATE BINARY \
-                 WHERE r._path IS NULL \
-                 ORDER BY path"
-            ),
-            params![],
-        )
+        self.paths(&pending_sql(exporting), params![])
     }
 
     /// Returns every path below the folder `folder` that holds a record or has a row, in path order.
@@ -108,18 +91,7 @@ impl SqliteRecords {
     ///
     /// Returns a storage failure.
     pub fn record_export(&mut self, path: &str, export: &Export) -> Result<(), RecordsError> {
-        self.connection
-            .execute(
-                "INSERT OR REPLACE INTO exports (path, revision, hash, exported) VALUES (?, ?, ?, ?)",
-                params![
-                    path,
-                    export.revision,
-                    <&str>::from(&export.hash),
-                    time_text(export.exported)
-                ],
-            )
-            .map(|_| ())
-            .map_err(|source| storage_error(&self.base, source))
+        put_row(&self.connection, path, export).map_err(|source| storage_error(&self.base, source))
     }
 
     /// Removes the row for the note at `path`, if there is one.
@@ -145,9 +117,43 @@ impl SqliteRecords {
     }
 }
 
+/// The query for [`SqliteRecords::pending_exports`].
+fn pending_sql(exporting: Exporting) -> String {
+    let ahead = match exporting {
+        Exporting::Every => {
+            "SELECT r._path AS path FROM records r \
+             LEFT JOIN exports e ON e.path = r._path COLLATE BINARY \
+             WHERE e.path IS NULL OR e.revision <> r._revision \
+             UNION "
+        }
+        Exporting::Removals => "",
+    };
+    format!(
+        "{ahead}SELECT e.path AS path FROM exports e \
+         LEFT JOIN records r ON r._path = e.path COLLATE BINARY \
+         WHERE r._path IS NULL \
+         ORDER BY path"
+    )
+}
+
 /// The table of rows, created with the rest of the database.
 pub(crate) const TABLE: &str = "CREATE TABLE exports (path TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, \
      hash TEXT NOT NULL, exported TEXT NOT NULL) STRICT;";
+
+/// Stores the row of the note at `path`, in place of any there.
+pub(crate) fn put_row(connection: &Connection, path: &str, export: &Export) -> rusqlite::Result<()> {
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO exports (path, revision, hash, exported) VALUES (?, ?, ?, ?)",
+            params![
+                path,
+                export.revision,
+                <&str>::from(&export.hash),
+                time_text(export.exported)
+            ],
+        )
+        .map(|_| ())
+}
 
 /// Moves the row of a moved note, taking the place of any row already at the new path.
 pub(crate) fn move_row(transaction: &Transaction<'_>, from: &str, to: &str) -> rusqlite::Result<()> {

@@ -100,6 +100,24 @@ pub(crate) enum RecordIssue {
     SidecarDeleteUnsupported { path: String },
     #[error("{base} cannot be deleted while its database holds records")]
     BaseHoldsRecords { base: String },
+    #[error(
+        "the record database of {base} cannot be used ({code}), and records/{database}.primary in the state directory says it holds the base's records"
+    )]
+    Marked {
+        base: String,
+        database: String,
+        code: &'static str,
+    },
+    /// A write that would leave no trace of which database holds a base's records, while that database cannot be used.
+    #[error(
+        "nothing was written: the record database of {base} cannot be used ({code}), and this would stop its sidecar naming it as the base's primary store"
+    )]
+    Unguarded {
+        base: String,
+        code: &'static str,
+        /// Whether a marker names the database too.
+        marker: bool,
+    },
     /// The standing refusal of a base that cannot be served, shared by every question about its folder.
     #[error(transparent)]
     Held(Arc<RecordIssue>),
@@ -141,6 +159,7 @@ impl RecordIssue {
             Self::SidecarDeleteUnsupported { .. } => "records/sidecar-delete-unsupported",
             Self::BaseHoldsRecords { .. } => "records/base-holds-records",
             Self::Held(issue) => issue.code(),
+            Self::Marked { code, .. } | Self::Unguarded { code, .. } => code,
             Self::Frontmatter(source) => source.code(),
             Self::Database(source) => source.code(),
         }
@@ -205,6 +224,20 @@ impl RecordIssue {
                 "Delete the base's records first. To move the base or rename it, move its .base file."
             }
             Self::Held(issue) => issue.remediation(),
+            Self::Marked { code, .. } => match *code {
+                "records/database-busy" => {
+                    "Retry once the other process has finished. To give the records up instead, remove database_id and database_role from the sidecar in a text editor and delete the marker records/<database id>.primary from the state directory."
+                }
+                _ => {
+                    "Restore the database, or its state directory if the vault was moved, or once you approve the loss call doctor_resolve with the path of the .base file, its sidecar declaring primary: sqlite. To give the records up instead, remove database_id and database_role from the sidecar in a text editor and delete the marker records/<database id>.primary from the state directory."
+                }
+            },
+            Self::Unguarded { marker: true, .. } => {
+                "Restore the database, or its state directory if the vault was moved, or wait for another process to finish with it. To give the records up, remove database_id in a text editor, not through the tools, and delete the marker records/<database id>.primary from the state directory."
+            }
+            Self::Unguarded { marker: false, .. } => {
+                "Restore the database, or its state directory if the vault was moved, or wait for another process to finish with it. To give the records up, remove database_id from the sidecar in a text editor, not through the tools."
+            }
             Self::Frontmatter(source) => source.remediation(),
             Self::Database(source) => source.remediation(),
         }

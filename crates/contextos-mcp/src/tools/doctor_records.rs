@@ -14,7 +14,7 @@ use contextos_search::VaultSearchService;
 use super::doctor::{DoctorResolveOutcome, DoctorResolveToolResult, DoctorToolResult};
 use crate::Config;
 use crate::doctor::record_databases::{LOSSES, STALE_NOTES, inspector};
-use crate::doctor::{DoctorError, DoctorReport, LinkSources};
+use crate::doctor::{DoctorCheck, DoctorError, DoctorReport, LinkSources};
 use crate::doctor_kind::DoctorKind;
 use crate::projection_wiring::Projection;
 use crate::record_store::{Loss, RebuildRefusal, Rebuilt, VaultRecords};
@@ -117,7 +117,7 @@ pub(super) fn rebuild(
     context: &RebuildContext<'_>,
     base: &NamedBase,
     release: impl FnOnce(),
-) -> Result<DoctorResolveToolResult, DoctorError> {
+) -> DoctorResolveToolResult {
     let root = base.0.root_id();
     let relative = base.0.portable_relative();
     let rebuilt = context.records.rebuild(root, &relative);
@@ -140,16 +140,38 @@ pub(super) fn rebuild(
         Ok(rebuilt) => done(context, root, &relative, rebuilt, &logged),
         Err(refused) => refusal(context.roots, root, &refused),
     };
-    let report = DoctorReport::assess(
+    let assessed = DoctorReport::assess(
         context.config,
         None,
         Some(context.projection),
         LinkSources::Live(context.search),
-    )?;
-    Ok(DoctorResolveToolResult {
-        outcomes: vec![done],
+    );
+    let mut outcomes = vec![done];
+    let report = match assessed {
+        Ok(report) => report,
+        Err(error) => unassessed(&mut outcomes, &error),
+    };
+    DoctorResolveToolResult {
+        outcomes,
         report: DoctorToolResult::from(report),
-    })
+    }
+}
+
+/// Stands in for the report that closes a resolution when it cannot be made. The work is done by then, so each outcome
+/// keeps what it says and gains a warning, and the report says only that there is none.
+pub(super) fn unassessed(outcomes: &mut [DoctorResolveOutcome], error: &DoctorError) -> DoctorReport {
+    let warning = format!("the closing doctor report could not be made: {error}");
+    for outcome in outcomes {
+        outcome.message.push_str("; warning: ");
+        outcome.message.push_str(&warning);
+    }
+    DoctorReport {
+        checks: vec![DoctorCheck::fail(
+            DoctorKind::Configuration,
+            warning,
+            "Correct the configuration, and run doctor again.",
+        )],
+    }
 }
 
 /// The outcome of a rebuild that was made, with what routing it warned of, having told search what the records now
@@ -190,6 +212,10 @@ fn done(
     if let Err(warning) = updated {
         message.push_str("; search is not yet up to date: ");
         message.push_str(&warning.code);
+    }
+    if let Some(code) = rebuilt.unstamped {
+        message.push_str("; the sidecar could not be given the database's id: ");
+        message.push_str(code);
     }
     for warning in logged {
         message.push_str("; warning: ");

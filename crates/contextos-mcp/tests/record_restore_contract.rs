@@ -57,3 +57,23 @@ async fn restoring_generated_notes_restores_their_records() -> Result<(), BoxErr
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_restore_over_a_base_whose_database_is_gone_says_so_and_how_to_mend_it() -> Result<(), BoxError> {
+    let (vault, server, baseline) = changed_books().await?;
+    for database in vault.databases()? {
+        std::fs::remove_file(database)?;
+    }
+
+    let (failed, body) = restore(&server, FIRST, &baseline).await?;
+
+    assert!(failed, "{body}");
+    assert_eq!(body["code"], json!("records/database-missing"), "{body}");
+    assert!(
+        body["remediation"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Restore the database")),
+        "{body}"
+    );
+    Ok(())
+}

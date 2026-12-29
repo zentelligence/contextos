@@ -78,7 +78,7 @@ pub fn record_state(vault: &RecordVault) -> Result<BTreeMap<PathBuf, Vec<u8>>, B
     Ok(found)
 }
 
-async fn structured(server: &ContextOsServer, name: &'static str, arguments: Value) -> Result<Value, BoxError> {
+pub async fn structured(server: &ContextOsServer, name: &'static str, arguments: Value) -> Result<Value, BoxError> {
     let result = call(server, name, arguments).await?;
     let body = result.structured_content.unwrap_or(Value::Null);
     assert_eq!(result.is_error, Some(false), "{name}: {body}");

@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 
 use contextos_core::{Clock, VaultRootId};
 use contextos_records::{
-    DatabaseId, DatabaseRole, NewDatabase, NoteCopy, Owner, RecordDatabase, RecordsError, SqliteRecords,
+    CopyChanges, DatabaseId, DatabaseRole, NewDatabase, NoteCopy, Owner, RecordDatabase, RecordsError, SqliteRecords,
     database_summary,
 };
 
@@ -175,29 +175,28 @@ impl VaultRecords {
             .filter(|note| copies.get(&note.record.path).and_then(Option::as_ref) == Some(&note.source))
             .map(|note| note.record.path.as_str())
             .collect();
-        // All that is stale first, so that an id or a path passing from one note to another is free to be taken.
         let stale: Vec<String> = copies
             .keys()
             .filter(|path| !unchanged.contains(path.as_str()))
             .cloned()
             .collect();
-        records.remove_copies(&stale)?;
-        for note in scanned
+        let notes: Vec<NoteCopy<'_>> = scanned
             .fit
             .iter()
             .filter(|note| !unchanged.contains(note.record.path.as_str()))
-        {
-            records.copy_note(NoteCopy {
+            .map(|note| NoteCopy {
                 record: &note.record,
                 source: &note.source,
                 created: note.created,
                 modified: note.modified,
                 copied: self.clock.now(),
-            })?;
-        }
-        for (prefix, number) in &base.numbers {
-            records.raise_key(prefix, *number)?;
-        }
+            })
+            .collect();
+        records.apply_copies(CopyChanges {
+            stale: &stale,
+            notes: &notes,
+            counts: &base.numbers,
+        })?;
         Ok(())
     }
 }

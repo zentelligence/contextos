@@ -40,7 +40,8 @@ pub use pipeline::{
 };
 pub use projection::{NotProjected, ProjectionScope, registry_layout};
 pub use records::{
-    NoteCustody, RecordEntry, RecordListing, RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords,
+    NoteCustody, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText,
+    UnreadableRecords,
 };
 pub use resolved::ResolvedPath;
 pub use routing::{

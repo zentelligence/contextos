@@ -103,6 +103,8 @@ Address a record by its path, as you would the note.
 | Move | `fs_move_file` | Within the base's own records only. A folder of records moves with them. Across that edge is refused (`records/move-unsupported`) |
 | Delete | `fs_delete_file` | By default a copy of the record's text goes to the platform trash. A hard delete follows `destructive_delete`, as for files |
 
+A recursive delete of a folder of records first renames the folder into a temporary folder beside it, then removes the records, then the files. A folder that cannot be renamed, or a database that refuses, leaves everything as it was. If the records are removed and some file then cannot be, the delete succeeds with the warning `records/folder-left`, which names what is left for you to remove. A server stopped part way through can leave the folder's files in a `.tmp` folder beside where they were.
+
 The text you read back is rendered in one order: the standard fields first, then the declared fields by name, with unset fields left out. It can therefore differ from the text you wrote, so take the next `expected_hash` from the write's result or a fresh read. YAML comments and layout are not held in a record. A note that becomes a record loses them the next time the record changes.
 
 A `.md` file put into the records folder from outside the server is not a record. It reads as the file it is, and a write to it is refused with `records/unrecorded-file`.
@@ -110,6 +112,8 @@ A `.md` file put into the records folder from outside the server is not a record
 Records keep their paths. If the base's `filters` are changed so that their folder no longer holds every record, the base and the folder its records are in are refused with `records/folder-changed` until the filters are put back. To use another folder, let the filters name one that holds both, move the records, and then narrow the filters.
 
 When one SQLite base cannot be served, its own folder refuses every call with the reason. Listings and searches of the wider vault carry on without its records, so a record missing from them may belong to a base that needs attention: run `doctor`.
+
+Moving a folder at, above, or inside the records folder of such a base is refused with the same reason, since the notes would move and the records would stay. The folder is the one the filters name or, when the `.base` file cannot be read, the one the database records. When neither can be read, every move of a folder holding a note other than `index.md` is refused until one of them can.
 
 ## Keys
 
@@ -134,9 +138,19 @@ Each SQLite base has one file, `records/<database_id>.sqlite`, in the vault's st
 
 **When SQLite is primary, that file is the only full copy of the records.** It is outside Git, and a backup of the vault does not include it. Back up the `records` folder of the state directory separately, while no `contextos` process is writing to the vault. Generated notes are not a full backup: see [what a rebuild can lose](#what-a-rebuild-can-lose).
 
-The server writes `database_id` to the sidecar when it creates the database. Do not edit or remove it. The key `database_role: secondary` marks a database that only copies notes, and the server adds and removes it.
+The server writes `database_id` to the sidecar when it creates the database. Do not edit or remove it (see [Giving the records up](#giving-the-records-up)). The key `database_role: secondary` marks a database that only copies notes, and the server adds and removes it.
 
-The state directory is keyed to the vault's path. If the vault folder is moved or renamed, its databases are reported missing (`records/database-missing`) until you move the old `records` folder to the new state directory, or set `state_directory`. A missing or damaged primary database is always an error, never an empty base, and nothing is created in its place.
+Beside each primary database is its marker, `records/<database_id>.primary`, holding the vault path of its `.base` file. The server writes it before the database becomes primary, rewrites it when a renamed base is next written to, and writes it again at the next write to the base if it is gone. It is what tells a lost primary database apart from a base that never had one when the sidecar has lost `database_id` (a whole-file write, `git_restore`, a hand edit) or says `database_role: secondary` again. A base whose marked database is missing, damaged, locked, or otherwise unusable is refused for reads, writes, and server start with the database's own code. A base whose sidecar names its database as primary does not read markers. A marker that cannot be read refuses, with `records/invalid-marker` or `records/storage`, the bases that have to consult it.
+
+While a primary database cannot be used, a tool write or `git_restore` to the sidecar that drops or changes `database_id`, or adds `database_role: secondary`, is refused before anything is written, with the database's own code. While the database can be used such a write goes on, since the database is found again by its base's path.
+
+The state directory is keyed to the vault's path. If the vault folder is moved or renamed, its databases are reported missing (`records/database-missing`) until you move the old `records` folder to the new state directory, or set `state_directory`.
+
+A missing or damaged primary database is an error, never an empty base, and only an approved rebuild puts another in its place. One case cannot be detected: the marker is not there to be read (the vault was moved to a new path or host without its state directory) and the sidecar has since been edited outside the tools to drop `database_id` or add `database_role: secondary`. The base then reads as one that has no database: a new one is made from its notes, or it starts empty and assigns its keys again. The same applies to a base renamed outside the server that loses `database_id` and its database before the next write to it, since its marker still names the old path.
+
+### Giving the records up
+
+To abandon a primary database that cannot be restored or rebuilt, in a text editor and not through the tools, remove `database_id` and `database_role` from the sidecar. In the same place give up its marker: delete `records/<database_id>.primary` from the state directory, along with `records/<database_id>.sqlite` and any journal if they are still there. The base then takes its notes in afresh. With no notes it starts empty and its keys start again, so set `key_prefixes` as a map holding the highest number used in each series first.
 
 ## Generated notes
 
@@ -157,12 +171,12 @@ The database is found by the `database_id` in the sidecar, so a base keeps its r
 | `fs_move_file` on the `.base` file | The sidecar moves with it. The destination must keep the `.base` extension, stay in the vault, and be outside dot folders |
 | Renaming or moving both files outside the server | Works. The database records the new path at the next write |
 | Renaming the `.base` file alone | The folder is refused (`records/sidecar-stranded`) until the sidecar has the same name beside it |
-| Losing the sidecar, or its `primary` and `database_id` | The folder is refused (`records/database-unnamed`) while the database holds records |
+| Losing the sidecar, or its `primary` and `database_id` | The folder is refused (`records/database-unnamed`) while the database holds records, or with the database's own code while it cannot be used |
 | Moving or deleting the sidecar alone with a tool | Refused (`records/sidecar-move-unsupported`, `records/sidecar-delete-unsupported`) |
 | Copying the `.base` file and sidecar | The copy is refused (`records/database-shared`) and the original keeps working |
 | Deleting the `.base` file with a tool | Refused while the database holds records (`records/base-holds-records`). Delete the records, then the `.base` file, then the sidecar |
 | Moving a folder that holds a base together with its records | Refused (`records/base-move-unsupported`) |
-| Deleting the `.base` file and sidecar outside the server | The database stays in the state directory and the folder reads as notes. A new base at the same path takes the database up again |
+| Deleting the `.base` file and sidecar outside the server | The database stays in the state directory and the folder reads as notes. A new base at the same path takes the database up again, and is refused while that database cannot be used |
 
 No tool deletes a primary database file.
 
@@ -184,7 +198,7 @@ While a copy is kept (`primary: notes`, `secondary: sqlite`), every note of the 
 
 Before promotion, set `primary: notes` (or remove the key). Remove `secondary` too to stop keeping the copy.
 
-After promotion, `primary` cannot simply be changed back: the folder is refused with `records/primary-changed`. Deleting a record also deletes its note, so first copy the text you want to keep to somewhere outside the records folder. Then, with `primary: sqlite` in place, delete the records; remove `primary`, `secondary`, and `database_id` from the sidecar; write `key_prefixes` as a map holding the highest number used in each series; and put the notes back.
+After promotion, `primary` cannot simply be changed back: the folder is refused with `records/primary-changed`. Deleting a record also deletes its note, so first copy the text you want to keep to somewhere outside the records folder. Then, with `primary: sqlite` in place, delete the records; remove `primary`, `secondary`, and `database_id` from the sidecar; write `key_prefixes` as a map holding the highest number used in each series; and put the notes back. Then delete `records/<database_id>.sqlite` and `records/<database_id>.primary` from the state directory: a marker left behind refuses the base if its database is later lost or damaged.
 
 ## Doctor and rebuilding a lost database
 
@@ -201,15 +215,17 @@ After promotion, `primary` cannot simply be changed back: the folder is refused 
 | `record_database_ambiguous` | Two databases name the same base and its sidecar names neither |
 | `record_folder_changed` | A base whose filters no longer hold all its records |
 | `record_import_incomplete` | A base declaring SQLite whose records are still its notes |
-| `record_database_unused` | A database no base names |
+| `record_database_unused` | A database no base names. It may be removed by hand, along with its marker |
+
+A base refused because of its marker is reported under the kind that matches its database. If its sidecar no longer declares `primary: sqlite` and its `template`, put them back before asking for a rebuild.
 
 None is marked auto-fixable. `doctor_resolve` can act on one thing: a missing or damaged primary database, when `path` names that base's `.base` file.
 
 1. Restore a backup of the database if you can. That keeps every record. If the vault was moved, restore its state directory.
 2. Otherwise call `doctor_resolve` with `path` set to `{vault}://<path>.base` and `dry_run: true`, and read what it would do.
-3. With the loss approved, call it again without `dry_run`. The call rebuilds that database and does nothing else. A damaged file and its journals are renamed aside and kept.
+3. With the loss approved, call it again without `dry_run`. The call rebuilds that database and does nothing else. A damaged file and its journals are renamed aside and kept. A sidecar that had lost `database_id`, or called the database a copy, is given the id back.
 
-Nothing else rebuilds a database: no read, write, or server start, no `doctor_resolve` without that path, and not the CLI (`contextos doctor --resolve` takes no path). The rebuild needs at least one note and every note must fit. Refusals are returned as an outcome with `resolved: false`, saying why and giving the code.
+Nothing else rebuilds a primary database (but for the case named under [Where the database lives](#where-the-database-lives), which cannot be detected): no read, write, or server start, no `doctor_resolve` without that path, and not the CLI (`contextos doctor --resolve` takes no path). The rebuild needs at least one note and every note must fit. Refusals are returned as an outcome with `resolved: false`, saying why and giving the code. If the report that closes a `doctor_resolve` call cannot be made, the outcomes are still returned, each with a warning.
 
 ### What a rebuild can lose
 
@@ -260,6 +276,7 @@ Each error carries its own `message` and `remediation`. Act on the remediation.
 | `records/binary-content` | Binary content was written to a record path | Write text |
 | `records/move-unsupported` | The move crosses the edge of the base's records | Move within the base; otherwise read, write to the new path, and delete |
 | `records/folder-spans-bases` | A folder operation covers the records of more than one base | Do one base at a time |
+| `records/folder-left` | A warning: the records of a folder were deleted, but not all of the folder could be removed | Remove by hand what is no longer wanted where it says |
 
 ### Identity and base files
 
@@ -289,6 +306,7 @@ Each error carries its own `message` and `remediation`. Act on the remediation.
 | `records/database-primary` | An operation would replace a primary database | Declare `primary: sqlite` again |
 | `records/column-changed` | A stored column was removed or retyped in the template | Put the column back as it was |
 | `records/storage` | The state directory could not be read or written | Check permissions and space |
+| `records/invalid-marker` | A `.primary` marker does not hold the path of a `.base` file | Correct it to the vault path of the base that holds the database, or delete it if the database is not wanted |
 
 ### Moving to SQLite, rebuilding, and notes
 

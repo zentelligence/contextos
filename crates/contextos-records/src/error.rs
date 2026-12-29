@@ -50,6 +50,15 @@ pub enum RecordsError {
         #[source]
         source: std::io::Error,
     },
+    /// A marker saying which base owns a database does not say so.
+    #[error("the record marker {marker:?} does not name a database and its base")]
+    InvalidMarker { marker: String },
+    #[error("the record marker {marker:?} could not be read or written")]
+    Marker {
+        marker: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("the folder for the record database of {base} could not be created")]
     Folder {
         base: String,
@@ -75,7 +84,8 @@ impl RecordsError {
             Self::DuplicatePath { .. } => "records/duplicate-path",
             Self::Conflict { .. } => "io/conflict",
             Self::Columns(error) => error.code(),
-            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => "records/storage",
+            Self::InvalidMarker { .. } => "records/invalid-marker",
+            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } | Self::Marker { .. } => "records/storage",
         }
     }
 
@@ -97,7 +107,10 @@ impl RecordsError {
             Self::DuplicatePath { .. } => "Use another path, or update the existing record.",
             Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
             Self::Columns(error) => error.remediation(),
-            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => {
+            Self::InvalidMarker { .. } => {
+                "Make the marker in the state directory's records folder hold the vault path of the base's .base file."
+            }
+            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } | Self::Marker { .. } => {
                 "Check that the vault's state directory is writable and has free space, and retry."
             }
         }

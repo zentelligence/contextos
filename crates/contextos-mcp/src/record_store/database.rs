@@ -122,7 +122,7 @@ impl Databases {
             }
             Err(source) => return Err(RecordsError::Folder { base, source }.into()),
         };
-        // Settled before the database is opened, which may add columns to it.
+        // Settled before the database is opened.
         let shared = |owner: &str| owner != base && (of.held_by)(owner);
         let refused = || RecordIssue::DatabaseShared { base: base.clone() };
         let current = open
@@ -155,7 +155,10 @@ impl Databases {
                 }
             }
         };
-        let result = operation(Some(&mut held.records));
+        let result = held.records.patiently(
+            |records| operation(Some(records)),
+            |issue| matches!(issue, RecordIssue::Database(RecordsError::Busy { .. })),
+        );
         *open = Some(held);
         result
     }

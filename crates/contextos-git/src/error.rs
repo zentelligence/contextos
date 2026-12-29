@@ -85,11 +85,22 @@ pub enum GitError {
 }
 
 impl GitError {
+    /// The remedy of a failure that comes from elsewhere with its own, or `None` when only the caller's general
+    /// advice applies.
+    #[must_use]
+    pub const fn remediation(&self) -> Option<&'static str> {
+        match self {
+            Self::ReadRecord(error) => Some(error.remediation()),
+            _ => None,
+        }
+    }
+
     /// Returns a stable machine-readable Git error code.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Path(error) => error.code(),
+            Self::ReadRecord(error) => error.code(),
             Self::InvalidAuthorName
             | Self::InvalidAuthorEmail
             | Self::RootNotConfigured
@@ -108,7 +119,6 @@ impl GitError {
             Self::NonUtf8Restore { .. }
             | Self::NonUtf8Current { .. }
             | Self::ReadRestoreTarget { .. }
-            | Self::ReadRecord(_)
             | Self::WalkRestoreTarget { .. }
             | Self::UnsupportedRestoreObject
             | Self::DestructiveRestoreDisabled
@@ -142,6 +152,15 @@ impl<E> GitWriteError<E>
 where
     E: std::error::Error + 'static,
 {
+    /// As [`GitError::remediation`].
+    #[must_use]
+    pub const fn remediation(&self) -> Option<&'static str> {
+        match self {
+            Self::Git(error) => error.remediation(),
+            Self::Write(_) => None,
+        }
+    }
+
     /// Returns a stable machine-readable write-operation error code.
     #[must_use]
     pub const fn code(&self) -> &'static str {

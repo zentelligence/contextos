@@ -256,6 +256,8 @@ pub(super) struct Declared {
     pub(super) id: Option<DatabaseId>,
     /// Whether another base holds that database, so that this one is a copy of it.
     pub(super) copy: bool,
+    /// Whether the sidecar calls the database it names a copy of the notes.
+    pub(super) marked_copy: bool,
 }
 
 /// A base to read: its vault, its `.base` file, and the folder it named when last read.
@@ -292,6 +294,7 @@ impl From<BaseToRead<'_>> for Declared {
             template: None,
             id: None,
             copy: false,
+            marked_copy: false,
         };
         let sidecar = sidecar_of(base);
         if !vault.root.path().join(&sidecar).exists() {
@@ -313,6 +316,7 @@ impl From<BaseToRead<'_>> for Declared {
             return declared;
         };
         declared.id = frontmatter.get(DATABASE_ID).and_then(|value| SidecarId::from(value).0);
+        declared.marked_copy = marked_copy(&frontmatter);
         let keys = StorageKeys::from(&frontmatter);
         // A database that is primary stays so, whatever the sidecar is edited to say.
         let reverted = matches!(keys, StorageKeys::Notes | StorageKeys::Copy)
@@ -370,7 +374,7 @@ impl From<BaseToRead<'_>> for Declared {
 }
 
 /// Whether the sidecar marks the database it names as a copy of the notes.
-fn marked_copy(frontmatter: &Map<String, Value>) -> bool {
+pub(super) fn marked_copy(frontmatter: &Map<String, Value>) -> bool {
     frontmatter.get(DATABASE_ROLE).and_then(Value::as_str) == Some(COPY_ROLE)
 }
 

@@ -174,7 +174,7 @@ impl VaultRecords {
             let Ok(declared) = self.declared_bases(root) else {
                 continue;
             };
-            for (folder, base) in declared {
+            for (folder, base, _) in declared {
                 let (Some(folder), Ok(base)) = (folder, base) else {
                     continue;
                 };

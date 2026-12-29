@@ -89,6 +89,34 @@ pub struct RecordListing {
     pub unreadable: Vec<UnreadableRecords>,
 }
 
+/// How the records of a vault root stand to one path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecordStanding {
+    /// A record is at the path.
+    pub at: bool,
+    /// A record lies below the path.
+    pub below: bool,
+    /// A record is at a folder the path would lie in.
+    pub above: bool,
+}
+
+impl RecordStanding {
+    /// Takes in how the record at the vault-relative path `record` stands to `path`. Paths are compared exactly.
+    #[must_use]
+    pub fn including(self, record: &str, path: &str) -> Self {
+        // The vault root is the empty path, which every other path lies below.
+        let lies_below = |folder: &str, path: &str| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/') || (folder.is_empty() && !rest.is_empty()))
+        };
+        Self {
+            at: self.at || record == path,
+            below: self.below || lies_below(path, record),
+            above: self.above || lies_below(record, path),
+        }
+    }
+}
+
 /// Failures of a record store. No message may carry a record's content.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum RecordStoreError {
@@ -109,6 +137,30 @@ pub enum RecordStoreError {
         message: String,
         remediation: &'static str,
     },
+}
+
+impl RecordStoreError {
+    /// Returns the stable machine-readable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound { .. } => "path/not-found",
+            Self::AlreadyExists { .. } => "io/destination-exists",
+            Self::Conflict { .. } => "io/conflict",
+            Self::Refused { code, .. } => code,
+        }
+    }
+
+    /// Returns an actionable correction for this failure.
+    #[must_use]
+    pub const fn remediation(&self) -> &'static str {
+        match self {
+            Self::NotFound { .. } => "Check the path, and retry.",
+            Self::AlreadyExists { .. } => "Choose a path that does not exist.",
+            Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
+            Self::Refused { remediation, .. } => remediation,
+        }
+    }
 }
 
 /// What becomes of a file at a record's path when the record there is moved or deleted.
@@ -178,6 +230,22 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// Returns the store's failure when the records cannot be listed.
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError>;
 
+    /// How the records that [`RecordStore::list`] lists stand to `path`, for a store that can answer without listing
+    /// them. Paths are compared exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure when it cannot tell.
+    fn standing(&self, path: &VaultPath) -> Result<RecordStanding, RecordStoreError> {
+        let relative = path.portable_relative();
+        Ok(self
+            .list(path.root_id())?
+            .iter()
+            .fold(RecordStanding::default(), |standing, record| {
+                standing.including(&record.path, &relative)
+            }))
+    }
+
     /// What [`RecordStore::list`] lists, together with where records cannot be listed, for a reader that keeps a copy
     /// of the vault and so must tell a record that cannot be read from one that is gone.
     ///
@@ -199,6 +267,16 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// Returns the store's failure when a record it may hold cannot be read.
     fn read_held(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {
         self.read(path)
+    }
+
+    /// Refuses a write to a file that a store's records depend on. Asked before every write, of any path. Nothing is
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the write is refused.
+    fn check_write(&self, _request: &WriteMutation) -> Result<(), RecordStoreError> {
+        Ok(())
     }
 
     /// Creates or replaces one record from its note text.

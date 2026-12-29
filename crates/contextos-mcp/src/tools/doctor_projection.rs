@@ -31,22 +31,27 @@ pub(super) fn planned(remedy: &Remedy<'_>) -> DoctorResolveOutcome {
 pub(super) fn performed(
     remedies: &[Remedy<'_>],
     pass: &Result<ProjectionReport, ProjectionLockError>,
-    after: &DoctorReport,
+    after: Option<&DoctorReport>,
 ) -> Vec<DoctorResolveOutcome> {
     // A reassessment that could not read the host folders says nothing about whether any repair took, so none of
     // them is reported resolved.
-    let unverified = after.checks.iter().find_map(|check| match check.kind {
-        DoctorKind::ProjectionBusy => Some("another process held the projection lock"),
-        DoctorKind::ProjectionLockFailed => Some("the projection lock could not be opened"),
-        _ => None,
-    });
+    let unverified = match after {
+        None => Some("the closing doctor report could not be made"),
+        Some(after) => after.checks.iter().find_map(|check| match check.kind {
+            DoctorKind::ProjectionBusy => Some("another process held the projection lock"),
+            DoctorKind::ProjectionLockFailed => Some("the projection lock could not be opened"),
+            _ => None,
+        }),
+    };
     remedies
         .iter()
         .map(|remedy| {
-            let still_present = after.checks.iter().any(|check| {
-                check.kind == remedy.check.kind
-                    && check.subject == remedy.check.subject
-                    && check.message == remedy.check.message
+            let still_present = after.is_some_and(|after| {
+                after.checks.iter().any(|check| {
+                    check.kind == remedy.check.kind
+                        && check.subject == remedy.check.subject
+                        && check.message == remedy.check.message
+                })
             });
             match pass {
                 Err(error) => outcome(remedy, false, format!("not repaired: {error}; retry")),

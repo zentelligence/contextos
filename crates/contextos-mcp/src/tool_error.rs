@@ -295,7 +295,9 @@ fn classify_wrapped(value: &ToolError) -> Option<Classified<'_>> {
             error.path().map(std::path::Path::to_path_buf),
             error.remediation(),
         ),
-        ToolError::Filesystem(error) => (
+        // A record store's refusal of a restored file keeps its own code and remedy.
+        ToolError::Filesystem(error)
+        | ToolError::GitWrite(contextos_git::GitWriteError::Write(error @ FsError::Record { .. })) => (
             error.code(),
             error.path().map(std::path::Path::to_path_buf),
             error.remediation(),
@@ -334,9 +336,17 @@ fn classify_wrapped(value: &ToolError) -> Option<Classified<'_>> {
         ToolError::Git(error) => (
             error.code(),
             None,
-            "Initialise the repository or correct the Git request, and retry.",
+            error
+                .remediation()
+                .unwrap_or("Initialise the repository or correct the Git request, and retry."),
         ),
-        ToolError::GitWrite(error) => (error.code(), None, "Resolve the Git or vault write error, and retry."),
+        ToolError::GitWrite(error) => (
+            error.code(),
+            None,
+            error
+                .remediation()
+                .unwrap_or("Resolve the Git or vault write error, and retry."),
+        ),
         ToolError::Search(error) => (error.code(), None, error.remediation()),
         ToolError::Resource(error) => {
             let (code, remediation) = error.code_and_remediation();

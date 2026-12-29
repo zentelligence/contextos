@@ -108,9 +108,25 @@ impl RecordVault {
         if !folder.is_dir() {
             return Ok(Vec::new());
         }
-        Ok(std::fs::read_dir(folder)?
+        let mut found = std::fs::read_dir(folder)?
             .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<Vec<_>, _>>()?;
+        // A marker says whose a database is; it is not one.
+        found.retain(|path| path.extension().is_none_or(|extension| extension != "primary"));
+        Ok(found)
+    }
+
+    /// Where the marker of the database with `id` is kept.
+    pub fn marker(&self, id: &str) -> PathBuf {
+        self.state.path().join("records").join(format!("{id}.primary"))
+    }
+
+    /// Every marker, as the database id it is named for and the base it holds, in id order.
+    pub fn markers(&self) -> Result<Vec<(String, String)>, BoxError> {
+        Ok(contextos_records::primaries(self.state.path())?
+            .into_iter()
+            .map(|marker| (marker.id.as_ref().to_owned(), marker.base))
+            .collect())
     }
 }
 

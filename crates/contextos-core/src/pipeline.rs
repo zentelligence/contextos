@@ -267,6 +267,8 @@ pub struct DeleteOutcome {
     pub path: VaultPath,
     pub deleted: bool,
     pub trashed: bool,
+    /// What the deletion could not finish, though the path's content is gone.
+    pub warnings: Vec<OperationWarning>,
 }
 
 /// Append-only text mutation with content used only to initialise an empty file.
@@ -551,7 +553,7 @@ where
     /// Returns the adapter's typed error and emits no event when deletion does
     /// not complete.
     pub fn delete(&self, request: &DeleteMutation) -> Result<PipelineResult<DeleteOutcome>, A::Error> {
-        let value = self.adapter.delete(request)?;
+        let mut value = self.adapter.delete(request)?;
         let event = OperationEvent {
             kind: OpKind::Delete,
             paths: vec![value.path.clone()],
@@ -559,10 +561,11 @@ where
             summary: format!("Deleted {}", value.path.portable_relative()),
             at: self.clock.now(),
         };
+        let warnings = std::mem::take(&mut value.warnings);
         Ok(PipelineResult {
             value,
             event: Some(event),
-            warnings: Vec::new(),
+            warnings,
         })
     }
 

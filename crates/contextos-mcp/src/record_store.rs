@@ -20,6 +20,7 @@ mod declaration;
 mod discovery;
 mod error;
 mod follow;
+mod guard;
 mod health;
 mod identity;
 mod note;
@@ -34,9 +35,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, RecordEntry,
-    RecordListing, RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId,
-    VaultSet, WriteMutation, WriteOutcome,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry,
+    RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText, UnreadableRecords,
+    VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::Filesystem;
 use contextos_records::{Record, RecordsError, StoredRecord};
@@ -349,6 +350,14 @@ impl RecordStore for VaultRecords {
         self.note_custody(path)
     }
 
+    fn check_write(&self, request: &WriteMutation) -> Result<(), RecordStoreError> {
+        // The server's own stamp takes nothing from a sidecar that a person would need.
+        if matches!(&request.origin, Origin::Internal(origin) if origin.as_str() == identity::SIDECAR_STAMP) {
+            return Ok(());
+        }
+        Ok(self.guard_sidecar(request)?)
+    }
+
     fn read(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {
         self.notice(path);
         let relative = path.portable_relative();
@@ -394,10 +403,14 @@ impl RecordStore for VaultRecords {
         Ok(self.listing(root)?.records)
     }
 
+    fn standing(&self, path: &VaultPath) -> Result<RecordStanding, RecordStoreError> {
+        Ok(self.standing_at(path.root_id(), &path.portable_relative())?)
+    }
+
     fn listing(&self, root: VaultRootId) -> Result<RecordListing, RecordStoreError> {
         let declared = self.declared_bases(root)?;
         let mut listing = RecordListing::default();
-        for (folder, declaration) in declared {
+        for (folder, declaration, _) in declared {
             // One base that cannot be read leaves the rest of the vault listed; its own folder refuses.
             let issue = match declaration {
                 Ok(base) => match self.entries_of(root, &base) {
@@ -472,6 +485,7 @@ impl RecordStore for VaultRecords {
             path: request.path.clone(),
             deleted: true,
             trashed: request.mode == DeleteMode::Trash,
+            warnings: Vec::new(),
         })
     }
 
@@ -517,6 +531,7 @@ impl RecordStore for VaultRecords {
             path: request.path.clone(),
             deleted: true,
             trashed: request.mode == DeleteMode::Trash,
+            warnings: Vec::new(),
         })
     }
 
@@ -557,53 +572,72 @@ impl VaultRecords {
     }
 }
 
-/// The same records, for the server's own readers (managed indexes, file names, events, and projection): a folder of
-/// a base that cannot be served is read as holding no records rather than refusing their whole walk.
+/// The same records, for the server's own readers (managed indexes, file names, events, projection, and the doctor):
+/// a folder of a base that cannot be served is read as holding no records rather than refusing their whole walk.
 #[derive(Debug)]
-pub(crate) struct DerivedReads(pub(crate) Arc<VaultRecords>);
+pub(crate) struct DerivedReads {
+    pub(crate) records: Arc<VaultRecords>,
+    /// Whether a file whose record is refused is read as it is on disk, for a check of the files a person can correct.
+    pub(crate) files_where_refused: bool,
+}
 
 impl RecordStore for DerivedReads {
     fn scope(&self, path: &VaultPath) -> Result<Option<RecordScope>, RecordStoreError> {
-        self.0.scope(path)
+        self.records.scope(path)
     }
 
     fn custody(&self, path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
-        self.0.custody(path)
+        self.records.custody(path)
     }
 
     fn read(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {
-        self.0.read(path)
+        match self.records.read(path) {
+            Err(_) if self.files_where_refused => Ok(None),
+            read => read,
+        }
     }
 
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {
-        self.0.list(root)
+        self.records.list(root)
+    }
+
+    fn check_write(&self, request: &WriteMutation) -> Result<(), RecordStoreError> {
+        self.records.check_write(request)
+    }
+
+    fn standing(&self, path: &VaultPath) -> Result<RecordStanding, RecordStoreError> {
+        self.records.standing(path)
     }
 
     fn write(&self, request: &WriteMutation) -> Result<WriteOutcome, RecordStoreError> {
-        self.0.write(request)
+        self.records.write(request)
     }
 
     fn delete(&self, request: &DeleteMutation) -> Result<DeleteOutcome, RecordStoreError> {
-        self.0.delete(request)
+        self.records.delete(request)
     }
 
     fn move_record(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError> {
-        self.0.move_record(request)
+        self.records.move_record(request)
     }
 
     fn delete_folder(&self, request: &DeleteMutation) -> Result<DeleteOutcome, RecordStoreError> {
-        self.0.delete_folder(request)
+        self.records.delete_folder(request)
     }
 
     fn move_folder(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError> {
-        self.0.move_folder(request)
+        self.records.move_folder(request)
     }
 
     fn check_move(&self, request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
-        self.0.check_move(request)
+        self.records.check_move(request)
     }
 
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
-        self.0.check_delete(request)
+        self.records.check_delete(request)
     }
 }
+
+#[cfg(test)]
+#[path = "record_store_test.rs"]
+mod tests;

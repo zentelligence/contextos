@@ -2,15 +2,21 @@
 
 use std::sync::Arc;
 
-use contextos_core::{RecordEntry, VaultPath, VaultRootId};
+use contextos_core::{RecordEntry, RecordStanding, VaultPath, VaultRootId};
+use contextos_records::DatabaseId;
 
 use super::catalogue::{Catalogue, Concern};
 use super::declaration::{Declaration, Declared, Folder, SqliteBase};
 use super::error::RecordIssue;
 use super::{Governing, VaultRecords, record_name};
 
-/// A base that keeps records, or cannot be served, with the folder it names.
-pub(super) type DeclaredBase = (Option<Folder>, Result<Arc<SqliteBase>, Arc<RecordIssue>>);
+/// A base that keeps records, or cannot be served, with the folder it names and the database its sidecar or a marker
+/// names.
+pub(super) type DeclaredBase = (
+    Option<Folder>,
+    Result<Arc<SqliteBase>, Arc<RecordIssue>>,
+    Option<DatabaseId>,
+);
 
 /// The records below a folder, with the base they belong to.
 type RecordsOfBase = Option<(Arc<SqliteBase>, Vec<String>)>;
@@ -68,7 +74,8 @@ impl VaultRecords {
                         }
                     }
                 };
-                Some((folder, base))
+                let id = declared.id.clone().or_else(|| catalogue.marked(path)?.database);
+                Some((folder, base, id))
             })
             .collect())
     }
@@ -89,14 +96,7 @@ impl VaultRecords {
         let (_, catalogue) = self.catalogue(root)?;
         Ok(entries
             .into_iter()
-            .filter(|entry| {
-                record_name(&entry.path)
-                    && !catalogue.is_sidecar(&entry.path)
-                    && deepest(&catalogue, |declared| {
-                        declared.folder.as_ref().is_some_and(|folder| folder.holds(&entry.path))
-                    })
-                    .is_some_and(|holder| matches!(holder, Ok(Some(holder)) if holder.base == base.base))
-            })
+            .filter(|entry| shown(&catalogue, base, &entry.path))
             .map(|entry| RecordEntry {
                 path: entry.path,
                 size: entry.size,
@@ -106,6 +106,49 @@ impl VaultRecords {
                 content_hash: entry.content_hash,
             })
             .collect())
+    }
+
+    /// How the records that are listed stand to `relative`, asking only the bases whose folder has a bearing on it.
+    /// As in a listing, a base that cannot be read is left out.
+    pub(super) fn standing_at(&self, root: VaultRootId, relative: &str) -> Result<RecordStanding, RecordIssue> {
+        let within = |folder: &str, path: &str| {
+            folder.is_empty() || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+        };
+        let mut standing = RecordStanding::default();
+        for (folder, declaration, _) in self.declared_bases(root)? {
+            let bears = folder.as_ref().is_none_or(|folder| {
+                folder.path == relative || within(&folder.path, relative) || within(relative, &folder.path)
+            });
+            if !bears {
+                continue;
+            }
+            let paths = match declaration {
+                Ok(base) => self
+                    .with_database(root, &base, |records| {
+                        Ok(records
+                            .map(|records| records.paths_around(relative))
+                            .transpose()?
+                            .unwrap_or_default())
+                    })
+                    .map(|paths| (base, paths)),
+                Err(issue) => Err(RecordIssue::Held(issue)),
+            };
+            let (base, paths) = match paths {
+                Ok(found) => found,
+                // Records that are still notes are the files they are.
+                Err(RecordIssue::ImportIncomplete { .. }) => continue,
+                Err(issue) => {
+                    tracing::warn!(code = issue.code(), "the records of a base could not be looked at");
+                    continue;
+                }
+            };
+            let (_, catalogue) = self.catalogue(root)?;
+            standing = paths
+                .iter()
+                .filter(|path| shown(&catalogue, &base, path))
+                .fold(standing, |standing, path| standing.including(path, relative));
+        }
+        Ok(standing)
     }
 
     /// The records below the folder at `folder`, which must all belong to one base.
@@ -150,15 +193,29 @@ impl VaultRecords {
     pub(super) fn sole_holder(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
         let (vault, mut catalogue) = self.catalogue(root)?;
         catalogue.refresh(vault, Concern::Every);
-        deepest(&catalogue, |declared| {
+        let holder = deepest(&catalogue, |declared| {
             declared
                 .folder
                 .as_ref()
                 .is_some_and(|folder| folder.covers(&base.folder.path))
-        })
-        .transpose()
-        .map(|_| ())
+        });
+        let own = catalogue.marked(&base.base).map(|marked| marked.issue);
+        match holder {
+            // The refusal of this very base, which a rebuild is there to lift.
+            Some(Err(RecordIssue::Held(issue))) if own.is_some_and(|own| Arc::ptr_eq(&own, &issue)) => Ok(()),
+            holder => holder.transpose().map(|_| ()),
+        }
     }
+}
+
+/// Whether the record at `path` in the database of `base` is the base's own to show.
+fn shown(catalogue: &Catalogue, base: &SqliteBase, path: &str) -> bool {
+    record_name(path)
+        && !catalogue.is_sidecar(path)
+        && deepest(catalogue, |declared| {
+            declared.folder.as_ref().is_some_and(|folder| folder.holds(path))
+        })
+        .is_some_and(|holder| matches!(holder, Ok(Some(holder)) if holder.base == base.base))
 }
 
 /// The base of the narrowest folder among those `applies` selects, when it is one that keeps records in SQLite or

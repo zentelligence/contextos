@@ -5,6 +5,7 @@ use std::ops::Bound;
 
 use contextos_core::{RecordEntry, VaultPath};
 
+use crate::record_read::RecordFailure;
 use crate::{DirectoryEntry, EntryKind, Filesystem, FsError};
 
 /// Records keyed by their path below the folder, with `/` separators. Empty when no store is attached.
@@ -93,7 +94,7 @@ impl Filesystem {
         };
         let files = store
             .list(path.root_id())
-            .map_err(|error| FsError::from_store(path, error))?
+            .map_err(|error| FsError::from(RecordFailure { path, error }))?
             .into_iter()
             .filter_map(|entry| {
                 let rest = entry.path.strip_prefix(&prefix)?.to_owned();

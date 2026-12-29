@@ -8,7 +8,7 @@ use contextos_core::VaultRootId;
 use contextos_records::{DatabaseCondition, DatabaseId, DatabaseRole, database_ids, inspect_database};
 
 use super::VaultRecords;
-use super::catalogue::Concern;
+use super::catalogue::{Concern, MarkedBase};
 use super::declaration::{Declaration, SqliteBase};
 use super::error::{RecordIssue, Unfit};
 
@@ -54,6 +54,11 @@ pub(crate) enum DatabaseFinding {
     Ambiguous {
         base: String,
     },
+    /// A base refused because of a marker, that no rebuild can be offered for as it stands.
+    Refused {
+        base: String,
+        issue: Arc<RecordIssue>,
+    },
     FolderChanged {
         base: String,
         folder: String,
@@ -77,8 +82,15 @@ pub(crate) struct DatabaseReport {
     pub(crate) sound: usize,
 }
 
-/// What the check of every database starts from: each base's declaration, and whether it is a copy.
-type Entries = Vec<(String, Declaration, Option<DatabaseId>, bool)>;
+/// What the check of every database starts from: each base as declared.
+struct Entry {
+    base: String,
+    declaration: Declaration,
+    id: Option<DatabaseId>,
+    copy: bool,
+    /// What a marker holds against the base.
+    marked: Option<MarkedBase>,
+}
 
 impl VaultRecords {
     /// Looks at every base of the vault and every database of its state directory.
@@ -87,18 +99,17 @@ impl VaultRecords {
     ///
     /// Returns why the vault's bases or notes could not be looked at.
     pub(crate) fn database_report(&self, root: VaultRootId) -> Result<DatabaseReport, RecordIssue> {
-        let (entries, state_directory): (Entries, _) = {
+        let (entries, state_directory): (Vec<Entry>, _) = {
             let (vault, mut catalogue) = self.catalogue(root)?;
             catalogue.refresh(vault, Concern::Every);
             let entries = catalogue
                 .bases()
-                .map(|(base, declared)| {
-                    (
-                        base.to_owned(),
-                        declared.declaration.clone(),
-                        declared.id.clone(),
-                        declared.copy,
-                    )
+                .map(|(base, declared)| Entry {
+                    base: base.to_owned(),
+                    declaration: declared.declaration.clone(),
+                    id: declared.id.clone(),
+                    copy: declared.copy,
+                    marked: catalogue.marked(base),
                 })
                 .collect();
             (entries, vault.state_directory.to_path_buf())
@@ -110,8 +121,23 @@ impl VaultRecords {
         let mut named = BTreeSet::new();
         // Bases whose databases are spoken for although no sidecar names them.
         let mut claiming = BTreeSet::new();
-        for (base, declaration, id, copy) in entries {
+        for Entry {
+            base,
+            declaration,
+            id,
+            copy,
+            marked,
+        } in entries
+        {
             named.extend(id);
+            if let Some(marked) = marked {
+                named.extend(marked.database.clone());
+                claiming.insert(base.clone());
+                report
+                    .findings
+                    .push(self.marked_finding(root, base, marked, &state_directory)?);
+                continue;
+            }
             match declaration {
                 _ if copy => report.findings.push(DatabaseFinding::Shared { base }),
                 Declaration::Notes => {}
@@ -201,15 +227,40 @@ impl VaultRecords {
             DatabaseCondition::Damaged if !sqlite.marked_copy => Loss::Damaged,
             condition => return Ok(Err(DatabaseFinding::Unusable { base, condition })),
         };
+        Ok(Err(self.lost(root, sqlite, loss)?))
+    }
+
+    /// The finding of a lost database, with what its base's notes could give back.
+    fn lost(&self, root: VaultRootId, sqlite: &SqliteBase, loss: Loss) -> Result<DatabaseFinding, RecordIssue> {
         let scanned = self.scan(root, sqlite)?;
-        Ok(Err(DatabaseFinding::Lost {
-            base,
+        Ok(DatabaseFinding::Lost {
+            base: sqlite.base.clone(),
             lost: Lost {
                 loss,
                 notes: scanned.fit.len().saturating_add(scanned.unfit.0.len()),
                 unfit: scanned.unfit,
                 writes_notes: sqlite.notes,
             },
-        }))
+        })
+    }
+
+    fn marked_finding(
+        &self,
+        root: VaultRootId,
+        base: String,
+        marked: MarkedBase,
+        state_directory: &std::path::Path,
+    ) -> Result<DatabaseFinding, RecordIssue> {
+        let Some((database, sqlite)) = marked.database.zip(marked.sqlite) else {
+            return Ok(DatabaseFinding::Refused {
+                base,
+                issue: marked.issue,
+            });
+        };
+        Ok(match inspect_database(state_directory, &database) {
+            DatabaseCondition::Missing => self.lost(root, &sqlite, Loss::Missing)?,
+            DatabaseCondition::Damaged => self.lost(root, &sqlite, Loss::Damaged)?,
+            condition => DatabaseFinding::Unusable { base, condition },
+        })
     }
 }

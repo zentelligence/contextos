@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use walkdir::WalkDir;
 
+use crate::record_read::RecordFailure;
 use crate::record_view::RecordsBelow;
 use crate::regular_file::{is_not_regular_file, open_regular_file};
 use crate::{ContentHash, Filesystem, FsError};
@@ -267,7 +268,7 @@ impl Filesystem {
         if let Some(store) = &self.records {
             store
                 .check_folder(path)
-                .map_err(|error| FsError::from_store(path, error))?;
+                .map_err(|error| FsError::from(RecordFailure { path, error }))?;
         }
         let records = self.records_below(path)?;
         if records.is_empty() || !matches!(absolute.try_exists(), Ok(false)) {

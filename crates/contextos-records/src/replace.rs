@@ -52,7 +52,10 @@ impl PlacesFiles for HostFiles {
     fn keep(&self, from: &Path, to: &Path) -> io::Result<()> {
         match std::fs::hard_link(from, to) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                // Not every filesystem gives a file two names, so it is copied where it cannot be linked.
+                // Not every filesystem gives a file two names, so it is copied where it cannot be linked. Closing a
+                // descriptor of a database drops every lock this process holds on it, which here costs nothing: only a
+                // damaged database is kept this way, the vault's write lock shuts out every writer, and no journal is
+                // waiting to be played back, so nothing can write to the file while a reader has lost its lock.
                 let mut source = File::open(from)?;
                 let mut target = OpenOptions::new().write(true).create_new(true).open(to)?;
                 io::copy(&mut source, &mut target)?;

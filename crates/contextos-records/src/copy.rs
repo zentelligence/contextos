@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 
 use contextos_core::ContentHash;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use time::OffsetDateTime;
 
-use crate::store::storage_error;
-use crate::{DatabaseRole, Record, RecordDatabase, RecordsError, SqliteRecords};
+use crate::exports::put_row;
+use crate::store::{raise, storage_error, store, write_error};
+use crate::{DatabaseRole, Export, Record, RecordDatabase, RecordsError, SqliteRecords};
 
 /// A record as copied from a note, with the times the note's file had.
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +23,17 @@ pub struct NoteCopy<'a> {
     pub modified: OffsetDateTime,
     /// When the copy was made, for reporting only.
     pub copied: OffsetDateTime,
+}
+
+/// What brings a copy up to date with its base's notes.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyChanges<'a> {
+    /// The paths whose records, and what was noted of their notes, no longer stand.
+    pub stale: &'a [String],
+    /// The notes to store, each in place of any record at its path.
+    pub notes: &'a [NoteCopy<'a>],
+    /// Each prefix with a number to count as used under it. A count is only ever raised.
+    pub counts: &'a [(String, u64)],
 }
 
 impl SqliteRecords {
@@ -65,35 +77,52 @@ impl SqliteRecords {
         }
     }
 
-    /// Stores what the note at `note.record.path` holds in place of any record there, and notes what it was copied
-    /// from. A copy that is interrupted leaves no matching row, so it is made again.
+    /// Brings the copy up to date in one transaction: what is stale is removed first, so that an id or a path passing
+    /// from one note to another is free to be taken, then each note is stored with what it was copied from, then the
+    /// counts are raised. Columns the template has gained are added with the first note.
     ///
     /// # Errors
     ///
-    /// Refuses a record that does not fit the columns or takes another's id.
-    pub fn copy_note(&mut self, note: NoteCopy<'_>) -> Result<(), RecordsError> {
-        let path = note.record.path.as_str();
-        self.delete_paths(std::slice::from_ref(&note.record.path))?;
-        self.insert_dated(note.record, note.created, note.modified)?;
-        let revision = self.get(path)?.revision;
-        self.record_export(
-            path,
-            &crate::Export {
+    /// Refuses a record that does not fit the columns or takes another's id, and returns a storage failure. Either way
+    /// the database is left as it was.
+    pub fn apply_copies(&mut self, changes: CopyChanges<'_>) -> Result<(), RecordsError> {
+        let base = &self.base;
+        let failed = |source| storage_error(base, source);
+        let transaction = self.writing()?;
+        let remove = |path: &str| transaction.execute("DELETE FROM records WHERE _path = ?", params![path]);
+        for path in changes.stale {
+            remove(path).map_err(failed)?;
+            transaction
+                .execute("DELETE FROM exports WHERE path = ?", params![path])
+                .map_err(failed)?;
+        }
+        if !changes.notes.is_empty() {
+            self.add_columns(&transaction)?;
+        }
+        for note in changes.notes {
+            let path = note.record.path.as_str();
+            remove(path).map_err(failed)?;
+            let (sql, values) = self.insertion(note.record, note.created, note.modified)?;
+            store(&transaction, note.record, &sql, values).map_err(|source| write_error(base, path, source))?;
+            let revision = transaction
+                .query_row("SELECT _revision FROM records WHERE _path = ?", params![path], |row| {
+                    row.get(0)
+                })
+                .map_err(failed)?;
+            let row = Export {
                 revision,
                 hash: note.source.clone(),
                 exported: note.copied,
-            },
-        )
-    }
-
-    /// Removes the records at `paths` and what was noted of their notes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage failure.
-    pub fn remove_copies(&mut self, paths: &[String]) -> Result<(), RecordsError> {
-        self.delete_paths(paths)?;
-        paths.iter().try_for_each(|path| self.forget_export(path))
+            };
+            put_row(&transaction, path, &row).map_err(failed)?;
+        }
+        for (prefix, number) in changes.counts {
+            let number = i64::try_from(*number).unwrap_or(i64::MAX);
+            if number > 0 {
+                raise(&transaction, prefix, number).map_err(failed)?;
+            }
+        }
+        transaction.commit().map_err(failed)
     }
 
     /// Returns every path that holds a record or a row, with the hash of the note bytes its record was copied from, or
@@ -105,12 +134,7 @@ impl SqliteRecords {
     pub fn copies(&self) -> Result<BTreeMap<String, Option<ContentHash>>, RecordsError> {
         let read = || {
             self.connection
-                .prepare(
-                    "SELECT r._path AS path, CASE WHEN e.revision = r._revision THEN e.hash END FROM records r \
-                     LEFT JOIN exports e ON e.path = r._path COLLATE BINARY \
-                     UNION ALL SELECT e.path, NULL FROM exports e \
-                     LEFT JOIN records r ON r._path = e.path COLLATE BINARY WHERE r._path IS NULL",
-                )?
+                .prepare(COPIES)?
                 .query_map([], |row| {
                     let hash: Option<String> = row.get(1)?;
                     Ok((
@@ -122,34 +146,13 @@ impl SqliteRecords {
         };
         read().map_err(|source| storage_error(&self.base, source))
     }
-
-    /// Counts `number` as used under `prefix`. A count is only ever raised.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage failure.
-    pub fn raise_key(&mut self, prefix: &str, number: u64) -> Result<(), RecordsError> {
-        let held: Option<i64> = self
-            .connection
-            .query_row("SELECT last FROM counters WHERE prefix = ?", params![prefix], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|source| storage_error(&self.base, source))?;
-        let number = i64::try_from(number).unwrap_or(i64::MAX);
-        if number == 0 || held.is_some_and(|held| held >= number) {
-            return Ok(());
-        }
-        self.connection
-            .execute(
-                "INSERT INTO counters (prefix, last) VALUES (?, ?) \
-                 ON CONFLICT (prefix) DO UPDATE SET last = max(last, excluded.last)",
-                params![prefix, number],
-            )
-            .map(|_| ())
-            .map_err(|source| storage_error(&self.base, source))
-    }
 }
+
+/// The query for [`SqliteRecords::copies`].
+pub(crate) const COPIES: &str = "SELECT r._path AS path, CASE WHEN e.revision = r._revision THEN e.hash END FROM records r \
+     LEFT JOIN exports e ON e.path = r._path COLLATE BINARY \
+     UNION ALL SELECT e.path, NULL FROM exports e \
+     LEFT JOIN records r ON r._path = e.path COLLATE BINARY WHERE r._path IS NULL";
 
 #[cfg(test)]
 #[path = "copy_test.rs"]

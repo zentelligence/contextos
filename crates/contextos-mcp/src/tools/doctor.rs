@@ -107,7 +107,7 @@ impl ContextOsServer {
                     projection: &projection,
                     router: router.as_ref(),
                 };
-                return doctor_records::rebuild(&context, base, move || drop(guards)).map_err(ToolError::from);
+                return Ok(doctor_records::rebuild(&context, base, move || drop(guards)));
             }
             resolve_doctor_findings(
                 &ResolveContext {
@@ -344,13 +344,9 @@ fn resolve_doctor_findings(
             continue;
         };
         let outcome = match remediation {
-            Remediation::RebuildIndexes => match resolve_stale_index(ctx, vault_index, root) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    release();
-                    return Err(error);
-                }
-            },
+            // A failure here is this finding's outcome, so that what was done for the others is still reported.
+            Remediation::RebuildIndexes => resolve_stale_index(ctx, vault_index, root)
+                .unwrap_or_else(|error| remediation.outcome(root, false, error.to_string())),
             Remediation::InitialiseGit => resolve_git_initialisation(ctx, vault_index, root),
             Remediation::CommitMcpChanges => resolve_uncommitted_mcp_changes(ctx, vault_index, root),
             Remediation::RecoverStore(_) | Remediation::RebuildStore(_) => {
@@ -373,14 +369,19 @@ fn resolve_doctor_findings(
 
     // Reassessed after any attempt, not only a successful one: a remediation that failed part-way may still have
     // written some of its work.
-    let report = if outcomes.is_empty() && projection_pass.is_none() {
-        before.clone()
+    let assessed = if outcomes.is_empty() && projection_pass.is_none() {
+        Ok(before.clone())
     } else {
-        DoctorReport::assess(ctx.config, None, Some(ctx.projection), LinkSources::Live(ctx.search))?
+        DoctorReport::assess(ctx.config, None, Some(ctx.projection), LinkSources::Live(ctx.search))
     };
     if let Some(pass) = &projection_pass {
-        outcomes.extend(doctor_projection::performed(&projection_repairs, pass, &report));
+        let after = assessed.as_ref().ok();
+        outcomes.extend(doctor_projection::performed(&projection_repairs, pass, after));
     }
+    let report = match assessed {
+        Ok(report) => report,
+        Err(error) => doctor_records::unassessed(&mut outcomes, &error),
+    };
     Ok(DoctorResolveToolResult {
         outcomes,
         report: DoctorToolResult::from(report),
@@ -687,7 +688,10 @@ pub(crate) struct DoctorInput {
 pub(crate) struct DoctorResolveInput {
     /// Scope resolution to one configured vault: a configured vault's
     /// bare name, or a path/`{name}://{relative-path}`; omit to resolve
-    /// every auto-fixable finding across every configured vault.
+    /// every auto-fixable finding across every configured vault. Naming a
+    /// `.base` file does something else: it rebuilds that base's missing or
+    /// damaged record database from its notes, resolves nothing else, and
+    /// is the operator's approval of what such a rebuild loses.
     path: Option<String>,
     /// Report what would be resolved without writing anything.
     #[serde(default)]

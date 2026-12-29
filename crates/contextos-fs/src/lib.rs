@@ -15,6 +15,7 @@ mod read;
 mod read_fixture;
 mod read_part;
 mod read_stage;
+mod record_folder;
 mod record_mutate;
 mod record_read;
 mod record_view;

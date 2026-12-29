@@ -75,10 +75,13 @@ impl Filesystem {
     }
 
     /// Removes the folders at and below `path` that hold nothing, as a folder deleted with the notes in it leaves
-    /// once they are gone. A folder that holds anything stays.
+    /// once they are gone. A folder that holds anything stays, as does everything at a path that no longer passes
+    /// vault validation.
     pub fn prune_empty_folders(&self, path: &VaultPath) {
-        let folder: &Path = path.into();
-        if !fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
+        let Ok(folder) = self.revalidate(path) else {
+            return;
+        };
+        if !fs::symlink_metadata(&folder).is_ok_and(|metadata| metadata.is_dir()) {
             return;
         }
         for entry in WalkDir::new(folder)
@@ -99,9 +102,11 @@ impl Filesystem {
     ///
     /// # Errors
     ///
-    /// Returns a typed conflict when something else is there now, or a failure when it cannot be removed.
+    /// Returns a typed conflict when something else is there now, or a confinement failure, or a failure when it
+    /// cannot be removed.
     pub fn remove_note(&self, path: &VaultPath, holding: &ContentHash) -> Result<(), FsError> {
-        let target: &Path = path.into();
+        let target = self.revalidate(path)?;
+        let target = target.as_path();
         if self.inspect_note(path)? == NoteFile::Missing {
             return Ok(());
         }

@@ -6,18 +6,10 @@ use contextos_core::{RecordEntry, RecordStoreError, RecordText, VaultPath};
 
 use crate::{FileVersion, Filesystem, FsError};
 
-impl FsError {
-    /// A store's failure concerning `path`, as the filesystem failure that means the same, or else under the
-    /// store's own code.
-    pub(crate) fn from_store(path: &VaultPath, error: RecordStoreError) -> Self {
-        Self::from(RecordFailure { path, error })
-    }
-}
-
 /// A store's failure and the path the operation concerned, which names it as every other filesystem failure does.
-struct RecordFailure<'a> {
-    path: &'a VaultPath,
-    error: RecordStoreError,
+pub(crate) struct RecordFailure<'a> {
+    pub(crate) path: &'a VaultPath,
+    pub(crate) error: RecordStoreError,
 }
 
 impl From<RecordFailure<'_>> for FsError {
@@ -46,7 +38,9 @@ impl Filesystem {
     /// The record at `path`, which the caller has already authorised.
     pub(crate) fn record(&self, path: &VaultPath) -> Result<Option<RecordText>, FsError> {
         match &self.records {
-            Some(store) => store.read(path).map_err(|error| FsError::from_store(path, error)),
+            Some(store) => store
+                .read(path)
+                .map_err(|error| FsError::from(RecordFailure { path, error })),
             None => Ok(None),
         }
     }
@@ -54,7 +48,9 @@ impl Filesystem {
     /// What is known about the record at `path` without its text.
     pub(crate) fn record_entry(&self, path: &VaultPath) -> Result<Option<RecordEntry>, FsError> {
         match &self.records {
-            Some(store) => store.entry(path).map_err(|error| FsError::from_store(path, error)),
+            Some(store) => store
+                .entry(path)
+                .map_err(|error| FsError::from(RecordFailure { path, error })),
             None => Ok(None),
         }
     }
@@ -72,9 +68,14 @@ impl Filesystem {
     /// Whether `path` is a folder only because records lie below it, with nothing on disk there.
     pub(crate) fn is_record_folder(&self, path: &VaultPath) -> Result<bool, FsError> {
         let absolute: &Path = path.into();
-        Ok(self.records.is_some()
-            && !self.records_below(path)?.is_empty()
-            && matches!(absolute.try_exists(), Ok(false)))
+        // The disk is asked first, since what is there needs nothing of the store.
+        match &self.records {
+            Some(store) if matches!(absolute.try_exists(), Ok(false)) => store
+                .standing(path)
+                .map(|standing| standing.below)
+                .map_err(|error| FsError::from(RecordFailure { path, error })),
+            _ => Ok(false),
+        }
     }
 
     /// Why a file read found nothing at `path`: a folder of records is not a file, and anything else is missing.

@@ -5,13 +5,15 @@
 //! Writers are already serialised by the vault's write lock. A missing or damaged file is always reported, never
 //! replaced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use contextos_core::ContentHash;
 use rusqlite::types::{Type, Value as SqlValue, ValueRef};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
+};
 use serde_json::{Map, Number, Value};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -20,12 +22,11 @@ use crate::columns::ID;
 use crate::condition::is_no_database;
 use crate::exports;
 use crate::identity::{DatabaseId, DatabaseRole, FOLDER, Owner, database_file};
-use crate::{ColumnType, RecordColumns, RecordColumnsError, RecordsError};
+use crate::patience;
+use crate::{ColumnType, HostFiles, PlacesFiles, RecordColumns, RecordColumnsError, RecordsError};
 
 /// The layout of the tables below, kept in `user_version`.
 pub(crate) const LAYOUT: i64 = 2;
-/// How long a statement waits for another process's lock.
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A record: where it sits in the vault, its frontmatter (`id` included), and its Markdown body.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +96,7 @@ pub struct SqliteRecords {
     pub(crate) connection: Connection,
     pub(crate) base: String,
     columns: RecordColumns,
+    file: PathBuf,
 }
 
 impl SqliteRecords {
@@ -122,12 +124,18 @@ impl SqliteRecords {
 
     /// Builds an empty database beside its final name and renames it there.
     pub(crate) fn build(database: RecordDatabase) -> Result<Self, RecordsError> {
+        Self::build_with(database, &HostFiles)
+    }
+
+    fn build_with(database: RecordDatabase, files: &dyn PlacesFiles) -> Result<Self, RecordsError> {
         let file = database.file();
         let folder_failed = |source| RecordsError::Folder {
             base: database.owner.base.clone(),
             source,
         };
-        std::fs::create_dir_all(database.state_directory.join(FOLDER)).map_err(folder_failed)?;
+        let folder = database.state_directory.join(FOLDER);
+        let new_folder = !folder.try_exists().map_err(folder_failed)?;
+        std::fs::create_dir_all(&folder).map_err(folder_failed)?;
         let unfinished = file.with_extension("new");
         match std::fs::remove_file(&unfinished) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(folder_failed(error)),
@@ -137,11 +145,25 @@ impl SqliteRecords {
         let connection = connect(&unfinished, OpenFlags::SQLITE_OPEN_CREATE).map_err(failed)?;
         lay_out(&connection, &database).map_err(failed)?;
         connection.close().map_err(|(_, source)| failed(source))?;
-        std::fs::rename(&unfinished, &file).map_err(folder_failed)?;
+        files.rename(&unfinished, &file).map_err(folder_failed)?;
+        // A sidecar goes on to name this database, so its name, and that of a folder made for it, must outlast a loss
+        // of power.
+        let settled = files.settle(&folder).and_then(|()| {
+            if new_folder {
+                files.settle(&database.state_directory)
+            } else {
+                Ok(())
+            }
+        });
+        settled.map_err(|source| RecordsError::Place {
+            base: database.owner.base.clone(),
+            source,
+        })?;
         Self::open(database)
     }
 
-    /// Opens a database, adding any column its base's template has gained.
+    /// Opens a database, changing nothing in its layout. A column the template has gained reads as unset until a write
+    /// adds it, so a column misspelt in the template can still be put right.
     ///
     /// # Errors
     ///
@@ -156,13 +178,36 @@ impl SqliteRecords {
             Ok(false) => return Err(RecordsError::Missing { base }),
             Err(source) => return Err(RecordsError::Folder { base, source }),
         }
-        let mut connection = connect_existing(&file, &base)?;
-        add_new_columns(&mut connection, &base, &columns)?;
+        let connection = connect_existing(&file, &base)?;
+        held_columns(&connection, &base, &columns)?;
         Ok(Self {
             connection,
             base,
             columns,
+            file,
         })
+    }
+
+    /// Runs `operation`, waiting for a locked database only if it was not found locked a moment ago. `is_busy` tells
+    /// the failure of one that still is.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation's failure.
+    pub fn patiently<T, E>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T, E>,
+        is_busy: impl FnOnce(&E) -> bool,
+    ) -> Result<T, E> {
+        // A wait that cannot be set leaves the one there was, which is only longer or shorter.
+        let _ = self.connection.busy_timeout(patience::wait_for(&self.file));
+        let result = operation(self);
+        match &result {
+            Ok(_) => patience::asked(&self.file, false),
+            Err(error) if is_busy(error) => patience::asked(&self.file, true),
+            Err(_) => {}
+        }
+        result
     }
 
     /// Returns the highest number any record has ever been stored under as `<prefix>-<number>`, compared without
@@ -209,12 +254,23 @@ impl SqliteRecords {
         self.insert_dated(record, now, now)
     }
 
-    pub(crate) fn insert_dated(
+    fn insert_dated(
         &mut self,
         record: &Record,
         created: OffsetDateTime,
         modified: OffsetDateTime,
     ) -> Result<(), RecordsError> {
+        let (sql, values) = self.insertion(record, created, modified)?;
+        self.write(record, &sql, values).map(|_| ())
+    }
+
+    /// The statement that stores a new record, once it is known to fit.
+    pub(crate) fn insertion(
+        &self,
+        record: &Record,
+        created: OffsetDateTime,
+        modified: OffsetDateTime,
+    ) -> Result<(String, Vec<SqlValue>), RecordsError> {
         self.columns.check(&record.frontmatter)?;
         record.require_id()?;
         let mut names = self.stored_names();
@@ -223,7 +279,7 @@ impl SqliteRecords {
         values.push(SqlValue::Text(time_text(created)));
         let slots = vec!["?"; names.len()].join(", ");
         let sql = format!("INSERT INTO records ({}) VALUES ({slots})", names.join(", "));
-        self.write(record, &sql, values).map(|_| ())
+        Ok((sql, values))
     }
 
     /// Returns the record at `path`.
@@ -232,11 +288,8 @@ impl SqliteRecords {
     ///
     /// Returns [`RecordsError::NotFound`] when there is none.
     pub fn get(&self, path: &str) -> Result<StoredRecord, RecordsError> {
-        let fields: Vec<String> = self.columns.fields().map(|(name, _)| quoted(name)).collect();
-        let sql = format!(
-            "SELECT {ENTRY}, _body, {} FROM records WHERE _path = ?",
-            fields.join(", ")
-        );
+        // Every column there is, found by name, since a declared one may not have been added yet.
+        let sql = format!("SELECT {ENTRY}, * FROM records WHERE _path = ?");
         self.connection
             .query_row(&sql, params![path], |row| self.read(row))
             .optional()
@@ -358,36 +411,30 @@ impl SqliteRecords {
         Ok(moved.len())
     }
 
-    /// Runs a statement that stores `record`, with its next revision, in one transaction.
+    /// Runs a statement that stores `record`, in one transaction with any column it needs.
     fn write(&mut self, record: &Record, sql: &str, values: Vec<SqlValue>) -> Result<usize, RecordsError> {
         let base = &self.base;
         let failed = |source| write_error(base, &record.path, source);
-        let transaction = self.connection.transaction().map_err(failed)?;
-        // Taken from the database rather than the record, so a deleted and recreated record never repeats one.
-        transaction
-            .execute("UPDATE owner SET revision = revision + 1", [])
-            .map_err(failed)?;
-        let changed = transaction.execute(sql, params_from_iter(values)).map_err(failed)?;
-        transaction
-            .execute(
-                "UPDATE records SET _revision = (SELECT revision FROM owner) WHERE _path = ? AND _content_hash = ?",
-                params![record.path, <&str>::from(&record.content_hash)],
-            )
-            .map_err(failed)?;
-        if changed == 0 {
-            return Ok(0);
+        let transaction = self.writing()?;
+        add_new_columns(&transaction, base, &self.columns)?;
+        let changed = store(&transaction, record, sql, values).map_err(failed)?;
+        // A statement that matched no record leaves the database as it was.
+        if changed > 0 {
+            transaction.commit().map_err(failed)?;
         }
-        if let Some((prefix, number)) = record.frontmatter.get(ID).and_then(Value::as_str).and_then(key_parts) {
-            transaction
-                .execute(
-                    "INSERT INTO counters (prefix, last) VALUES (?, ?) \
-                     ON CONFLICT (prefix) DO UPDATE SET last = max(last, excluded.last)",
-                    params![prefix, number],
-                )
-                .map_err(failed)?;
-        }
-        transaction.commit().map_err(failed)?;
         Ok(changed)
+    }
+
+    /// Starts a transaction that holds the write lock from the start, so that what it reads is what it writes over. The
+    /// connection is not borrowed mutably, so the columns can be asked while it lasts; every caller holds `&mut self`.
+    pub(crate) fn writing(&self) -> Result<Transaction<'_>, RecordsError> {
+        Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
+            .map_err(|source| storage_error(&self.base, source))
+    }
+
+    /// Adds, within `transaction`, the columns the template declares and the database lacks.
+    pub(crate) fn add_columns(&self, transaction: &Transaction<'_>) -> Result<(), RecordsError> {
+        add_new_columns(transaction, &self.base, &self.columns)
     }
 
     /// Why a conditional statement matched no row: the record is gone, or it is another version.
@@ -442,8 +489,11 @@ impl SqliteRecords {
             revision,
         } = read_entry(row)?;
         let mut frontmatter = Map::new();
-        for (index, (name, column_type)) in self.columns.fields().enumerate() {
-            if let Some(value) = json_value(row, index + ENTRY_COLUMNS + 1, column_type)? {
+        for (name, column_type) in self.columns.fields() {
+            let Ok(index) = row.as_ref().column_index(name) else {
+                continue;
+            };
+            if let Some(value) = json_value(row, index, column_type)? {
                 frontmatter.insert(name.to_owned(), value);
             }
         }
@@ -451,7 +501,7 @@ impl SqliteRecords {
             record: Record {
                 path,
                 frontmatter,
-                body: row.get(ENTRY_COLUMNS)?,
+                body: row.get("_body")?,
                 content_hash,
                 size,
             },
@@ -464,8 +514,6 @@ impl SqliteRecords {
 
 /// The columns [`read_entry`] reads, in its order.
 const ENTRY: &str = "_path, _content_hash, _size, _created, _modified, _revision";
-/// How many columns [`ENTRY`] names.
-const ENTRY_COLUMNS: usize = 6;
 
 fn read_entry(row: &Row<'_>) -> rusqlite::Result<RecordEntry> {
     let hash: String = row.get(1)?;
@@ -504,9 +552,11 @@ pub(crate) fn time_text(moment: OffsetDateTime) -> String {
 fn connect(file: &Path, extra: OpenFlags) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra;
     let connection = Connection::open_with_flags(file, flags)?;
-    connection.busy_timeout(BUSY_TIMEOUT)?;
+    connection.busy_timeout(patience::wait_for(file))?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
+    // macOS otherwise leaves a flushed commit in the drive's own cache. Elsewhere this changes nothing.
+    connection.pragma_update(None, "fullfsync", "ON")?;
     Ok(connection)
 }
 
@@ -516,10 +566,11 @@ pub(crate) fn connect_existing(file: &Path, base: &str) -> Result<Connection, Re
     if is_no_database(file) {
         return Err(RecordsError::Damaged { base: base.to_owned() });
     }
-    let connection = connect(file, OpenFlags::empty()).map_err(failed)?;
-    let layout: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(failed)?;
+    let opened = connect(file, OpenFlags::empty()).and_then(|connection| {
+        let layout: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok((connection, layout))
+    });
+    let (connection, layout) = patience::heard(file, opened).map_err(failed)?;
     if layout != LAYOUT {
         return Err(RecordsError::Incompatible { base: base.to_owned() });
     }
@@ -540,6 +591,8 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
             format!("{} {}{rule}", quoted(name), sql_type(column_type))
         })
         .collect();
+    // Paths are unique without regard to case, but a note's row is matched to its record exactly, which the primary
+    // key's index cannot answer, hence the second index on them.
     connection.execute_batch(&format!(
         "BEGIN;
          CREATE TABLE owner (base TEXT NOT NULL, folder TEXT NOT NULL, subfolders INTEGER NOT NULL, \
@@ -549,6 +602,7 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
          CREATE TABLE records (_path TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, {}, _body TEXT NOT NULL, \
              _content_hash TEXT NOT NULL, _size INTEGER NOT NULL, _created TEXT NOT NULL, _modified TEXT NOT NULL, \
              _revision INTEGER NOT NULL DEFAULT 0) STRICT;
+         CREATE INDEX records_path_exact ON records (_path COLLATE BINARY);
          {}",
         fields.join(", "),
         exports::TABLE
@@ -578,18 +632,20 @@ fn declare(connection: &Connection, name: &str, column_type: ColumnType) -> rusq
         .map(|_| ())
 }
 
-/// Adds the columns the template has gained since the database was last opened. A column it lost, or gave another
-/// type, is refused instead: carrying on would hide or misread the values stored in it.
-fn add_new_columns(connection: &mut Connection, base: &str, columns: &RecordColumns) -> Result<(), RecordsError> {
-    let failed = |source| storage_error(base, source);
-    let stored = |connection: &Connection| {
+/// Returns the columns the database has, refusing when the template no longer declares one of them as it was: carrying
+/// on would hide or misread the values stored in it.
+fn held_columns(
+    connection: &Connection,
+    base: &str,
+    columns: &RecordColumns,
+) -> Result<BTreeSet<String>, RecordsError> {
+    let read = || {
         connection
             .prepare("SELECT name, type FROM declared")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<String, String>>>()
     };
-    let transaction = connection.transaction().map_err(failed)?;
-    let held = stored(&transaction).map_err(failed)?;
+    let held = read().map_err(|source| storage_error(base, source))?;
     for (name, held_type) in &held {
         let unchanged = columns
             .columns()
@@ -602,21 +658,57 @@ fn add_new_columns(connection: &mut Connection, base: &str, columns: &RecordColu
             });
         }
     }
-    for column in columns
-        .columns()
-        .iter()
-        .filter(|column| !held.contains_key(column.name()))
-    {
+    Ok(held.into_keys().collect())
+}
+
+/// Adds the columns the template has gained, in the transaction that is about to write to them.
+fn add_new_columns(transaction: &Transaction<'_>, base: &str, columns: &RecordColumns) -> Result<(), RecordsError> {
+    let held = held_columns(transaction, base, columns)?;
+    for column in columns.columns().iter().filter(|column| !held.contains(column.name())) {
         transaction
             .execute_batch(&format!(
                 "ALTER TABLE records ADD COLUMN {} {}",
                 quoted(column.name()),
                 sql_type(column.column_type())
             ))
-            .and_then(|()| declare(&transaction, column.name(), column.column_type()))
-            .map_err(failed)?;
+            .and_then(|()| declare(transaction, column.name(), column.column_type()))
+            .map_err(|source| storage_error(base, source))?;
     }
-    transaction.commit().map_err(failed)
+    Ok(())
+}
+
+/// Runs a statement that stores `record`, giving it the next revision and counting its key, and returns how many records
+/// the statement matched.
+pub(crate) fn store(
+    connection: &Connection,
+    record: &Record,
+    sql: &str,
+    values: Vec<SqlValue>,
+) -> rusqlite::Result<usize> {
+    // Taken from the database rather than the record, so a deleted and recreated record never repeats one.
+    connection.execute("UPDATE owner SET revision = revision + 1", [])?;
+    let changed = connection.execute(sql, params_from_iter(values))?;
+    connection.execute(
+        "UPDATE records SET _revision = (SELECT revision FROM owner) WHERE _path = ? AND _content_hash = ?",
+        params![record.path, <&str>::from(&record.content_hash)],
+    )?;
+    if changed > 0
+        && let Some((prefix, number)) = record.frontmatter.get(ID).and_then(Value::as_str).and_then(key_parts)
+    {
+        raise(connection, prefix, number)?;
+    }
+    Ok(changed)
+}
+
+/// Counts `number` as used under `prefix`, writing nothing when a number that high already is.
+pub(crate) fn raise(connection: &Connection, prefix: &str, number: i64) -> rusqlite::Result<()> {
+    connection
+        .execute(
+            "INSERT INTO counters (prefix, last) VALUES (?, ?) \
+             ON CONFLICT (prefix) DO UPDATE SET last = excluded.last WHERE excluded.last > last",
+            params![prefix, number],
+        )
+        .map(|_| ())
 }
 
 /// A column's name as an SQL identifier. Declared names are validated to letters, digits, underscores, and hyphens,
@@ -668,7 +760,7 @@ fn json_value(row: &Row<'_>, index: usize, column_type: ColumnType) -> rusqlite:
 }
 
 /// A failure to store something at `path`: the path or the id taken by another record, or any other storage failure.
-fn write_error(base: &str, path: &str, source: rusqlite::Error) -> RecordsError {
+pub(crate) fn write_error(base: &str, path: &str, source: rusqlite::Error) -> RecordsError {
     let taken = |column: &str| source.to_string().contains(&format!("records.{column}"));
     let (base_name, path) = (base.to_owned(), path.to_owned());
     match source.sqlite_error_code() {
@@ -684,6 +776,45 @@ pub(crate) fn storage_error(base: &str, source: rusqlite::Error) -> RecordsError
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => RecordsError::Busy { base },
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => RecordsError::Damaged { base },
         _ => RecordsError::Storage { base, source },
+    }
+}
+
+/// The record at exactly one path. The first comparison is the one the index on `_path` answers.
+const AT_PATH: &str = "SELECT _path COLLATE BINARY FROM records WHERE _path = ?1 AND _path = ?1 COLLATE BINARY";
+/// The records from `?1`, a folder with its `/`, up to `?2`, the first text past everything it starts.
+const BELOW_FOLDER: &str = "SELECT _path COLLATE BINARY FROM records WHERE _path >= ?1 AND _path < ?2 \
+     AND substr(_path, 1, length(?1)) = ?1 COLLATE BINARY";
+
+impl SqliteRecords {
+    /// Returns the paths of the records at `path`, below it, or at a folder it would lie in, without reading any
+    /// other. Paths are compared exactly; the empty path is the vault root, which every record lies below.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage failure.
+    pub fn paths_around(&self, path: &str) -> Result<Vec<String>, RecordsError> {
+        // The path itself and each folder above it, where a record would stand in the way.
+        let mut found = Vec::new();
+        for (end, _) in path.match_indices('/').chain([(path.len(), "")]) {
+            found.extend(self.text_column(AT_PATH, params![&path[..end]])?);
+        }
+        found.extend(if path.is_empty() {
+            self.text_column("SELECT _path COLLATE BINARY FROM records", params![])?
+        } else {
+            // `0` follows `/`, so the range is exactly what the folder starts.
+            self.text_column(BELOW_FOLDER, params![format!("{path}/"), format!("{path}0")])?
+        });
+        Ok(found)
+    }
+
+    fn text_column(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<String>, RecordsError> {
+        let read = || {
+            self.connection
+                .prepare(sql)?
+                .query_map(values, |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        };
+        read().map_err(|source| storage_error(&self.base, source))
     }
 }
 

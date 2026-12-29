@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use contextos_core::{ContentHash, VaultPath, VaultRootId};
-use contextos_records::SqliteRecords;
+use contextos_records::{DatabaseId, SqliteRecords, database_summary, mark_primary};
 
-use super::declaration::SqliteBase;
+use super::declaration::{Folder, SqliteBase};
+use super::discovery::unpaired_notes;
 use super::error::{RecordIssue, Unfit};
 use super::identity::Stamp;
 use super::scan::Scanned;
@@ -58,19 +59,55 @@ impl VaultRecords {
         if !on_disk.is_dir() {
             return Ok(());
         }
-        for (folder, base) in self.declared_bases(root)? {
-            let (Some(folder), Ok(base)) = (folder, base) else {
-                continue;
-            };
-            let below = folder
-                .path
-                .strip_prefix(&relative)
-                .is_some_and(|rest| rest.starts_with('/'));
-            if below || folder.covers(&relative) {
-                self.settle(root, &base)?;
+        for (folder, base, database) in self.declared_bases(root)? {
+            match base {
+                Ok(base) => {
+                    if folder.is_some_and(|folder| reaches(&folder, &relative)) {
+                        self.settle(root, &base)?;
+                    }
+                }
+                // The records of a base that cannot be served stay behind whatever takes their notes.
+                Err(issue) => {
+                    if self.may_hold_below(root, folder, database.as_ref(), on_disk, &relative) {
+                        return Err(RecordIssue::Held(issue));
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether the records of a base that cannot be served may be at or below the folder at `relative`. A base whose
+    /// definition names no folder holds the one its database records. When that database cannot be read either,
+    /// any folder with notes in it may be the one, and a folder without any holds no record's note to take.
+    fn may_hold_below(
+        &self,
+        root: VaultRootId,
+        folder: Option<Folder>,
+        database: Option<&DatabaseId>,
+        on_disk: &std::path::Path,
+        relative: &str,
+    ) -> bool {
+        if let Some(folder) = folder {
+            return reaches(&folder, relative);
+        }
+        let (Some(database), Some((vault, _))) = (database, self.vault(root)) else {
+            return false;
+        };
+        match database_summary(vault.state_directory, database) {
+            Ok(Some(summary)) => reaches(
+                &Folder {
+                    path: summary.owner.folder,
+                    includes_subfolders: summary.owner.includes_subfolders,
+                },
+                relative,
+            ),
+            Ok(None) | Err(_) => unpaired_notes(on_disk).iter().any(|note| {
+                std::path::Path::new(note)
+                    .file_name()
+                    .is_none_or(|name| name != "index.md")
+            }),
+        }
     }
 
     /// Refuses a base whose database could not yet be made primary, naming the notes in the way, without writing
@@ -102,6 +139,8 @@ impl VaultRecords {
         let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::Stamp {
             base: base.base.clone(),
         })?;
+        // Before the sidecar and the switch: whatever is later lost of either, the database is known to be this base's.
+        mark_primary(vault.state_directory, &id, &base.base)?;
         // Before the switch: a database gone after it must never be taken for a copy that may be built again.
         self.stamp(
             vault,
@@ -122,6 +161,15 @@ impl VaultRecords {
         tracing::info!("a base's records are now kept in its database");
         Ok(())
     }
+}
+
+/// Whether `folder` is at or below `relative`, or a folder whose files are its records.
+fn reaches(folder: &Folder, relative: &str) -> bool {
+    let below = folder
+        .path
+        .strip_prefix(relative)
+        .is_some_and(|rest| rest.starts_with('/'));
+    below || folder.covers(relative)
 }
 
 /// Refuses the switch unless the database holds every note's record, each with the fields and body its note has, and

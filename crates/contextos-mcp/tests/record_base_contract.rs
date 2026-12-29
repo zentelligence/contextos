@@ -569,3 +569,36 @@ async fn a_number_is_never_assigned_again_and_a_new_prefix_starts_from_what_is_s
     assert_eq!(added["key"], json!("ZINE-008"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_file_cannot_take_the_place_of_a_record_folder_or_lie_inside_a_record() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    let server = vault.server()?;
+    let record = "memory/reading/a_%/dune.md";
+    let text = "---\nid: dune\nstate: next\ntitle: Dune\n---\n";
+    ok(&server, "fs_write_file", json!({"path": record, "content": text})).await?;
+
+    for (path, code) in [
+        ("memory/reading/a_%", "io/filesystem"),
+        ("memory/reading", "io/filesystem"),
+        ("memory/reading/a_%/dune.md/part.txt", "path/not-a-directory"),
+    ] {
+        let refusal = refused(&server, "fs_write_file", json!({"path": path, "content": "x"})).await?;
+        assert_eq!(refusal, code, "{path}");
+    }
+    // Neighbours that only a pattern or a shorter prefix would take for the folder.
+    for path in ["memory/reading/ab", "memory/read"] {
+        ok(&server, "fs_write_file", json!({"path": path, "content": "x"})).await?;
+    }
+    // A base whose database cannot be read is left out, and costs other files nothing.
+    for database in vault.databases()? {
+        std::fs::remove_file(database)?;
+    }
+    ok(
+        &server,
+        "fs_write_file",
+        json!({"path": "notes/plain.md", "content": "x\n"}),
+    )
+    .await?;
+    Ok(())
+}

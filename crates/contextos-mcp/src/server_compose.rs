@@ -80,7 +80,10 @@ pub(crate) fn with_records(
         tools: plain
             .clone()
             .with_record_store(Arc::clone(&records) as Arc<dyn RecordStore>),
-        derived: plain.with_record_store(Arc::new(DerivedReads(Arc::clone(&records)))),
+        derived: plain.with_record_store(Arc::new(DerivedReads {
+            records: Arc::clone(&records),
+            files_where_refused: false,
+        })),
         records,
     }
 }

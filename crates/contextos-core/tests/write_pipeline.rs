@@ -48,6 +48,7 @@ impl AppliesMutations for RecordingAdapter {
             path: request.path.clone(),
             deleted: true,
             trashed: false,
+            warnings: Vec::new(),
         })
     }
 
