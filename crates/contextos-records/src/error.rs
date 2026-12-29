@@ -43,6 +43,13 @@ pub enum RecordsError {
         #[source]
         source: rusqlite::Error,
     },
+    /// A step of putting a rebuilt database in place failed. What was there is still there or set aside.
+    #[error("the record database of {base} could not be put in place")]
+    Place {
+        base: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("the folder for the record database of {base} could not be created")]
     Folder {
         base: String,
@@ -68,7 +75,7 @@ impl RecordsError {
             Self::DuplicatePath { .. } => "records/duplicate-path",
             Self::Conflict { .. } => "io/conflict",
             Self::Columns(error) => error.code(),
-            Self::Storage { .. } | Self::Folder { .. } => "records/storage",
+            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => "records/storage",
         }
     }
 
@@ -90,7 +97,7 @@ impl RecordsError {
             Self::DuplicatePath { .. } => "Use another path, or update the existing record.",
             Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
             Self::Columns(error) => error.remediation(),
-            Self::Storage { .. } | Self::Folder { .. } => {
+            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => {
                 "Check that the vault's state directory is writable and has free space, and retry."
             }
         }

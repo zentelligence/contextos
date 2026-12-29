@@ -16,6 +16,7 @@ use rmcp::{schemars, tool};
 use serde::{Deserialize, Serialize};
 
 use super::doctor_projection;
+use super::doctor_records::{self, NamedBase};
 use crate::Config;
 use crate::doctor::{DoctorCheck, DoctorError, DoctorReport, DoctorStatus, LinkSources, Remediation};
 use crate::doctor_kind::DoctorKind;
@@ -31,11 +32,11 @@ use crate::tool_error::{ToolError, ToolFailure, evaluate, execute};
 impl ContextOsServer {
     #[tool(
         name = "doctor",
-        description = "Report actionable, read-only health checks for the effective configuration: configuration validity, per-vault reachability, managed index staleness, Git recovery state, semantic search health, whether every link in the vault resolves to exactly one file (link integrity), and whether each derived store (text index, link graph store, vector store) opens and is intact, naming any other contextos process holding a damaged one. Never writes to a vault; each check reports whether doctor_resolve may act on it automatically. Identical diagnostic content to the contextos doctor CLI command. Every check names its stable kind and, unless it is global, the vault it concerns; set path to one configured vault to assess only that vault (plus the global configuration check).",
+        description = "Report actionable, read-only health checks for the effective configuration: configuration validity, per-vault reachability, managed index staleness, Git recovery state, semantic search health, whether every link in the vault resolves to exactly one file (link integrity), whether each derived store (text index, link graph store, vector store) opens and is intact, naming any other contextos process holding a damaged one, and whether the record database of each base that keeps records in SQLite can be read and is its base's own. Never writes to a vault; each check reports whether doctor_resolve may act on it automatically. Identical diagnostic content to the contextos doctor CLI command. Every check names its stable kind and, unless it is global, the vault it concerns; set path to one configured vault to assess only that vault (plus the global configuration check).",
         output_schema = fallible_output_schema_for::<DoctorToolResult>()
     )]
     async fn doctor(&self, Parameters(input): Parameters<DoctorInput>) -> Result<Json<DoctorToolResult>, ToolFailure> {
-        let target_vault_index = target_vault_index(&self.roots, input.path).await?;
+        let target_vault_index = vault_index(target(&self.roots, input.path).await?.as_ref())?;
         let config = Arc::clone(&self.config);
         let projection = self.projection.clone();
         let search = Arc::clone(&self.search);
@@ -54,7 +55,7 @@ impl ContextOsServer {
 
     #[tool(
         name = "doctor_resolve",
-        description = "Resolve every currently auto-fixable doctor finding (a stale or missing managed index, MCP-made changes left uncommitted, a Git repository that is absent or has no commits yet, a derived store that is damaged, holds a record this build cannot decode, or was written by another version, or an agent host projection that has drifted) by doing what doctor names for it in remediation. Four are tools: vault_index_rebuild, git_commit, git_init, and query_index_rebuild (which moves a damaged store aside, keeping it, before rebuilding it). Three are repairs the server performs itself on the agent host folders under the operator's home, and doctor names no remediation_tool for them: reproject projects a stale, missing, or hand-edited agent or skill again from the vault, and replaces a hand edit of a projected file with what the vault defines; withdraw_projection removes a projected entry the server owns whose definition no longer exists; restore_orientation rewrites only the orientation block between its markers in a host's global instructions, leaving every other line alone. Never acts on a finding doctor classifies as not auto-fixable (an invalid or shadowed definition, a file the server did not project at a projected slug, an entry another configuration owns, an AGENTS.override.md, a malformed orientation block); those always require an operator decision. Projection repairs are host-level, so they run only when path is omitted. Scoped to one configured vault via path, or every configured vault when path is omitted. Initialising Git for a vault that previously had none is a standing behavioural change, not a one-off fix: it starts automatic commits on every future mutation. Set dry_run to preview which findings would be acted on without writing anything.",
+        description = "Resolve every currently auto-fixable doctor finding (a stale or missing managed index, MCP-made changes left uncommitted, a Git repository that is absent or has no commits yet, a derived store that is damaged, holds a record this build cannot decode, or was written by another version, or an agent host projection that has drifted) by doing what doctor names for it in remediation. Four are tools: vault_index_rebuild, git_commit, git_init, and query_index_rebuild (which moves a damaged store aside, keeping it, before rebuilding it). Three are repairs the server performs itself on the agent host folders under the operator's home, and doctor names no remediation_tool for them: reproject projects a stale, missing, or hand-edited agent or skill again from the vault, and replaces a hand edit of a projected file with what the vault defines; withdraw_projection removes a projected entry the server owns whose definition no longer exists; restore_orientation rewrites only the orientation block between its markers in a host's global instructions, leaving every other line alone. Never acts on a finding doctor classifies as not auto-fixable (an invalid or shadowed definition, a file the server did not project at a projected slug, an entry another configuration owns, an AGENTS.override.md, a malformed orientation block); those always require an operator decision. Projection repairs are host-level, so they run only when path is omitted. Scoped to one configured vault via path, or every configured vault when path is omitted. Initialising Git for a vault that previously had none is a standing behavioural change, not a one-off fix: it starts automatic commits on every future mutation. Set dry_run to preview which findings would be acted on without writing anything. A missing or damaged primary record database is the one finding not marked auto-fixable that this tool can act on, and only when path names that base's .base file (as {vault}://<path>.base): such a call rebuilds that database from the notes in its folder and does nothing else. Records changed after their notes were last written are lost and the key of a deleted record may be used again, so preview it with dry_run and run it only once the operator has approved. A damaged file and its journals are renamed aside and kept.",
         output_schema = fallible_output_schema_for::<DoctorResolveToolResult>()
     )]
     async fn doctor_resolve(
@@ -62,7 +63,9 @@ impl ContextOsServer {
         Parameters(input): Parameters<DoctorResolveInput>,
     ) -> Result<Json<DoctorResolveToolResult>, ToolFailure> {
         let roots = Arc::clone(&self.roots);
-        let target_vault_index = target_vault_index(&roots, input.path).await?;
+        let target = target(&roots, input.path).await?;
+        let target_vault_index = vault_index(target.as_ref())?;
+        let base = NamedBase::within(target);
 
         let lock_targets = match target_vault_index {
             Some(index) => vec![index],
@@ -82,13 +85,29 @@ impl ContextOsServer {
         let filesystem = Arc::clone(&self.filesystem);
         let router = Arc::clone(&self.router);
         let projection = self.projection.clone();
+        let records = Arc::clone(&self.records);
         let dry_run = input.dry_run;
 
         execute(move || {
             if dry_run {
                 drop(guards);
-                return preview_doctor_findings(config.as_ref(), roots.as_ref(), target_vault_index)
-                    .map_err(ToolError::from);
+                return match &base {
+                    Some(base) => doctor_records::preview(config.as_ref(), roots.as_ref(), base),
+                    None => preview_doctor_findings(config.as_ref(), roots.as_ref(), target_vault_index),
+                }
+                .map_err(ToolError::from);
+            }
+            // A call that names a base is about that base's records and nothing else.
+            if let Some(base) = &base {
+                let context = doctor_records::RebuildContext {
+                    config: config.as_ref(),
+                    roots: roots.as_ref(),
+                    records: records.as_ref(),
+                    search: search.as_ref(),
+                    projection: &projection,
+                    router: router.as_ref(),
+                };
+                return doctor_records::rebuild(&context, base, move || drop(guards)).map_err(ToolError::from);
             }
             resolve_doctor_findings(
                 &ResolveContext {
@@ -110,14 +129,22 @@ impl ContextOsServer {
     }
 }
 
-/// Resolves an optional vault selector to that vault's index, or `None` when every vault is meant.
-async fn target_vault_index(roots: &Arc<VaultSet>, raw: Option<String>) -> Result<Option<usize>, ToolFailure> {
+/// The index of the vault `target` is in, or `None` when every vault is meant.
+fn vault_index(target: Option<&VaultPath>) -> Result<Option<usize>, ToolFailure> {
+    Ok(target
+        .map(|path| usize::try_from(path.root_id()))
+        .transpose()
+        .map_err(ToolError::from)?)
+}
+
+/// Resolves an optional vault selector to the path it names, or `None` when every vault is meant.
+async fn target(roots: &Arc<VaultSet>, raw: Option<String>) -> Result<Option<VaultPath>, ToolFailure> {
     let Some(raw) = raw else {
         return Ok(None);
     };
     let roots = Arc::clone(roots);
     let path = evaluate(move || VaultPath::try_from_vault_selector(&roots, &raw).map_err(ToolError::from)).await?;
-    Ok(Some(usize::try_from(path.root_id()).map_err(ToolError::from)?))
+    Ok(Some(path))
 }
 
 struct ResolveContext<'a> {
@@ -669,8 +696,8 @@ pub(crate) struct DoctorResolveInput {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct DoctorResolveToolResult {
-    outcomes: Vec<DoctorResolveOutcome>,
-    report: DoctorToolResult,
+    pub(super) outcomes: Vec<DoctorResolveOutcome>,
+    pub(super) report: DoctorToolResult,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]

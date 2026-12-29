@@ -156,6 +156,17 @@ impl VaultRecords {
                 opened => opened?,
             },
         };
+        self.fill(&mut records, base, scanned)?;
+        Ok((id, records))
+    }
+
+    /// Makes `records` hold exactly the fit notes, with every count at least the sidecar's and the highest key copied.
+    pub(super) fn fill(
+        &self,
+        records: &mut SqliteRecords,
+        base: &SqliteBase,
+        scanned: &Scanned,
+    ) -> Result<(), RecordIssue> {
         records.claim(&Owner::from(base))?;
         let copies = records.copies()?;
         let unchanged: BTreeSet<&str> = scanned
@@ -187,6 +198,6 @@ impl VaultRecords {
         for (prefix, number) in &base.numbers {
             records.raise_key(prefix, *number)?;
         }
-        Ok((id, records))
+        Ok(())
     }
 }

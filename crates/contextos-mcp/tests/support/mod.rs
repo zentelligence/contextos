@@ -11,6 +11,7 @@ pub mod git_harness;
 pub mod projection_doctor;
 pub mod projection_world;
 pub mod record_copy;
+pub mod record_lost;
 pub mod record_notes;
 pub mod record_vault;
 pub mod templated_vault;

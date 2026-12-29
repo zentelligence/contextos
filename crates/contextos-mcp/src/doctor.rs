@@ -19,6 +19,7 @@ use crate::doctor_kind::DoctorKind;
 use crate::doctor_projection::ProjectionChecks;
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
+use crate::record_store::VaultRecords;
 use crate::server::semantic_config;
 use crate::{Config, ConfigError};
 pub(crate) use links::LinkSources;
@@ -84,7 +85,9 @@ impl DoctorReport {
         );
         let mut checks = vec![configuration];
 
+        let records = record_databases::inspector(value, &roots, &filesystem)?;
         let context = VaultContext {
+            records: &records,
             roots: &roots,
             filesystem: &filesystem,
             writer: &writer,
@@ -124,10 +127,12 @@ struct VaultContext<'a> {
     writer: &'a FilesystemService<LocalClock>,
     clock: &'a LocalClock,
     links: LinkSources<'a>,
+    /// The record databases of every vault, only ever looked at.
+    records: &'a VaultRecords,
 }
 
 /// The filesystem over every configured vault, with each vault's read limit and hidden folders.
-fn filesystem_for(value: &Config, roots: &VaultSet) -> Result<Filesystem, DoctorError> {
+pub(crate) fn filesystem_for(value: &Config, roots: &VaultSet) -> Result<Filesystem, DoctorError> {
     let limits = value
         .vaults
         .iter()
@@ -168,6 +173,7 @@ fn vault_checks(
         writer,
         clock,
         links,
+        records,
     } = context;
     let name = root.name();
     let mut checks = vec![
@@ -185,6 +191,7 @@ fn vault_checks(
     if !vault.managed {
         checks.push(DoctorCheck::pass(DoctorKind::ManagedIndexes, "disabled").for_vault(index, name));
         checks.push(DoctorCheck::pass(DoctorKind::GitRecovery, "disabled").for_vault(index, name));
+        checks.extend(record_databases::checks(records, index, name)?);
         return Ok(checks);
     }
     checks.push(index_check(vault, root, roots, filesystem, writer, clock)?.for_vault(index, name));
@@ -202,6 +209,7 @@ fn vault_checks(
     checks.push(crate::doctor_team::team_config_check(root, roots, filesystem)?.for_vault(index, name));
     checks.push(crate::doctor_fences::fence_vocabulary_check(root, roots, filesystem)?.for_vault(index, name));
     checks.push(link_integrity_check(*links, vault, root, index).for_vault(index, name));
+    checks.extend(record_databases::checks(records, index, name)?);
     checks.extend(event_checks_of(index, root, roots, filesystem)?);
     Ok(checks)
 }
@@ -281,6 +289,8 @@ mod duplicate_ids;
 mod links;
 #[path = "doctor_record_conformance.rs"]
 mod record_conformance;
+#[path = "doctor_record_databases.rs"]
+pub(crate) mod record_databases;
 #[path = "doctor_stores.rs"]
 mod stores;
 

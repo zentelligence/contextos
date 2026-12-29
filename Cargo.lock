@@ -813,6 +813,7 @@ dependencies = [
  "jsonschema",
  "rmcp",
  "rmcp-macros",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

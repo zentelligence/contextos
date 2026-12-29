@@ -1,0 +1,205 @@
+//! What is wrong with a vault's record databases, judged without writing anything: which base each belongs to, whether
+//! it can be read, and what stands between a base and its records.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use contextos_core::VaultRootId;
+use contextos_records::{DatabaseCondition, DatabaseId, DatabaseRole, database_ids, inspect_database};
+
+use super::VaultRecords;
+use super::catalogue::Concern;
+use super::declaration::{Declaration, SqliteBase};
+use super::error::{RecordIssue, Unfit};
+
+/// How a primary database is lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Loss {
+    Missing,
+    Damaged,
+}
+
+/// A base's primary database that is gone or damaged, with what its notes could give back.
+#[derive(Debug)]
+pub(crate) struct Lost {
+    pub(crate) loss: Loss,
+    /// How many notes its folder holds, fit or not.
+    pub(crate) notes: usize,
+    pub(crate) unfit: Unfit,
+    /// Whether the base has been writing a note for each record.
+    pub(crate) writes_notes: bool,
+}
+
+/// One thing wrong with a record database, or with a base that keeps records.
+#[derive(Debug)]
+pub(crate) enum DatabaseFinding {
+    Lost {
+        base: String,
+        lost: Lost,
+    },
+    /// The database cannot be used for now, or at all, but is not lost.
+    Unusable {
+        base: String,
+        condition: DatabaseCondition,
+    },
+    Shared {
+        base: String,
+    },
+    Stranded {
+        sidecar: String,
+    },
+    Unnamed {
+        base: String,
+    },
+    Ambiguous {
+        base: String,
+    },
+    ImportIncomplete {
+        base: String,
+        unfit: Unfit,
+    },
+    /// A database that no base names.
+    Unused {
+        database: DatabaseId,
+        condition: DatabaseCondition,
+    },
+}
+
+/// The record databases of one vault.
+#[derive(Debug, Default)]
+pub(crate) struct DatabaseReport {
+    pub(crate) findings: Vec<DatabaseFinding>,
+    /// How many bases have a database with nothing wrong with it.
+    pub(crate) sound: usize,
+}
+
+/// What the check of every database starts from: each base's declaration, and whether it is a copy.
+type Entries = Vec<(String, Declaration, Option<DatabaseId>, bool)>;
+
+impl VaultRecords {
+    /// Looks at every base of the vault and every database of its state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the vault's bases or notes could not be looked at.
+    pub(crate) fn database_report(&self, root: VaultRootId) -> Result<DatabaseReport, RecordIssue> {
+        let (entries, state_directory): (Entries, _) = {
+            let (vault, mut catalogue) = self.catalogue(root)?;
+            catalogue.refresh(vault, Concern::Every);
+            let entries = catalogue
+                .bases()
+                .map(|(base, declared)| {
+                    (
+                        base.to_owned(),
+                        declared.declaration.clone(),
+                        declared.id.clone(),
+                        declared.copy,
+                    )
+                })
+                .collect();
+            (entries, vault.state_directory.to_path_buf())
+        };
+        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+            base: "a vault that is not configured".to_owned(),
+        })?;
+        let mut report = DatabaseReport::default();
+        let mut named = BTreeSet::new();
+        // Bases whose databases are spoken for although no sidecar names them.
+        let mut claiming = BTreeSet::new();
+        for (base, declaration, id, copy) in entries {
+            named.extend(id);
+            match declaration {
+                _ if copy => report.findings.push(DatabaseFinding::Shared { base }),
+                Declaration::Notes => {}
+                Declaration::Copied(_) => {
+                    named.extend(vault.databases_owned_by(&base));
+                }
+                Declaration::Unusable(issue) => {
+                    claiming.insert(base.clone());
+                    match issue.as_ref() {
+                        RecordIssue::SidecarStranded { sidecar } => report.findings.push(DatabaseFinding::Stranded {
+                            sidecar: sidecar.clone(),
+                        }),
+                        RecordIssue::DatabaseUnnamed { .. } => {
+                            report.findings.push(DatabaseFinding::Unnamed { base });
+                        }
+                        _ => {}
+                    }
+                }
+                Declaration::Sqlite(sqlite) => {
+                    claiming.insert(base);
+                    match self.database_finding(root, &sqlite, &state_directory)? {
+                        Ok(true) => report.sound = report.sound.saturating_add(1),
+                        Ok(false) => {}
+                        Err(finding) => report.findings.push(finding),
+                    }
+                }
+            }
+        }
+        let databases = database_ids(&state_directory).unwrap_or_else(|error| {
+            tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
+            BTreeSet::default()
+        });
+        for database in databases.difference(&named) {
+            let condition = inspect_database(&state_directory, database);
+            let claimed =
+                matches!(&condition, DatabaseCondition::Sound(summary) if claiming.contains(&summary.owner.base));
+            if !claimed {
+                report.findings.push(DatabaseFinding::Unused {
+                    database: database.clone(),
+                    condition,
+                });
+            }
+        }
+        Ok(report)
+    }
+
+    /// What is wrong with the database of a base that keeps its records in SQLite, or whether it has a sound one.
+    fn database_finding(
+        &self,
+        root: VaultRootId,
+        sqlite: &Arc<SqliteBase>,
+        state_directory: &std::path::Path,
+    ) -> Result<Result<bool, DatabaseFinding>, RecordIssue> {
+        let base = sqlite.base.clone();
+        let id = match &sqlite.id {
+            Some(id) => Some(id.clone()),
+            None => match self.adoptable(root, &base) {
+                Err(RecordIssue::DatabaseAmbiguous { .. }) => {
+                    return Ok(Err(DatabaseFinding::Ambiguous { base }));
+                }
+                adoptable => adoptable?,
+            },
+        };
+        let unpromoted = |base| -> Result<Result<bool, DatabaseFinding>, RecordIssue> {
+            let unfit = self.scan(root, sqlite)?.unfit;
+            Ok(Err(DatabaseFinding::ImportIncomplete { base, unfit }))
+        };
+        let Some(id) = id else {
+            return if sqlite.assigned || self.has_notes(root, sqlite) {
+                unpromoted(base)
+            } else {
+                Ok(Ok(false))
+            };
+        };
+        let loss = match inspect_database(state_directory, &id) {
+            DatabaseCondition::Sound(summary) if summary.role == DatabaseRole::Secondary => return unpromoted(base),
+            DatabaseCondition::Sound(_) => return Ok(Ok(true)),
+            // A copy that is gone is built again from the notes, which still hold the records.
+            DatabaseCondition::Missing if sqlite.marked_copy => return unpromoted(base),
+            DatabaseCondition::Missing => Loss::Missing,
+            DatabaseCondition::Damaged if !sqlite.marked_copy => Loss::Damaged,
+            condition => return Ok(Err(DatabaseFinding::Unusable { base, condition })),
+        };
+        let scanned = self.scan(root, sqlite)?;
+        Ok(Err(DatabaseFinding::Lost {
+            base,
+            lost: Lost {
+                loss,
+                notes: scanned.fit.len().saturating_add(scanned.unfit.0.len()),
+                unfit: scanned.unfit,
+                writes_notes: sqlite.notes,
+            },
+        }))
+    }
+}

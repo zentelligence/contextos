@@ -20,10 +20,12 @@ mod declaration;
 mod discovery;
 mod error;
 mod follow;
+mod health;
 mod identity;
 mod note;
 mod notes;
 mod promotion;
+mod recovery;
 mod router;
 mod scan;
 
@@ -43,8 +45,10 @@ use self::catalogue::{Catalogue, Concern};
 use self::claims::deepest;
 use self::database::Databases;
 use self::declaration::{Declaration, DeclaringVault, SqliteBase};
-pub(crate) use self::error::RecordIssue;
+pub(crate) use self::error::{RecordIssue, Unfit};
+pub(crate) use self::health::{DatabaseFinding, DatabaseReport, Loss, Lost};
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
+pub(crate) use self::recovery::{RebuildRefusal, Rebuilt, not_lost};
 pub(crate) use self::router::NoteRouter;
 use crate::server::{RoutedMutationService, VaultClock};
 

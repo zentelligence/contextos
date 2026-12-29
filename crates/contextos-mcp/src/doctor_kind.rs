@@ -64,6 +64,27 @@ pub enum DoctorKind {
     EventKindTruncated,
     // A base other than `memory/events.base` declares an event kind registry, which has no effect there.
     EventKindMisplaced,
+    // Every record database of the vault can be read.
+    RecordDatabases,
+    // A base's primary record database is not where it should be.
+    RecordDatabaseMissing,
+    // A base's primary record database is not a database, or its pages are malformed.
+    RecordDatabaseDamaged,
+    // A record database that cannot be used but is not lost: locked, part-way through a write, of another layout, or
+    // unreadable.
+    RecordDatabaseUnreadable,
+    // A base that holds the record database of another, as a copy of it does.
+    RecordDatabaseShared,
+    // A sidecar that names a record database and has no `.base` file beside it.
+    RecordSidecarStranded,
+    // A base whose records a database holds while its sidecar does not say so.
+    RecordDatabaseUnnamed,
+    // More than one record database names a base as its owner.
+    RecordDatabaseAmbiguous,
+    // A base that declares SQLite its primary store while its records are still its notes.
+    RecordImportIncomplete,
+    // A record database that no base names.
+    RecordDatabaseUnused,
 }
 
 impl From<FindingKind> for DoctorKind {
@@ -118,6 +139,16 @@ impl Display for DoctorKind {
             Self::EventUnreadable => "Event notes",
             Self::EventKindTruncated => "Event kind registry size",
             Self::EventKindMisplaced => "Event kind registry placement",
+            Self::RecordDatabases => "Record databases",
+            Self::RecordDatabaseMissing => "Record database missing",
+            Self::RecordDatabaseDamaged => "Record database damaged",
+            Self::RecordDatabaseUnreadable => "Record database unreadable",
+            Self::RecordDatabaseShared => "Record database shared",
+            Self::RecordSidecarStranded => "Record sidecar stranded",
+            Self::RecordDatabaseUnnamed => "Record database unnamed",
+            Self::RecordDatabaseAmbiguous => "Record database ambiguous",
+            Self::RecordImportIncomplete => "Record import incomplete",
+            Self::RecordDatabaseUnused => "Record database unused",
         })
     }
 }

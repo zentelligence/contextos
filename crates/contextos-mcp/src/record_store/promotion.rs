@@ -126,7 +126,7 @@ impl VaultRecords {
 
 /// Refuses the switch unless the database holds every note's record, each with the fields and body its note has, and
 /// nothing else.
-fn verify(base: &SqliteBase, records: &SqliteRecords, scanned: &Scanned) -> Result<(), RecordIssue> {
+pub(super) fn verify(base: &SqliteBase, records: &SqliteRecords, scanned: &Scanned) -> Result<(), RecordIssue> {
     let mut copies: BTreeMap<String, Option<ContentHash>> = records.copies()?;
     let mut unfit = Vec::new();
     for note in &scanned.fit {

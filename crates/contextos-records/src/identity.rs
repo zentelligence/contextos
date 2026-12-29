@@ -170,15 +170,19 @@ pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Optio
     }
     let failed = |source| storage_error(&name(), source);
     let connection = connect_existing(&file, &name())?;
-    let owner = read_owner(&connection)
+    read_summary(&connection)
         .map_err(failed)?
-        .ok_or_else(|| RecordsError::Incompatible { base: name() })?;
-    let holds_records = connection
-        .query_row("SELECT EXISTS (SELECT 1 FROM records)", [], |row| row.get(0))
-        .map_err(failed)?;
-    let role = connection
-        .query_row("SELECT role FROM owner", [], |row| row.get(0))
-        .map_err(failed)?;
+        .map(Some)
+        .ok_or_else(|| RecordsError::Incompatible { base: name() })
+}
+
+/// What an open database says of itself, or `None` when it names no owner.
+pub(crate) fn read_summary(connection: &Connection) -> rusqlite::Result<Option<DatabaseSummary>> {
+    let Some(owner) = read_owner(connection)? else {
+        return Ok(None);
+    };
+    let holds_records = connection.query_row("SELECT EXISTS (SELECT 1 FROM records)", [], |row| row.get(0))?;
+    let role = connection.query_row("SELECT role FROM owner", [], |row| row.get(0))?;
     Ok(Some(DatabaseSummary {
         owner,
         holds_records,

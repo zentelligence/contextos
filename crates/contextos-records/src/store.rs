@@ -17,14 +17,15 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::columns::ID;
+use crate::condition::is_no_database;
 use crate::exports;
 use crate::identity::{DatabaseId, DatabaseRole, FOLDER, Owner, database_file};
 use crate::{ColumnType, RecordColumns, RecordColumnsError, RecordsError};
 
 /// The layout of the tables below, kept in `user_version`.
-const LAYOUT: i64 = 2;
+pub(crate) const LAYOUT: i64 = 2;
 /// How long a statement waits for another process's lock.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A record: where it sits in the vault, its frontmatter (`id` included), and its Markdown body.
 #[derive(Clone, Debug, PartialEq)]
@@ -512,6 +513,9 @@ fn connect(file: &Path, extra: OpenFlags) -> rusqlite::Result<Connection> {
 /// Connects to a database that is there, refusing one laid out in a way this server does not know.
 pub(crate) fn connect_existing(file: &Path, base: &str) -> Result<Connection, RecordsError> {
     let failed = |source| storage_error(base, source);
+    if is_no_database(file) {
+        return Err(RecordsError::Damaged { base: base.to_owned() });
+    }
     let connection = connect(file, OpenFlags::empty()).map_err(failed)?;
     let layout: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
