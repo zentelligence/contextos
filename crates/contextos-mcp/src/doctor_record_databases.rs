@@ -9,12 +9,11 @@ use std::fmt::Write as _;
 
 use contextos_core::{LocalClockInput, OperatorTimeZone, VaultRootId, VaultSet};
 use contextos_fs::Filesystem;
-use contextos_records::{DatabaseCondition, DatabaseRole};
 
 use crate::doctor::{DoctorCheck, DoctorError};
 use crate::doctor_kind::DoctorKind;
 use crate::record_store::{
-    DatabaseFinding, DatabaseReport, Loss, Lost, RecordIssue, Unfit, VaultRecords, VaultRecordsConfig, not_lost,
+    DatabaseFinding, DatabaseReport, Loss, Lost, RecordIssue, Unfit, VaultRecords, VaultRecordsConfig,
 };
 use crate::server::VaultClock;
 use crate::{Config, ServerClock};
@@ -32,16 +31,13 @@ pub(crate) fn inspector(
     roots: &VaultSet,
     filesystem: &Filesystem,
 ) -> Result<VaultRecords, DoctorError> {
-    let state_directories = value
-        .vaults
-        .iter()
-        .zip(roots.iter())
-        .map(|(vault, root)| crate::state_dir::resolve_state_directory(vault.state_directory.as_deref(), root.path()))
+    let directories = crate::state_dir::vault_directories(&value.vaults, roots.iter())
+        .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     Ok(VaultRecords::from(VaultRecordsConfig {
         roots: roots.clone(),
         files: filesystem.clone(),
-        state_directories,
+        directories,
         clock: VaultClock::from(LocalClockInput {
             clock: ServerClock::default(),
             zone: OperatorTimeZone::try_from(&value.server)?,
@@ -62,7 +58,7 @@ pub(super) fn checks(records: &VaultRecords, index: usize, vault: &str) -> Resul
 fn unchecked(issue: &RecordIssue) -> DoctorCheck {
     DoctorCheck::fail(
         DoctorKind::RecordDatabases,
-        format!("the record databases could not be checked: {issue} ({})", issue.code()),
+        format!("the record database could not be checked: {issue} ({})", issue.code()),
         issue.remediation(),
     )
 }
@@ -73,7 +69,7 @@ fn report_checks(report: &DatabaseReport, vault: &str) -> Vec<DoctorCheck> {
             0 => Vec::new(),
             count => vec![DoctorCheck::pass(
                 DoctorKind::RecordDatabases,
-                format!("every record database can be read ({count} in use)"),
+                format!("the record database can be read ({count} bases keep their records in it)"),
             )],
         };
     }
@@ -83,10 +79,15 @@ fn report_checks(report: &DatabaseReport, vault: &str) -> Vec<DoctorCheck> {
 fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
     match finding {
         DatabaseFinding::Lost { base, lost } => lost_check(base, lost, vault),
-        DatabaseFinding::Unusable { base, condition } => unusable_check(base, condition),
-        DatabaseFinding::Shared { base } => refused(
+        DatabaseFinding::Unusable { base, issue, empty } => unusable_check(base, issue, *empty),
+        DatabaseFinding::Misplaced { base, issue } => refused_about(DoctorKind::RecordDatabaseLocation, base, issue),
+        DatabaseFinding::Copied { base } => refused(
             DoctorKind::RecordDatabaseShared,
-            &RecordIssue::DatabaseShared { base: base.clone() },
+            &RecordIssue::BaseCopied {
+                base: base.clone(),
+                original: String::new(),
+                own: None,
+            },
         ),
         DatabaseFinding::Stranded { sidecar } => refused(
             DoctorKind::RecordSidecarStranded,
@@ -95,15 +96,6 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
             },
         ),
         DatabaseFinding::Unnamed { issue } => refused(DoctorKind::RecordDatabaseUnnamed, issue),
-        DatabaseFinding::Orphaned {
-            database,
-            gone,
-            condition,
-        } => orphaned_check(database.as_ref(), gone, condition),
-        DatabaseFinding::Ambiguous { base } => refused(
-            DoctorKind::RecordDatabaseAmbiguous,
-            &RecordIssue::DatabaseAmbiguous { base: base.clone() },
-        ),
         DatabaseFinding::FolderChanged { base, folder } => refused(
             DoctorKind::RecordFolderChanged,
             &RecordIssue::FolderChanged {
@@ -111,9 +103,24 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
                 folder: folder.clone(),
             },
         ),
-        DatabaseFinding::Refused { base, issue } => marked_check(base, issue),
         DatabaseFinding::ImportIncomplete { base, unfit } => import_check(base, unfit),
-        DatabaseFinding::Unused { database, condition } => unused_check(database.as_ref(), condition),
+        DatabaseFinding::Unused {
+            base,
+            holds_records: false,
+            ..
+        } => DoctorCheck::pass_advising(
+            DoctorKind::RecordDatabaseUnused,
+            format!("{base} is no longer in the vault; the database holds nothing for it that is not elsewhere"),
+            "Nothing needs doing. doctor_resolve does not act on this.",
+        ),
+        DatabaseFinding::Unused { base, id, .. } => DoctorCheck::fail(
+            DoctorKind::RecordDatabaseUnused,
+            format!("{base} is no longer in the vault, and the database holds records for it that no base names"),
+            format!(
+                "To use them again, put back that base's .base file and its sidecar with base_id: {id} and primary: \
+                 sqlite. doctor_resolve does not act on this, and nothing removes them."
+            ),
+        ),
     }
 }
 
@@ -126,54 +133,11 @@ fn refused(kind: DoctorKind, issue: &RecordIssue) -> DoctorCheck {
     )
 }
 
-/// A base refused because of a marker, whose sidecar no longer declares what would be rebuilt, or whose markers cannot
-/// be read.
-fn marked_check(base: &str, issue: &RecordIssue) -> DoctorCheck {
-    let kind = match issue.code() {
-        "records/database-missing" => DoctorKind::RecordDatabaseMissing,
-        "records/database-damaged" => DoctorKind::RecordDatabaseDamaged,
-        "records/invalid-marker" | "records/storage" => DoctorKind::RecordDatabases,
-        _ => DoctorKind::RecordDatabaseUnreadable,
-    };
-    let declare = match kind {
-        DoctorKind::RecordDatabaseMissing | DoctorKind::RecordDatabaseDamaged => {
-            "Put primary: sqlite and its template back in the base's sidecar before asking doctor_resolve. "
-        }
-        _ => "",
-    };
+fn refused_about(kind: DoctorKind, base: &str, issue: &RecordIssue) -> DoctorCheck {
     DoctorCheck::fail(
         kind,
         format!("{base}: {issue} ({})", issue.code()),
-        format!(
-            "{declare}{} doctor_resolve does not act on this as it stands.",
-            issue.remediation()
-        ),
-    )
-}
-
-/// A marker left with its base gone, and the database it names, if that is still there.
-fn orphaned_check(database: &str, gone: &str, condition: &DatabaseCondition) -> DoctorCheck {
-    let state = not_lost(condition).map_or_else(
-        || {
-            if *condition == DatabaseCondition::Missing {
-                "the database is missing (records/database-missing)".to_owned()
-            } else {
-                "the database is damaged (records/database-damaged)".to_owned()
-            }
-        },
-        |(why, code)| format!("{why} ({code})"),
-    );
-    DoctorCheck::fail(
-        DoctorKind::RecordDatabaseUnused,
-        format!(
-            "{gone} is no longer in the vault, and the marker records/{database}.primary in the state directory says \
-             records/{database}.sqlite holds its records: {state}"
-        ),
-        format!(
-            "Put {gone} and its .md sidecar back. If its records are not wanted, stop the server and remove \
-             records/{database}.sqlite, with any journal beside it, and records/{database}.primary from the state \
-             directory. doctor_resolve does not act on this."
-        ),
+        format!("{} doctor_resolve does not act on this.", issue.remediation()),
     )
 }
 
@@ -186,7 +150,7 @@ fn import_check(base: &str, unfit: &Unfit) -> DoctorCheck {
         DoctorCheck::pass_advising(
             DoctorKind::RecordImportIncomplete,
             format!("{issue} ({})", issue.code()),
-            "Nothing needs doing: the next write to the base, or the next server start, takes its notes into its \
+            "Nothing needs doing: the next write to the base, or the next server start, takes its notes into the \
              database.",
         )
     } else {
@@ -196,20 +160,33 @@ fn import_check(base: &str, unfit: &Unfit) -> DoctorCheck {
 
 fn lost_check(base: &str, lost: &Lost, vault: &str) -> DoctorCheck {
     let (kind, state, code) = match lost.loss {
-        Loss::Missing => (DoctorKind::RecordDatabaseMissing, "missing", "records/database-missing"),
-        Loss::Damaged => (DoctorKind::RecordDatabaseDamaged, "damaged", "records/database-damaged"),
+        Loss::Missing => (
+            DoctorKind::RecordDatabaseMissing,
+            "the database is missing",
+            "records/database-missing",
+        ),
+        Loss::Damaged => (
+            DoctorKind::RecordDatabaseDamaged,
+            "the database is damaged",
+            "records/database-damaged",
+        ),
+        Loss::Absent => (
+            DoctorKind::RecordDatabaseMissing,
+            "the database no longer has the base",
+            "records/base-missing",
+        ),
     };
-    let restore = "Restore the database from a backup, which keeps every record. If the vault folder was moved or \
-                   renamed, restore its state directory instead (move the old records folder to the new one, or set \
-                   state_directory).";
-    let mut message = format!("the record database of {base} is {state} ({code}): ");
+    let restore = "Restore bases.sqlite from a backup of the vault's sqlite directory, which keeps every record. If \
+                   the vault folder was moved or renamed, move its old sqlite directory to the new default, or set \
+                   sqlite_directory to it.";
+    let mut message = format!("the records of {base} are lost, since {state} ({code}): ");
     let action = if lost.notes == 0 {
-        message.push_str("there are no notes in its folder to rebuild it from");
-        format!("{restore} doctor_resolve cannot rebuild it.")
+        message.push_str("there are no notes in its folder to rebuild them from");
+        format!("{restore} doctor_resolve cannot rebuild them.")
     } else if lost.unfit != Unfit::default() {
         let _ = write!(
             message,
-            "its folder holds {} notes, and it cannot be rebuilt from them since {}",
+            "its folder holds {} notes, and they cannot be rebuilt from them since {}",
             lost.notes, lost.unfit
         );
         format!(
@@ -219,7 +196,7 @@ fn lost_check(base: &str, lost: &Lost, vault: &str) -> DoctorCheck {
     } else {
         let _ = write!(
             message,
-            "{} notes in its folder would be used to rebuild it, and all fit; if it is rebuilt, {LOSSES}",
+            "{} notes in its folder would be used to rebuild them, and all fit; if they are rebuilt, {LOSSES}",
             lost.notes
         );
         format!(
@@ -234,69 +211,28 @@ fn lost_check(base: &str, lost: &Lost, vault: &str) -> DoctorCheck {
     DoctorCheck::fail(kind, message, action)
 }
 
-fn unusable_check(base: &str, condition: &DatabaseCondition) -> DoctorCheck {
+fn unusable_check(base: &str, issue: &RecordIssue, empty: bool) -> DoctorCheck {
     let kind = DoctorKind::RecordDatabaseUnreadable;
-    let (why, code) = not_lost(condition).unwrap_or((
-        "it is a damaged copy of the notes, which still hold every record",
-        "records/database-damaged",
-    ));
-    let message = format!("the record database of {base} cannot be used: {why} ({code})");
-    let action = match condition {
-        // Each clears by itself.
-        DatabaseCondition::Busy | DatabaseCondition::Interrupted => {
-            return DoctorCheck::pass_advising(
-                kind,
-                format!("not checked: {message}"),
-                "Run the doctor again once the database has been used. doctor_resolve does not act on this.",
-            );
-        }
-        DatabaseCondition::Empty => {
+    let message = format!("{base}: {issue} ({})", issue.code());
+    if empty {
+        return DoctorCheck::fail(
+            kind,
+            format!("{message}: the file is empty"),
             "Restore the database from a backup. To rebuild it from notes instead, move the empty file aside, \
-             keeping it, and run the doctor again."
-        }
-        DatabaseCondition::Incompatible => "Update every contextos on this host to the same version, and retry.",
-        DatabaseCondition::Damaged => {
-            "Move the damaged file aside, keeping it; the database is then built again from the notes."
-        }
-        DatabaseCondition::Missing | DatabaseCondition::Sound(_) | DatabaseCondition::Unreadable => {
-            "Make the database file and its folder readable and writable by the account that runs contextos."
-        }
-    };
-    DoctorCheck::fail(kind, message, format!("{action} doctor_resolve does not act on this."))
-}
-
-fn unused_check(database: &str, condition: &DatabaseCondition) -> DoctorCheck {
-    let kind = DoctorKind::RecordDatabaseUnused;
-    let file = format!("records/{database}.sqlite in the state directory");
-    match condition {
-        DatabaseCondition::Sound(summary) if summary.role == DatabaseRole::Secondary || !summary.holds_records => {
-            DoctorCheck::pass_advising(
-                kind,
-                format!(
-                    "no base names {file}, last used by {}; it holds no record that is not elsewhere",
-                    summary.owner.base
-                ),
-                format!(
-                    "It may be removed by hand, along with its marker records/{database}.primary if there is one. \
-                     doctor_resolve does not act on this."
-                ),
-            )
-        }
-        DatabaseCondition::Sound(summary) => DoctorCheck::fail(
-            kind,
-            format!(
-                "no base names {file}, which holds records last used by {}",
-                summary.owner.base
-            ),
-            format!(
-                "To use its records again, put back that base's .base file and sidecar with database_id: {database}. \
-                 doctor_resolve does not act on this, and nothing removes the file."
-            ),
-        ),
-        _ => DoctorCheck::fail(
-            kind,
-            format!("no base names {file}, and it cannot be read, so whose it was is not known"),
-            "Keep the file if it may hold records you need. doctor_resolve does not act on this.",
-        ),
+             keeping it, and run the doctor again. doctor_resolve does not act on this.",
+        );
     }
+    // Each of these clears by itself.
+    if matches!(issue.code(), "records/database-busy" | "records/database-interrupted") {
+        return DoctorCheck::pass_advising(
+            kind,
+            format!("not checked: {message}"),
+            "Run the doctor again once the database has been used. doctor_resolve does not act on this.",
+        );
+    }
+    DoctorCheck::fail(
+        kind,
+        message,
+        format!("{} doctor_resolve does not act on this.", issue.remediation()),
+    )
 }

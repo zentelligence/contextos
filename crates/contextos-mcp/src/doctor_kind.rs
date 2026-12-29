@@ -79,8 +79,8 @@ pub enum DoctorKind {
     RecordSidecarStranded,
     // A base whose records a database holds while its sidecar does not say so.
     RecordDatabaseUnnamed,
-    // More than one record database names a base as its owner.
-    RecordDatabaseAmbiguous,
+    // The default folder of the record database lies inside a state directory, so none can be kept there.
+    RecordDatabaseLocation,
     // A base whose filters name a folder that does not hold all its records.
     RecordFolderChanged,
     // A base that declares SQLite its primary store while its records are still its notes.
@@ -148,7 +148,7 @@ impl Display for DoctorKind {
             Self::RecordDatabaseShared => "Record database shared",
             Self::RecordSidecarStranded => "Record sidecar stranded",
             Self::RecordDatabaseUnnamed => "Record database unnamed",
-            Self::RecordDatabaseAmbiguous => "Record database ambiguous",
+            Self::RecordDatabaseLocation => "Record database location",
             Self::RecordFolderChanged => "Record folder changed",
             Self::RecordImportIncomplete => "Record import incomplete",
             Self::RecordDatabaseUnused => "Record database unused",

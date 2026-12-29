@@ -1,173 +1,225 @@
-//! Which database is a base's own, and what a write does to keep it so: the database is created for a new base, takes
-//! the base's present path as its owner, and is named in the base's sidecar.
+//! Keeping the register and each base's sidecar saying the same: a base is registered when it is new, takes its
+//! present path in the register at the next write after a rename, and is named in its sidecar.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use contextos_core::{Clock, Origin, VaultRootId, WriteMutation};
 use contextos_fs::ReadTextRequest;
 use contextos_obsidian::FrontmatterDocument;
-use contextos_records::{DatabaseId, NewDatabase, Owner, RecordDatabase, SqliteRecords, mark_primary};
+use contextos_records::{
+    BaseId, BaseLocation, BaseRecords, BaseRole, NewBase, NewBaseId, RecordsError, VaultDatabase, database_file,
+};
 use serde_json::{Map, Value};
 
-use super::VaultRecords;
 use super::catalogue::Concern;
-use super::database::{DatabaseOf, NewRecords};
-use super::declaration::{COPY_ROLE, DATABASE_ID, DATABASE_ROLE, DeclaringVault, SqliteBase, sidecar_of};
-use super::discovery::exists_exactly;
-use super::error::RecordIssue;
+use super::declaration::{BASE_ID, DeclaringVault, SidecarFacts, SqliteBase, sidecar_of};
+use super::discovery::{discover, exists_exactly, unpaired_notes};
+use super::error::{RecordIssue, Unfit};
+use super::ownership::Unusable;
+use super::{VaultRecords, access};
+
+/// Where the bases that hold a row are, by the id of each row held.
+pub(super) type Holders = BTreeMap<String, BaseLocation>;
 
 impl VaultRecords {
-    /// Runs `operation` on the base's database, or on `None` for a base that is new and has none yet. Nothing is
-    /// created.
+    /// Runs `operation` on the records of a base whose primary store the database is, or on `None` for a base that is
+    /// new and has none yet. Nothing is created.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a base whose records are still its notes, and otherwise returns the database's or the operation's
+    /// failure.
     pub(super) fn with_database<T>(
         &self,
         root: VaultRootId,
         base: &SqliteBase,
-        operation: impl FnOnce(Option<&mut SqliteRecords>) -> Result<T, RecordIssue>,
+        operation: impl FnOnce(Option<&mut BaseRecords<'_>>) -> Result<T, RecordIssue>,
     ) -> Result<T, RecordIssue> {
-        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+        let unpromoted = || RecordIssue::ImportIncomplete {
             base: base.base.clone(),
-        })?;
-        let id = match &base.id {
-            Some(id) => Some(id.clone()),
-            None => self.adoptable(root, &base.base)?,
+            unfit: Unfit::default(),
         };
-        let held_by = |owner: &str| id.as_ref().is_some_and(|id| holds(vault, owner, id));
-        let has_notes = || self.has_notes(root, base);
-        self.databases.with(
-            DatabaseOf {
-                base,
-                state_directory: vault.state_directory,
-                access: vault.access,
-                id: id.as_ref(),
-                held_by: &held_by,
-                has_notes: &has_notes,
-            },
-            operation,
-        )
+        let Some(row) = &base.row else {
+            return if base.assigned || self.has_notes(root, base) {
+                Err(unpromoted())
+            } else {
+                operation(None)
+            };
+        };
+        if row.role == BaseRole::Copy {
+            return Err(unpromoted());
+        }
+        self.database(root, &base.base)?
+            .with(access(), |database| {
+                let Some((database, _)) = database else {
+                    return Err(RecordsError::Missing.into());
+                };
+                operation(Some(&mut database.records_of(&row.id, &base.columns)?))
+            })
+            .map_err(|issue| issue.about(&base.base))
     }
 
-    /// As [`Self::with_database`], for a change: the database first takes the base's present path as its owner, which
-    /// is how a renamed base is recorded, and its marker is made to say the same.
+    /// As [`Self::with_database`], for a change: the register first takes the base's present path, and the sidecar
+    /// the id of a base that has taken up the records registered there.
     pub(super) fn changing<T>(
         &self,
         root: VaultRootId,
         base: &SqliteBase,
-        operation: impl FnOnce(Option<&mut SqliteRecords>) -> Result<T, RecordIssue>,
+        operation: impl FnOnce(Option<&mut BaseRecords<'_>>) -> Result<T, RecordIssue>,
     ) -> Result<T, RecordIssue> {
-        self.with_database(root, base, |mut records| {
-            if let Some(records) = records.as_deref_mut() {
-                records.claim(&Owner::from(base))?;
-                // Only a primary is ever handed here, and one that lacks its marker gains it now.
-                self.mark(root, base)?;
-            }
-            operation(records)
+        if base.row.as_ref().is_some_and(|row| row.role == BaseRole::Primary) {
+            self.claim(root, base)?;
+            self.name_in_sidecar(root, base)?;
+        }
+        self.with_database(root, base, operation)
+    }
+
+    /// Records the base's present path and folder in its row.
+    pub(super) fn claim(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
+        let Some(row) = &base.row else {
+            return Ok(());
+        };
+        let location = BaseLocation::from(&*base.definition);
+        if row.location == location {
+            return Ok(());
+        }
+        self.relocate(root, &row.id, &location)
+            .map_err(|issue| issue.about(&base.base))
+    }
+
+    /// Records `location` as that of the row `id`.
+    pub(super) fn relocate(&self, root: VaultRootId, id: &BaseId, location: &BaseLocation) -> Result<(), RecordIssue> {
+        let holders = self.holders(root)?;
+        self.database(root, &location.path)?.with(access(), |database| {
+            let Some((database, _)) = database else {
+                return Err(RecordsError::Missing.into());
+            };
+            make_room(database, &location.path, id, &holders)?;
+            Ok(database.relocate(id, location)?)
         })
     }
 
-    /// Marks the database of `base` as its primary one.
-    fn mark(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
-        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
-            base: base.base.clone(),
-        })?;
-        let id = match &base.id {
-            Some(id) => Some(id.clone()),
-            None => self.adoptable(root, &base.base)?,
+    /// Where each base that holds a row is now.
+    pub(super) fn holders(&self, root: VaultRootId) -> Result<Holders, RecordIssue> {
+        let (_, catalogue) = self.refreshed(root, Concern::Every)?;
+        Ok(catalogue
+            .bases()
+            .filter(|(_, declared)| !declared.copy)
+            .filter_map(|(path, declared)| {
+                let row = declared.row.as_ref()?;
+                let folder = declared.folder.clone()?;
+                Some((
+                    row.id.as_ref().to_owned(),
+                    BaseLocation {
+                        path: path.to_owned(),
+                        folder: folder.path,
+                        includes_subfolders: folder.includes_subfolders,
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    /// The base with a row of its own, registered in `role` when it has none. The caller holds the vault's write lock.
+    ///
+    /// # Errors
+    ///
+    /// Refuses to make a database where one is lost, and returns why the base could not be registered.
+    pub(super) fn registered(
+        &self,
+        root: VaultRootId,
+        base: &SqliteBase,
+        role: BaseRole,
+    ) -> Result<Arc<SqliteBase>, RecordIssue> {
+        if base.row.is_some() {
+            return Ok(Arc::new(base.clone()));
+        }
+        self.refuse_lost(root, &base.base)?;
+        let database = self.database(root, &base.base)?;
+        database.create().map_err(|issue| issue.about(&base.base))?;
+        let id = base.id.clone().unwrap_or_else(|| {
+            BaseId::from(NewBaseId {
+                base: &base.base,
+                at: self.clock.now(),
+            })
+        });
+        let location = BaseLocation::from(&*base.definition);
+        let holders = self.holders(root)?;
+        let row = database
+            .with(access(), |database| {
+                let Some((database, _)) = database else {
+                    return Err(RecordsError::Missing.into());
+                };
+                make_room(database, &location.path, &id, &holders)?;
+                database.register(NewBase {
+                    id: &id,
+                    location: &location,
+                    role,
+                    columns: &base.columns,
+                })?;
+                let summary = database.base_with_id(&id)?;
+                Ok(summary
+                    .ok_or_else(|| RecordsError::BaseMissing { base_id: id.clone() })?
+                    .base)
+            })
+            .map_err(|issue| issue.about(&base.base))?;
+        Ok(Arc::new(SqliteBase {
+            definition: Arc::clone(&base.definition),
+            row: Some(row),
+        }))
+    }
+
+    /// Refuses to make a database for `base` when one is absent though some base of the vault had its records in it.
+    /// Every sidecar is read again here, since nothing read earlier may stand for what is there now.
+    pub(super) fn refuse_lost(&self, root: VaultRootId, base: &str) -> Result<(), RecordIssue> {
+        let exists = self
+            .database(root, base)?
+            .directory()
+            .map(|directory| database_file(directory).try_exists())
+            .transpose()
+            .map_err(|source| RecordIssue::from(RecordsError::Folder { source }).about(base))?;
+        if exists == Some(true) {
+            return Ok(());
+        }
+        let Some((vault, _)) = self.vault(root) else {
+            return Ok(());
         };
-        if let Some(id) = id {
-            mark_primary(vault.state_directory, &id, &Owner::from(base))?;
+        if had_records(vault) {
+            return Err(Unusable::Database(RecordsError::Missing).refusing(base));
         }
         Ok(())
     }
 
-    /// The database a sidecar with no id may take: the one that records the base's path as its owner and that no
-    /// other base's sidecar names. It is left by a crash between creating and stamping, or by an id removed by hand.
-    ///
-    /// # Errors
-    ///
-    /// Refuses to choose between two, and to answer while a database that a marker speaks for the base with cannot be
-    /// used: nothing may then be made or taken in its place.
-    pub(super) fn adoptable(&self, root: VaultRootId, base: &str) -> Result<Option<DatabaseId>, RecordIssue> {
-        let (vault, _) = self
-            .vault(root)
-            .ok_or_else(|| RecordIssue::UnreadableDeclaration { base: base.to_owned() })?;
-        let mut candidates = vault.databases_owned_by(base);
-        let unusable = {
-            let (vault, mut catalogue) = self.catalogue(root)?;
-            catalogue.watch(base);
-            catalogue.refresh(vault, Concern::Path(base));
-            catalogue.unusable_speaking(vault, base)?.is_some()
-        };
-        if candidates.is_empty() && !unusable {
-            return Ok(None);
-        }
-        // A base renamed since it was last written to still names this path in its database, and may not be known.
-        let (vault, mut catalogue) = self.catalogue(root)?;
-        catalogue.search_again();
-        catalogue.refresh(vault, Concern::Every);
-        if let Some(issue) = catalogue.unusable_speaking(vault, base)? {
-            return Err(issue);
-        }
-        candidates.retain(|id| {
-            !catalogue
-                .bases()
-                .any(|(other, declared)| other != base && declared.id.as_ref() == Some(id))
-        });
-        if candidates.len() > 1 {
-            return Err(RecordIssue::DatabaseAmbiguous { base: base.to_owned() });
-        }
-        Ok(candidates.pop())
-    }
-
-    /// Creates the database of a new base, records the base as its owner, and names it in the sidecar, leaving a base
-    /// that has all three as it is. The caller holds the vault's write lock.
-    pub(super) fn ready(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
-        let failed = || RecordIssue::Stamp {
-            base: base.base.clone(),
-        };
-        let (vault, _) = self.vault(root).ok_or_else(failed)?;
+    /// Makes a base ready to take a record: registered, at its present path, and named in its sidecar. The caller
+    /// holds the vault's write lock.
+    pub(super) fn ready(&self, root: VaultRootId, base: &SqliteBase) -> Result<Arc<SqliteBase>, RecordIssue> {
         // Refuses what cannot be served before anything is made.
-        let new = self.with_database(root, base, |records| Ok(records.is_none()))?;
-        let id = match &base.id {
-            Some(id) => Some(id.clone()),
-            None if new => {
-                let id = DatabaseId::from(NewDatabase {
-                    base: &base.base,
-                    at: self.clock.now(),
-                });
-                SqliteRecords::create(RecordDatabase::from(NewRecords {
-                    base,
-                    state_directory: vault.state_directory,
-                    id: id.clone(),
-                }))?;
-                Some(id)
-            }
-            None => self.adoptable(root, &base.base)?,
-        };
-        self.changing(root, base, |_| Ok(()))?;
-        match id {
-            Some(id) if base.id.is_none() => self.stamp(
-                vault,
-                Stamp {
-                    base,
-                    id: &id,
-                    copy: false,
-                },
-            ),
-            _ => Ok(()),
-        }
+        self.with_database(root, base, |_| Ok(()))?;
+        let base = self.registered(root, base, BaseRole::Primary)?;
+        self.claim(root, &base)?;
+        self.name_in_sidecar(root, &base)?;
+        Ok(base)
     }
 
-    /// Names the database in the base's sidecar, marked or not as a copy, writing nothing when it already says so.
-    pub(super) fn stamp(&self, vault: DeclaringVault<'_>, stamp: Stamp<'_>) -> Result<(), RecordIssue> {
-        let Stamp { base, id, copy } = stamp;
-        let failed = || RecordIssue::Stamp {
-            base: base.base.clone(),
+    /// Writes the id of the base's row in its sidecar, when the sidecar does not hold it.
+    pub(super) fn name_in_sidecar(&self, root: VaultRootId, base: &SqliteBase) -> Result<(), RecordIssue> {
+        let Some(row) = base.row.as_ref().filter(|row| base.id.as_ref() != Some(&row.id)) else {
+            return Ok(());
         };
+        self.stamp(root, &base.base, &row.id)
+    }
+
+    /// Writes `id` in the sidecar of the base at `base`, writing nothing when it already holds it.
+    pub(super) fn stamp(&self, root: VaultRootId, base: &str, id: &BaseId) -> Result<(), RecordIssue> {
+        let failed = || RecordIssue::Stamp { base: base.to_owned() };
+        let (vault, _) = self.vault(root).ok_or_else(failed)?;
         let writer = self
             .writer
             .get()
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(failed)?;
-        let path = vault.path(&sidecar_of(&base.base)).ok_or_else(failed)?;
+        let path = vault.path(&sidecar_of(base)).ok_or_else(failed)?;
         let source = self
             .files
             .read_text(&ReadTextRequest {
@@ -177,19 +229,10 @@ impl VaultRecords {
             .map_err(|_| failed())?;
         let mut document = FrontmatterDocument::try_from(source.content.as_str())?;
         let id = Value::String(id.as_ref().to_owned());
-        let role = if copy {
-            Value::String(COPY_ROLE.to_owned())
-        } else {
-            Value::Null
-        };
-        let held = |key| document.frontmatter().get(key).unwrap_or(&Value::Null);
-        if held(DATABASE_ID) == &id && held(DATABASE_ROLE) == &role {
+        if document.frontmatter().get(BASE_ID) == Some(&id) {
             return Ok(());
         }
-        document.merge_frontmatter(Map::from_iter([
-            (DATABASE_ID.to_owned(), id),
-            (DATABASE_ROLE.to_owned(), role),
-        ]));
+        document.merge_frontmatter(Map::from_iter([(BASE_ID.to_owned(), id)]));
         let result = writer
             .write_file(&WriteMutation {
                 path,
@@ -209,21 +252,53 @@ impl VaultRecords {
 /// The origin of the server's own writes to a sidecar, which set off no further work on the base.
 pub(super) const SIDECAR_STAMP: &str = "record-database";
 
-/// What a sidecar is to say of its base's database.
-#[derive(Clone, Copy)]
-pub(super) struct Stamp<'a> {
-    pub(super) base: &'a SqliteBase,
-    pub(super) id: &'a DatabaseId,
-    /// Whether the database only copies the base's notes.
-    pub(super) copy: bool,
+/// Leaves the path `path` free for the row `id`. A row already there belongs to a base renamed from it, which is
+/// recorded where it is now; one no base holds is set aside under a name no file has, keeping its records and keys.
+pub(super) fn make_room(
+    database: &mut VaultDatabase,
+    path: &str,
+    id: &BaseId,
+    holders: &Holders,
+) -> Result<(), RecordsError> {
+    let Some(held) = database.base_at(path)?.filter(|held| held.base.id != *id) else {
+        return Ok(());
+    };
+    let aside = || BaseLocation {
+        path: format!("{path}#{}", held.base.id.as_ref()),
+        ..held.base.location.clone()
+    };
+    let new = holders
+        .get(held.base.id.as_ref())
+        .filter(|location| location.path != path)
+        .cloned()
+        .unwrap_or_else(aside);
+    match database.relocate(&held.base.id, &new) {
+        // Another row is where the base is now, which its next write settles.
+        Err(RecordsError::Registered { .. }) => database.relocate(&held.base.id, &aside()),
+        relocated => relocated,
+    }
 }
 
-/// Whether there is still a base at `base` whose sidecar names the database `id`. A sidecar that cannot be read may
-/// name it, so it is taken to.
-pub(super) fn holds(vault: DeclaringVault<'_>, base: &str, id: &DatabaseId) -> bool {
+/// Whether any sidecar of the vault says that a database held its base's records.
+pub(super) fn had_records(vault: DeclaringVault<'_>) -> bool {
+    let root = vault.root.path();
+    discover(root)
+        .into_iter()
+        .map(|base| sidecar_of(&base))
+        .chain(unpaired_notes(root))
+        .any(|sidecar| {
+            vault.sidecar_facts(&sidecar).is_some_and(|facts| {
+                facts.is_sqlite() && (facts.names_a_base() || matches!(facts, SidecarFacts::Unreadable { .. }))
+            })
+        })
+}
+
+/// Whether there is still a base at `base` whose sidecar holds `id`. A sidecar that cannot be read may hold it, so it
+/// is taken to.
+pub(super) fn holds(vault: DeclaringVault<'_>, base: &str, id: &BaseId) -> bool {
     exists_exactly(vault.root.path(), base)
         && vault.sidecar_facts(&sidecar_of(base)).is_some_and(|facts| match facts {
-            super::declaration::SidecarFacts::Unreadable { .. } => true,
-            read @ super::declaration::SidecarFacts::Read { .. } => read.id() == Some(id),
+            SidecarFacts::Unreadable { .. } => true,
+            read @ SidecarFacts::Read { .. } => read.id() == Some(id),
         })
 }

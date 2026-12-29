@@ -4,7 +4,7 @@ mod support;
 
 use contextos_mcp::ContextOsServer;
 use serde_json::json;
-use support::record_lost::{BASE, database_path, noted, resolve, structured};
+use support::record_lost::{BASE, noted, resolve, structured};
 use support::record_vault::{BoxError, RecordVault};
 
 /// The base by its vault's name, which two vaults need.
@@ -22,11 +22,15 @@ fn named(vault: &RecordVault) -> Result<String, BoxError> {
 async fn a_rebuild_is_reported_when_the_closing_report_cannot_be_made() -> Result<(), BoxError> {
     let vault = noted().await?;
     let other = tempfile::Builder::new().prefix("other").tempdir()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
-    let mut second = RecordVault::config(other.path(), &other.path().join(".state"))?;
+    let mut config = vault.configured()?;
+    let mut second = RecordVault::config(
+        other.path(),
+        &other.path().join(".state"),
+        &other.path().join(".sqlite"),
+    )?;
     config.vaults.append(&mut second.vaults);
     let server = ContextOsServer::try_from(config)?;
-    let database = database_path(&vault)?;
+    let database = vault.database();
     std::fs::remove_file(&database)?;
     // The assessment reads every configured vault, and one of them has gone.
     other.close()?;
@@ -36,7 +40,7 @@ async fn a_rebuild_is_reported_when_the_closing_report_cannot_be_made() -> Resul
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert_eq!(outcomes[0]["resolved"], json!(true), "{outcomes:?}");
     let message = outcomes[0]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("rebuilt the record database"), "{message}");
+    assert!(message.contains("rebuilt the records of"), "{message}");
     assert!(
         message.contains("warning: the closing doctor report could not be made"),
         "{message}"
@@ -49,11 +53,15 @@ async fn a_rebuild_is_reported_when_the_closing_report_cannot_be_made() -> Resul
 async fn the_report_of_such_a_call_says_it_could_not_be_made() -> Result<(), BoxError> {
     let vault = noted().await?;
     let other = tempfile::Builder::new().prefix("other").tempdir()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
-    let mut second = RecordVault::config(other.path(), &other.path().join(".state"))?;
+    let mut config = vault.configured()?;
+    let mut second = RecordVault::config(
+        other.path(),
+        &other.path().join(".state"),
+        &other.path().join(".sqlite"),
+    )?;
     config.vaults.append(&mut second.vaults);
     let server = ContextOsServer::try_from(config)?;
-    std::fs::remove_file(database_path(&vault)?)?;
+    std::fs::remove_file(vault.database())?;
     other.close()?;
 
     let result = structured(&server, "doctor_resolve", json!({"path": named(&vault)?})).await?;

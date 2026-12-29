@@ -4,7 +4,7 @@ mod support;
 
 use contextos_mcp::{ContextOsServer, DoctorReport};
 use serde_json::{Value, json};
-use support::record_lost::{books, database_path, files, structured};
+use support::record_lost::{books, files, structured};
 use support::record_marked::{Fault, state};
 use support::record_notes::{FIRST, NOTES, WITHOUT_NOTES, server};
 use support::record_vault::{BoxError, RecordVault, TEMPLATE, book, ok};
@@ -82,7 +82,7 @@ async fn the_command_line_report_sees_them_too() -> Result<(), BoxError> {
     let (vault, server) = unnoted().await?;
     drop(server);
 
-    let report = DoctorReport::try_from(&RecordVault::config(vault.vault.path(), vault.state.path())?)?;
+    let report = DoctorReport::try_from(&vault.configured()?)?;
 
     let printed = format!("{report:?}");
     assert!(!printed.contains("are stale"), "{printed}");
@@ -95,7 +95,7 @@ async fn a_refused_base_leaves_its_notes_checked_and_nothing_written() -> Result
     for declaration in [NOTES, WITHOUT_NOTES] {
         let vault = books(declaration).await?;
         vault.put(FIRST, "---\nid: [\n---\n")?;
-        Fault::Damaged.put(&database_path(&vault)?)?;
+        Fault::Damaged.put(&vault.database())?;
         let server = server(&vault)?;
         let before = state(&vault)?;
 

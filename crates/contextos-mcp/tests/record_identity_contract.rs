@@ -1,11 +1,11 @@
-//! A base keeps its database however its files are renamed: the id in its sidecar says which database is its own, a
-//! copy of the two is refused, and a sidecar left behind by a rename refuses the folder rather than let it pass for a
+//! A base keeps its records however its files are renamed: the id in its sidecar says which row of the vault's
+//! database is its own, a copy of the two is refused, and a sidecar left behind by a rename refuses the folder rather than let it pass for a
 //! folder of notes.
 
 mod support;
 
 use contextos_mcp::{ContextOsServer, ModuleRegistry, ServerBuildConfig, ServerClock};
-use contextos_records::{DatabaseId, NewDatabase};
+use contextos_records::{BaseId, NewBaseId};
 use serde_json::json;
 use support::record_notes::{NOTES, read, server};
 use support::record_vault::{BoxError, RecordVault, SQLITE, book, note, ok, refused, sidecar};
@@ -40,14 +40,14 @@ fn copy_both(vault: &RecordVault, from: &str, to: &str) -> Result<(), BoxError> 
     vault.put(&format!("{to}.md"), &vault.file(&format!("{from}.md"))?)
 }
 
-async fn assert_database_shared(server: &ContextOsServer, base: &str) -> Result<(), BoxError> {
+async fn assert_copied(server: &ContextOsServer, base: &str) -> Result<(), BoxError> {
     assert_eq!(
         refused(server, "base_record_create", book_in(base)).await?,
-        "records/database-shared"
+        "records/base-copied"
     );
     assert_eq!(
         refused(server, "base_query", json!({"path": base})).await?,
-        "records/database-shared"
+        "records/base-copied"
     );
     Ok(())
 }
@@ -55,7 +55,7 @@ async fn assert_database_shared(server: &ContextOsServer, base: &str) -> Result<
 #[tokio::test]
 async fn a_base_renamed_with_its_sidecar_reads_at_once_and_is_claimed_at_the_next_write() -> Result<(), BoxError> {
     let (vault, first) = one_book().await?;
-    let id = vault.database_id("memory/reading.md")?;
+    let id = vault.base_id("memory/reading.md")?;
     let second = server(&vault)?;
     ok(&second, "fs_read_text_file", json!({"path": FIRST})).await?;
 
@@ -69,15 +69,15 @@ async fn a_base_renamed_with_its_sidecar_reads_at_once_and_is_claimed_at_the_nex
     }
     let created = ok(&second, "base_record_create", book_in("memory/books.base")).await?;
     assert_eq!(created["key"], json!("BOOK-002"));
-    assert_eq!(vault.database_id("memory/books.md")?, id);
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.base_id("memory/books.md")?, id);
+    assert_eq!(vault.register()?.len(), 1);
     assert!(!vault.path(SECOND).exists(), "nothing was written as a note");
     ok(&first, "fs_read_text_file", json!({"path": SECOND})).await?;
 
     // Once claimed, the old name is what a copy would be.
     copy_both(&vault, "memory/books", "memory/reading")?;
     let restarted = server(&vault)?;
-    assert_database_shared(&restarted, "memory/reading.base").await?;
+    assert_copied(&restarted, "memory/reading.base").await?;
     ok(&restarted, "base_record_create", book_in("memory/books.base")).await?;
     Ok(())
 }
@@ -97,38 +97,57 @@ async fn a_folder_holding_a_base_and_its_sidecar_may_be_renamed_outside_the_serv
     ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
     let created = ok(&server, "base_record_create", book_in("config/bases/reading.base")).await?;
     assert_eq!(created["key"], json!("BOOK-002"));
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_crash_between_creating_and_stamping_leaves_a_database_the_next_write_adopts() -> Result<(), BoxError> {
+async fn a_base_left_registered_but_unstamped_takes_its_records_up_again_by_its_path() -> Result<(), BoxError> {
     let (vault, _) = one_book().await?;
-    let id = vault.database_id("memory/reading.md")?;
+    let id = vault.base_id("memory/reading.md")?;
     let stamped = vault.file("memory/reading.md")?;
-    let unstamped = stamped.replace(&format!("database_id: {id}\n"), "");
-    let unstamped = unstamped.replace(&format!("database_id: '{id}'\n"), "");
+    let unstamped = stamped.replace(&format!("base_id: {id}\n"), "");
+    let unstamped = unstamped.replace(&format!("base_id: '{id}'\n"), "");
     assert_ne!(stamped, unstamped);
     vault.put("memory/reading.md", &unstamped)?;
     let server = server(&vault)?;
 
     ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
-    let moving = json!({"source": "memory/reading.base", "destination": "memory/books.base"});
-    assert_eq!(
-        refused(&server, "fs_move_file", moving).await?,
-        "records/base-unstamped"
-    );
     let created = ok(&server, "base_record_create", book("next")).await?;
 
     assert_eq!(created["key"], json!("BOOK-002"));
-    assert_eq!(vault.database_id("memory/reading.md")?, id);
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.base_id("memory/reading.md")?, id);
+    assert_eq!(vault.register()?.len(), 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_database_another_base_holds_is_not_adopted_by_a_new_base_at_its_old_name() -> Result<(), BoxError> {
+async fn an_unstamped_base_moved_by_a_tool_keeps_its_records() -> Result<(), BoxError> {
+    let (vault, _) = one_book().await?;
+    let id = vault.base_id("memory/reading.md")?;
+    vault.put("memory/reading.md", &sidecar(0, SQLITE))?;
+    let server = server(&vault)?;
+
+    ok(
+        &server,
+        "fs_move_file",
+        json!({"source": "memory/reading.base", "destination": "memory/books.base"}),
+    )
+    .await?;
+
+    assert_eq!(vault.register()?.len(), 1);
+    assert_eq!(vault.register()?[0].path, "memory/books.base");
+    ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
+    let created = ok(&server, "base_record_create", book_in("memory/books.base")).await?;
+    assert_eq!(created["key"], json!("BOOK-002"));
+    assert_eq!(vault.base_id("memory/books.md")?, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_records_of_a_renamed_base_are_not_given_to_a_new_base_at_its_old_name() -> Result<(), BoxError> {
     let (vault, server) = one_book().await?;
+    let id = vault.base_id("memory/reading.md")?;
     let definition = vault.file("memory/reading.base")?;
     let sidecar = support::record_vault::sidecar(0, support::record_vault::SQLITE);
     rename_both(&vault)?;
@@ -142,7 +161,10 @@ async fn a_database_another_base_holds_is_not_adopted_by_a_new_base_at_its_old_n
     let created = ok(&server, "base_record_create", book("next")).await?;
 
     assert_eq!(created["key"], json!("BOOK-001"));
-    assert_eq!(vault.databases()?.len(), 2);
+    let register = vault.register()?;
+    let rows: Vec<(&str, bool)> = register.iter().map(|row| (row.path.as_str(), row.id == id)).collect();
+    // The renamed base is recorded where it is now, and the new one has a row of its own.
+    assert_eq!(rows, [("memory/books.base", true), ("memory/reading.base", false)]);
     ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
     Ok(())
 }
@@ -157,7 +179,7 @@ async fn an_id_that_is_not_plain_is_refused_and_never_used_as_a_path() -> Result
         "42",
         "[a]",
     ] {
-        let vault = RecordVault::declared(&format!("database_id: {hostile}\n{}", support::record_vault::SQLITE))?;
+        let vault = RecordVault::declared(&format!("base_id: {hostile}\n{}", support::record_vault::SQLITE))?;
         let server = server(&vault)?;
         for (tool, arguments) in [
             ("base_record_create", book("next")),
@@ -169,7 +191,7 @@ async fn an_id_that_is_not_plain_is_refused_and_never_used_as_a_path() -> Result
         ] {
             assert_eq!(
                 refused(&server, tool, arguments).await?,
-                "records/invalid-database-id",
+                "records/invalid-base-id",
                 "{tool} {hostile}"
             );
         }
@@ -179,7 +201,7 @@ async fn an_id_that_is_not_plain_is_refused_and_never_used_as_a_path() -> Result
             json!({"path": "memory/aside.md", "content": "Aside.\n"}),
         )
         .await?;
-        assert_eq!(vault.databases()?, [] as [std::path::PathBuf; 0]);
+        assert!(!vault.database().exists());
         assert!(!vault.path(FIRST).exists());
         assert_eq!(
             std::fs::read_dir(vault.state.path())?
@@ -199,7 +221,7 @@ async fn a_copy_of_a_base_and_its_sidecar_is_refused_and_the_original_keeps_work
     copy_both(&vault, "memory/reading", "memory/copy")?;
 
     for server in [running, server(&vault)?] {
-        assert_database_shared(&server, "memory/copy.base").await?;
+        assert_copied(&server, "memory/copy.base").await?;
         ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
         ok(&server, "base_record_create", book("next")).await?;
         ok(&server, "base_query", json!({"path": "memory/reading.base"})).await?;
@@ -226,7 +248,7 @@ async fn a_copy_of_a_base_and_its_sidecar_is_refused_and_the_original_keeps_work
     )
     .await?;
     ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     Ok(())
 }
 
@@ -237,11 +259,11 @@ async fn two_copies_of_a_base_that_was_renamed_are_both_refused_until_one_is_rem
     copy_both(&vault, "memory/books", "memory/copy")?;
     let server = server(&vault)?;
 
-    assert_database_shared(&server, "memory/books.base").await?;
-    assert_database_shared(&server, "memory/copy.base").await?;
+    assert_copied(&server, "memory/books.base").await?;
+    assert_copied(&server, "memory/copy.base").await?;
     assert_eq!(
         refused(&server, "fs_read_text_file", json!({"path": FIRST})).await?,
-        "records/database-shared"
+        "records/base-copied"
     );
     ok(
         &server,
@@ -327,11 +349,11 @@ async fn a_base_renamed_with_generated_notes_keeps_writing_them() -> Result<(), 
 }
 
 #[tokio::test]
-async fn a_databases_id_comes_from_its_base_and_the_moment_it_was_made() -> Result<(), BoxError> {
+async fn a_base_id_comes_from_its_base_and_the_moment_it_was_registered() -> Result<(), BoxError> {
     let at = datetime!(2026-12-29 10:00 +11);
     for _ in 0..2 {
         let vault = RecordVault::sqlite()?;
-        let config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+        let config = vault.configured()?;
         let server = ContextOsServer::with_clock(
             ServerBuildConfig {
                 config,
@@ -342,35 +364,12 @@ async fn a_databases_id_comes_from_its_base_and_the_moment_it_was_made() -> Resu
 
         ok(&server, "base_record_create", book("next")).await?;
 
-        let expected = DatabaseId::from(NewDatabase {
+        let expected = BaseId::from(NewBaseId {
             base: "memory/reading.base",
             at,
         });
-        assert_eq!(vault.database_id("memory/reading.md")?, expected.as_ref());
+        assert_eq!(vault.base_id("memory/reading.md")?, expected.as_ref());
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_sidecar_with_no_id_chooses_between_no_two_databases() -> Result<(), BoxError> {
-    let (vault, _) = one_book().await?;
-    let id = vault.database_id("memory/reading.md")?;
-    let database = vault.state.path().join("records").join(format!("{id}.sqlite"));
-    std::fs::copy(
-        &database,
-        database.with_file_name("0123456789abcdef0123456789abcdef.sqlite"),
-    )?;
-    vault.put(
-        "memory/reading.md",
-        &support::record_vault::sidecar(0, support::record_vault::SQLITE),
-    )?;
-    let server = server(&vault)?;
-
-    assert_eq!(
-        refused(&server, "base_record_create", book("next")).await?,
-        "records/database-ambiguous"
-    );
-    assert_eq!(vault.databases()?.len(), 2);
     Ok(())
 }
 
@@ -392,7 +391,7 @@ async fn a_sidecar_renamed_without_its_base_refuses_the_folder() -> Result<(), B
 }
 
 #[tokio::test]
-async fn a_base_whose_sidecar_no_longer_speaks_of_its_database_does_not_lose_its_records() -> Result<(), BoxError> {
+async fn a_base_whose_sidecar_no_longer_declares_sqlite_does_not_lose_its_records() -> Result<(), BoxError> {
     for replacement in [None, Some(sidecar(0, ""))] {
         let (vault, running) = one_book().await?;
         match &replacement {
@@ -416,16 +415,16 @@ async fn a_base_whose_sidecar_no_longer_speaks_of_its_database_does_not_lose_its
                 ),
             ] {
                 let code = refused(&server, tool, arguments).await?;
-                assert_eq!(code, "records/database-unnamed", "{tool} with {replacement:?}");
+                assert_eq!(code, "records/primary-changed", "{tool} with {replacement:?}");
             }
             assert!(!vault.path(SECOND).exists(), "nothing was written as a note");
         }
 
-        // A sidecar that declares the store again is enough: its database is found by the base's path.
+        // A sidecar that declares the store again is enough: its records are found by the base's path.
         let server = server(&vault)?;
         assert_eq!(
             refused(&server, "fs_read_text_file", json!({"path": FIRST})).await?,
-            "records/database-unnamed"
+            "records/primary-changed"
         );
         vault.put("memory/reading.md", &sidecar(0, SQLITE))?;
         ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;

@@ -780,3 +780,37 @@ fn everyday_vault_names_stay_available() -> Result<(), Box<dyn std::error::Error
     }
     Ok(())
 }
+
+#[test]
+fn a_sealed_name_takes_every_name_that_begins_with_it_in_any_case() -> Result<(), Box<dyn std::error::Error>> {
+    let vault = tempfile::tempdir()?;
+    std::fs::create_dir(vault.path().join("sqlite"))?;
+    let roots = sole_root(vault.path().to_path_buf())?.sealing_names(&vault.path().join("sqlite"), "bases.sqlite")?;
+    let resolve = |raw: &str| VaultPath::try_from(VaultPathInput { roots: &roots, raw });
+
+    for sealed in [
+        "sqlite/bases.sqlite",
+        "sqlite/BASES.SQLite",
+        "sqlite/bases.sqlite-journal",
+        "sqlite/bases.sqlite.rebuild",
+        "sqlite/bases.sqlite.damaged-20260101T000000Z/inside",
+        "SQLite/bases.sqlite",
+    ] {
+        // A case-sensitive host takes another spelling of the folder for another folder, which is sealed all the same.
+        assert!(matches!(resolve(sealed), Err(PathError::Sealed { .. })), "{sealed}");
+    }
+    for open in [
+        "sqlite",
+        "sqlite/note.md",
+        "sqlite/bases.md",
+        "bases.sqlite",
+        "sqlite/a/bases.sqlite",
+    ] {
+        assert!(resolve(open).is_ok(), "{open}");
+    }
+    // What holds a sealed name, existing or not, is not to be moved or removed with it.
+    assert!(roots.holds_sealed((&resolve("sqlite")?).into()));
+    assert!(roots.holds_sealed((&resolve(".")?).into()));
+    assert!(!roots.holds_sealed((&resolve("sqlite/note.md")?).into()));
+    Ok(())
+}

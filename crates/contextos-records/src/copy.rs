@@ -1,7 +1,7 @@
-//! A database kept as a copy of a base's notes, and the one step that makes it the base's primary store.
+//! A base kept as a copy of its notes, and the one step that makes the database its primary store.
 //!
 //! A copy may be replaced at any time, since the notes hold everything in it. A primary is the only full copy of its
-//! records, so nothing here replaces one, whatever the caller believes it to be.
+//! records, so nothing here writes notes over one, whatever the caller believes it to be.
 
 use std::collections::BTreeMap;
 
@@ -9,9 +9,8 @@ use contextos_core::ContentHash;
 use rusqlite::params;
 use time::OffsetDateTime;
 
-use crate::exports::put_row;
-use crate::store::{raise, storage_error, store, write_error};
-use crate::{DatabaseRole, Export, Record, RecordDatabase, RecordsError, SqliteRecords};
+use crate::database::writing;
+use crate::{BaseRecords, BaseRole, Export, Record, RecordsError};
 
 /// A record as copied from a note, with the times the note's file had.
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +25,7 @@ pub struct NoteCopy<'a> {
 }
 
 /// What brings a copy up to date with its base's notes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CopyChanges<'a> {
     /// The paths whose records, and what was noted of their notes, no longer stand.
     pub stale: &'a [String],
@@ -36,45 +35,18 @@ pub struct CopyChanges<'a> {
     pub counts: &'a [(String, u64)],
 }
 
-impl SqliteRecords {
-    /// Returns whether this database is its base's primary store or a copy of its notes.
+impl BaseRecords<'_> {
+    /// Returns whether the database is the base's primary store or a copy of its notes.
     ///
     /// # Errors
     ///
     /// Returns a storage failure.
-    pub fn role(&self) -> Result<DatabaseRole, RecordsError> {
-        self.connection
-            .query_row("SELECT role FROM owner", [], |row| row.get(0))
-            .map_err(|source| storage_error(&self.base, source))
-    }
-
-    /// Makes this database its base's primary store, in one transaction. Nothing turns it back.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage failure, leaving the database as it was.
-    pub fn promote(&mut self) -> Result<(), RecordsError> {
-        self.connection
-            .execute("UPDATE owner SET role = ?", params![DatabaseRole::Primary])
-            .map(|_| ())
-            .map_err(|source| storage_error(&self.base, source))
-    }
-
-    /// Builds an empty copy in place of the one there is, for columns the old one cannot hold.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecordsError::Primary`] when the database there is a primary store, and otherwise why it cannot be
-    /// read or the new one made. Either way the database there is left as it is.
-    pub fn replace(database: RecordDatabase) -> Result<Self, RecordsError> {
-        let held = crate::database_summary(&database.state_directory, &database.id)?;
-        match held {
-            Some(summary) if summary.role == DatabaseRole::Secondary => Self::build(database),
-            Some(_) => Err(RecordsError::Primary {
-                base: database.owner.base,
-            }),
-            None => Self::create(database),
-        }
+    pub fn role(&self) -> Result<BaseRole, RecordsError> {
+        let role = self
+            .connection
+            .prepare_cached("SELECT role FROM bases WHERE id = ?")?
+            .query_row(params![self.number], |row| row.get(0))?;
+        Ok(role)
     }
 
     /// Brings the copy up to date in one transaction: what is stale is removed first, so that an id or a path passing
@@ -83,46 +55,76 @@ impl SqliteRecords {
     ///
     /// # Errors
     ///
-    /// Refuses a record that does not fit the columns or takes another's id, and returns a storage failure. Either way
-    /// the database is left as it was.
+    /// Refuses a primary base, a record that does not fit the columns or takes another's id, and returns a storage
+    /// failure. Either way the database is left as it was.
     pub fn apply_copies(&mut self, changes: CopyChanges<'_>) -> Result<(), RecordsError> {
-        let base = &self.base;
-        let failed = |source| storage_error(base, source);
-        let transaction = self.writing()?;
-        let remove = |path: &str| transaction.execute("DELETE FROM records WHERE _path = ?", params![path]);
+        let transaction = writing(self.connection)?;
+        self.apply_within(changes)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Makes the database the copy's primary store, in one transaction with `changes` and with `verify`, which reads
+    /// what the base then holds. Nothing turns it back.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_copies`], and whatever `verify` refuses, leaving the database as it was.
+    pub fn promote<E: From<RecordsError>>(
+        &mut self,
+        changes: CopyChanges<'_>,
+        verify: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let transaction = writing(self.connection)?;
+        self.apply_within(changes)?;
+        verify(self)?;
+        self.set_role(BaseRole::Primary)?;
+        transaction.commit().map_err(RecordsError::from)?;
+        Ok(())
+    }
+
+    /// Sets what the database is to the base, within the caller's transaction.
+    pub(crate) fn set_role(&self, role: BaseRole) -> Result<(), RecordsError> {
+        self.connection
+            .prepare_cached("UPDATE bases SET role = ? WHERE id = ?")?
+            .execute(params![role, self.number])?;
+        Ok(())
+    }
+
+    /// Stores `changes` within the caller's transaction, unless the base is primary.
+    pub(crate) fn apply_within(&self, changes: CopyChanges<'_>) -> Result<(), RecordsError> {
+        if changes.stale.is_empty() && changes.notes.is_empty() && changes.counts.is_empty() {
+            return Ok(());
+        }
+        if self.role()? == BaseRole::Primary {
+            return Err(RecordsError::Primary {
+                base: self.base.clone(),
+            });
+        }
         for path in changes.stale {
-            remove(path).map_err(failed)?;
-            transaction
-                .execute("DELETE FROM exports WHERE path = ?", params![path])
-                .map_err(failed)?;
+            self.remove(path)?;
+            self.remove_export(path)?;
         }
         if !changes.notes.is_empty() {
-            self.add_columns(&transaction)?;
+            self.add_new_columns()?;
         }
         for note in changes.notes {
             let path = note.record.path.as_str();
-            remove(path).map_err(failed)?;
-            let (sql, values) = self.insertion(note.record, note.created, note.modified)?;
-            store(&transaction, note.record, &sql, values).map_err(|source| write_error(base, path, source))?;
-            let revision = transaction
-                .query_row("SELECT _revision FROM records WHERE _path = ?", params![path], |row| {
-                    row.get(0)
-                })
-                .map_err(failed)?;
-            let row = Export {
-                revision,
+            self.remove(path)?;
+            let export = Export {
+                revision: self.insert_within(note.record, note.created, note.modified)?,
                 hash: note.source.clone(),
                 exported: note.copied,
             };
-            put_row(&transaction, path, &row).map_err(failed)?;
+            self.put_export(path, &export)?;
         }
         for (prefix, number) in changes.counts {
             let number = i64::try_from(*number).unwrap_or(i64::MAX);
             if number > 0 {
-                raise(&transaction, prefix, number).map_err(failed)?;
+                self.raise(prefix, number)?;
             }
         }
-        transaction.commit().map_err(failed)
+        Ok(())
     }
 
     /// Returns every path that holds a record or a row, with the hash of the note bytes its record was copied from, or
@@ -132,27 +134,30 @@ impl SqliteRecords {
     ///
     /// Returns a storage failure.
     pub fn copies(&self) -> Result<BTreeMap<String, Option<ContentHash>>, RecordsError> {
-        let read = || {
-            self.connection
-                .prepare(COPIES)?
-                .query_map([], |row| {
-                    let hash: Option<String> = row.get(1)?;
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        hash.and_then(|hash| ContentHash::try_from(hash).ok()),
-                    ))
-                })?
-                .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-        };
-        read().map_err(|source| storage_error(&self.base, source))
+        let copies = self
+            .connection
+            .prepare_cached(&copies_sql(&self.table))?
+            .query_map(params![self.number], |row| {
+                let hash: Option<String> = row.get(1)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    hash.and_then(|hash| ContentHash::try_from(hash).ok()),
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(copies)
     }
 }
 
-/// The query for [`SqliteRecords::copies`].
-pub(crate) const COPIES: &str = "SELECT r._path AS path, CASE WHEN e.revision = r._revision THEN e.hash END FROM records r \
-     LEFT JOIN exports e ON e.path = r._path COLLATE BINARY \
-     UNION ALL SELECT e.path, NULL FROM exports e \
-     LEFT JOIN records r ON r._path = e.path COLLATE BINARY WHERE r._path IS NULL";
+/// The query for [`BaseRecords::copies`], with the base's number as `?1`.
+pub(crate) fn copies_sql(table: &str) -> String {
+    format!(
+        "SELECT r._path AS path, CASE WHEN e.revision = r._revision THEN e.hash END FROM {table} r \
+         LEFT JOIN exports e ON e.base = ?1 AND e.path = r._path COLLATE BINARY \
+         UNION ALL SELECT e.path, NULL FROM exports e \
+         LEFT JOIN {table} r ON r._path = e.path COLLATE BINARY WHERE e.base = ?1 AND r._path IS NULL"
+    )
+}
 
 #[cfg(test)]
 #[path = "copy_test.rs"]

@@ -125,6 +125,37 @@ impl<C> Git2Vault<C> {
     }
 }
 
+/// `text` as an ignore rule reads it literally.
+fn literal(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#').then_some('\\');
+            escape.into_iter().chain([character])
+        })
+        .collect()
+}
+
+/// A name as an ignore rule matches it in any letter case, since a file system may open it under any.
+struct AnyCase<'a>(&'a str);
+
+impl std::fmt::Display for AnyCase<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for character in self.0.chars() {
+            if character.is_ascii_alphabetic() {
+                write!(
+                    formatter,
+                    "[{}{}]",
+                    character.to_ascii_lowercase(),
+                    character.to_ascii_uppercase()
+                )?;
+            } else {
+                formatter.write_str(&literal(character.encode_utf8(&mut [0; 4])))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<C> Git2Vault<C>
 where
     C: Clock,
@@ -139,21 +170,21 @@ where
     /// Has `repository`, for as long as it is open, ignore what lies in a sealed folder of this vault, so that nothing
     /// there is read or committed.
     pub(crate) fn ignore_sealed(&self, repository: &Repository) -> Result<(), GitError> {
-        for folder in self.roots.sealed() {
-            let Some(below) = folder.strip_prefix(self.root.path()).ok().and_then(Path::to_str) else {
-                continue;
-            };
-            let rule: String = below
-                .replace('\\', "/")
-                .chars()
-                .flat_map(|character| {
-                    let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#').then_some('\\');
-                    escape.into_iter().chain([character])
-                })
-                .collect();
-            repository
-                .add_ignore_rule(&format!("/{rule}/"))
-                .map_err(GitError::Repository)?;
+        let below = |folder: &Path| {
+            let below = folder.strip_prefix(self.root.path()).ok().and_then(Path::to_str)?;
+            Some(literal(&below.replace('\\', "/")))
+        };
+        let folders = self.roots.sealed().iter().filter_map(|folder| {
+            let folder = below(folder)?;
+            Some(format!("/{folder}/"))
+        });
+        let names = self.roots.sealed_names().iter().filter_map(|sealed| {
+            let folder = below(&sealed.folder)?;
+            let separator = if folder.is_empty() { "" } else { "/" };
+            Some(format!("/{folder}{separator}{}*", AnyCase(&sealed.beginning)))
+        });
+        for rule in folders.chain(names) {
+            repository.add_ignore_rule(&rule).map_err(GitError::Repository)?;
         }
         Ok(())
     }

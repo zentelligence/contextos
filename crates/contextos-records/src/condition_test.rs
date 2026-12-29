@@ -5,74 +5,60 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::identity::database_file;
-use crate::{Owner, RecordColumns, RecordDatabase, SqliteRecords, database_summary, record_paths};
-
-const ID: &str = "0123456789abcdef0123456789abcdef";
-
-fn id() -> DatabaseId {
-    DatabaseId::try_from(ID).unwrap_or_else(|_| unreachable!())
-}
-
-fn file(state: &Path) -> Result<PathBuf, std::io::Error> {
-    let file = database_file(state, &id());
-    std::fs::create_dir_all(state.join("records"))?;
-    Ok(file)
-}
+use crate::test_support::{Readings, TestResult, code, open};
+use crate::{Access, VaultDatabase};
 
 fn sqlite(state: &Path, sql: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let file = file(state)?;
+    let file = database_file(state);
     rusqlite::Connection::open(&file)?.execute_batch(sql)?;
     Ok(file)
 }
 
 #[test]
-fn what_is_not_a_readable_database_is_told_apart() -> Result<(), Box<dyn std::error::Error>> {
+fn what_is_not_a_readable_database_is_told_apart() -> TestResult {
     let state = tempfile::tempdir()?;
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Missing
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Missing));
 
-    let file = file(state.path())?;
+    let file = database_file(state.path());
     std::fs::write(
         &file,
         b"not a database, however long this line of text is made to be so",
     )?;
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Damaged
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Damaged));
 
     for short in [&b"x"[..], b"not one"] {
         std::fs::write(&file, short)?;
         assert!(
-            matches!(inspect_database(state.path(), &id()), DatabaseCondition::Damaged),
+            matches!(inspect_database(state.path()), DatabaseCondition::Damaged),
             "{short:?}"
         );
     }
 
     std::fs::write(&file, b"")?;
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Empty
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Empty));
 
     std::fs::remove_file(&file)?;
     std::fs::create_dir(&file)?;
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Unreadable
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Unreadable));
     Ok(())
 }
 
 #[test]
-fn another_layout_and_a_lock_are_not_damage() -> Result<(), Box<dyn std::error::Error>> {
+fn a_sound_database_tells_its_bases() -> TestResult {
+    let readings = Readings::new()?;
+
+    let found = inspect_database(readings.directory.path());
+
+    assert_eq!(found, DatabaseCondition::Sound(readings.database.bases()?));
+    Ok(())
+}
+
+#[test]
+fn another_layout_and_a_lock_are_not_damage() -> TestResult {
     let state = tempfile::tempdir()?;
     let file = sqlite(state.path(), "CREATE TABLE other (value); PRAGMA user_version = 99;")?;
     assert!(matches!(
-        inspect_database(state.path(), &id()),
+        inspect_database(state.path()),
         DatabaseCondition::Incompatible
     ));
 
@@ -86,7 +72,7 @@ fn another_layout_and_a_lock_are_not_damage() -> Result<(), Box<dyn std::error::
         line.clear();
         assert_ne!(said.read_line(&mut line)?, 0, "the child never held the database");
     }
-    let found = inspect_database(state.path(), &id());
+    let found = inspect_database(state.path());
     drop(holder.stdin.take());
     let mut rest = String::new();
     said.read_to_string(&mut rest)?;
@@ -113,7 +99,7 @@ fn child_database() -> Option<OsString> {
 }
 
 #[test]
-fn child_holds_the_database_until_told() -> Result<(), Box<dyn std::error::Error>> {
+fn child_holds_the_database_until_told() -> TestResult {
     let Some(file) = child_database() else { return Ok(()) };
     let holder = rusqlite::Connection::open(file)?;
     holder.execute_batch("BEGIN EXCLUSIVE")?;
@@ -125,7 +111,7 @@ fn child_holds_the_database_until_told() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
-fn child_finds_the_database_locked() -> Result<(), Box<dyn std::error::Error>> {
+fn child_finds_the_database_locked() -> TestResult {
     let Some(file) = child_database() else { return Ok(()) };
     let other = rusqlite::Connection::open(file)?;
     other.busy_timeout(std::time::Duration::ZERO)?;
@@ -137,53 +123,41 @@ fn child_finds_the_database_locked() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn record_database(state: &Path) -> Result<RecordDatabase, Box<dyn std::error::Error>> {
-    let template = serde_json::json!({"columns": {"state": {"type": "text"}}});
-    Ok(RecordDatabase {
-        state_directory: state.to_path_buf(),
-        id: id(),
-        owner: Owner {
-            base: "reading.base".to_owned(),
-            folder: "reading".to_owned(),
-            includes_subfolders: false,
-        },
-        columns: RecordColumns::try_from(template.as_object().ok_or("not a map")?)?,
-        role: crate::DatabaseRole::Primary,
-    })
-}
-
-type Look = fn(&Path) -> Result<(), Box<dyn std::error::Error>>;
+type Look = fn(&Readings) -> TestResult;
 
 #[test]
-fn looking_at_a_database_leaves_this_processes_write_lock_in_place() -> Result<(), Box<dyn std::error::Error>> {
-    let looks: [(&str, Look); 4] = [
-        ("inspect_database", |state| {
-            let found = inspect_database(state, &id());
+fn looking_at_a_database_leaves_this_processes_write_lock_in_place() -> TestResult {
+    let looks: [(&str, Look); 5] = [
+        ("inspect_database", |readings| {
+            let found = inspect_database(readings.directory.path());
             assert!(matches!(found, DatabaseCondition::Sound(_)), "{found:?}");
             Ok(())
         }),
-        ("database_summary", |state| {
-            database_summary(state, &id())?;
+        ("bases", |readings| {
+            readings.database.bases()?;
             Ok(())
         }),
-        ("record_paths", |state| {
-            record_paths(state, &id())?;
+        ("record_paths", |readings| {
+            readings.database.record_paths(&readings.id)?;
             Ok(())
         }),
-        ("SqliteRecords::open", |state| {
-            SqliteRecords::open(record_database(state)?)?;
+        ("open", |readings| {
+            readings.again()?;
+            Ok(())
+        }),
+        ("open to look", |readings| {
+            VaultDatabase::open(readings.directory.path(), Access::Look)?.bases()?;
             Ok(())
         }),
     ];
     let mut lost = Vec::new();
     for (name, look) in looks {
-        let state = tempfile::tempdir()?;
-        drop(SqliteRecords::create(record_database(state.path())?)?);
-        let file = database_file(state.path(), &id());
+        let readings = Readings::new()?;
+        let file = database_file(readings.directory.path());
         let writer = rusqlite::Connection::open(&file)?;
-        writer.execute_batch("BEGIN IMMEDIATE; UPDATE owner SET revision = revision + 1")?;
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE bases SET revision = revision + 1")?;
 
-        look(state.path())?;
+        look(&readings)?;
 
         let output = child("condition::tests::child_finds_the_database_locked", &file)?.output()?;
         let report = String::from_utf8_lossy(&output.stdout);
@@ -207,12 +181,13 @@ fn files(folder: &Path) -> Result<BTreeMap<OsString, Vec<u8>>, std::io::Error> {
 }
 
 #[test]
-fn looking_at_a_file_that_is_no_database_changes_nothing_beside_it() -> Result<(), Box<dyn std::error::Error>> {
+fn looking_at_a_file_that_is_no_database_changes_nothing_beside_it() -> TestResult {
     for beside in [&["-journal"][..], &["-wal"], &["-journal", "-wal"], &[]] {
         // A folder name holding what a URI would read as syntax.
         let root = tempfile::tempdir()?;
         let state = root.path().join("a state #1 100%?");
-        let file = file(&state)?;
+        std::fs::create_dir(&state)?;
+        let file = database_file(&state);
         std::fs::write(
             &file,
             b"not a database, however long this line of text is made to be so",
@@ -222,61 +197,72 @@ fn looking_at_a_file_that_is_no_database_changes_nothing_beside_it() -> Result<(
             name.push(suffix);
             std::fs::write(name, [0_u8; 32])?;
         }
-        let folder = state.join("records");
-        let before = files(&folder)?;
+        let before = files(&state)?;
 
-        assert!(matches!(inspect_database(&state, &id()), DatabaseCondition::Damaged));
-        assert_eq!(files(&folder)?, before, "inspecting, beside {beside:?}");
-        let refused = database_summary(&state, &id()).err().map(|error| error.code());
+        assert!(matches!(inspect_database(&state), DatabaseCondition::Damaged));
+        assert_eq!(files(&state)?, before, "inspecting, beside {beside:?}");
+        let refused = code(VaultDatabase::open(&state, Access::Look));
         assert_eq!(refused, Some("records/database-damaged"), "beside {beside:?}");
-        assert_eq!(files(&folder)?, before, "summarising, beside {beside:?}");
+        assert_eq!(files(&state)?, before, "opening, beside {beside:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_database_opened_to_look_is_read_and_left_byte_for_byte() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings
+        .records()?
+        .insert(&crate::test_support::reading("R-001", "next"), crate::test_support::T0)?;
+    let before = files(readings.directory.path())?;
+
+    let mut looking = VaultDatabase::open(readings.directory.path(), Access::Look)?;
+    let records = looking.records_of(&readings.id, &readings.columns)?;
+    assert_eq!(records.records_under("", true)?.len(), 1);
+    let mut records = looking.records_of(&readings.id, &readings.columns)?;
+    let refused = records.delete_paths(&[crate::test_support::path_of("R-001")]);
+
+    assert_eq!(code(refused), Some("records/storage"));
+    assert_eq!(files(readings.directory.path())?, before);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn a_database_that_permission_refuses_is_unreadable_and_not_damaged() -> Result<(), Box<dyn std::error::Error>> {
+fn a_database_that_permission_refuses_is_unreadable_and_not_damaged() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let state = tempfile::tempdir()?;
-    drop(SqliteRecords::create(record_database(state.path())?)?);
-    let file = database_file(state.path(), &id());
+    let readings = Readings::new()?;
+    let state = readings.directory.path();
+    let file = database_file(state);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
     // Nothing is refused a privileged user, so there is nothing to observe as one.
     if std::fs::File::open(&file).is_ok() {
         return Ok(());
     }
 
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Unreadable
-    ));
-    let refused = database_summary(state.path(), &id()).err().map(|error| error.code());
-    assert_eq!(refused, Some("records/storage"));
+    assert!(matches!(inspect_database(state), DatabaseCondition::Unreadable));
+    assert_eq!(code(open(state)), Some("records/storage"));
     Ok(())
 }
 
 #[test]
-fn a_journal_still_to_be_played_back_is_neither_played_nor_taken_for_damage() -> Result<(), Box<dyn std::error::Error>>
-{
+fn a_journal_still_to_be_played_back_is_neither_played_nor_taken_for_damage() -> TestResult {
     let state = tempfile::tempdir()?;
     let file = sqlite(state.path(), "CREATE TABLE other (value);")?;
     let journal = PathBuf::from(format!("{}-journal", file.display()));
     std::fs::write(&journal, [1_u8; 64])?;
     let before = (std::fs::read(&file)?, std::fs::read(&journal)?);
 
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Interrupted
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Interrupted));
     assert_eq!((std::fs::read(&file)?, std::fs::read(&journal)?), before);
 
     // The journal may restore the start of a file, so a spoilt start beside one is not yet damage.
     std::fs::write(&file, "not a database ".repeat(400))?;
-    assert!(matches!(
-        inspect_database(state.path(), &id()),
-        DatabaseCondition::Interrupted
-    ));
+    assert!(matches!(inspect_database(state.path()), DatabaseCondition::Interrupted));
+    assert_eq!(
+        code(VaultDatabase::open(state.path(), Access::Look)),
+        Some("records/database-interrupted")
+    );
     Ok(())
 }

@@ -143,7 +143,7 @@ fn every_record_database_check_has_a_plain_name_among_the_content_checks() {
         ("record_database_shared", "Base copied with its record database"),
         ("record_sidecar_stranded", "Sidecar without its base"),
         ("record_database_unnamed", "Record database not named by its base"),
-        ("record_database_ambiguous", "Two record databases for one base"),
+        ("record_database_location", "Record database kept in the wrong folder"),
         ("record_folder_changed", "Records outside their base's folder"),
         ("record_import_incomplete", "Notes not yet in the record database"),
         ("record_database_unused", "Record database no base uses"),

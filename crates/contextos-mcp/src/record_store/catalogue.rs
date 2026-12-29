@@ -1,103 +1,85 @@
-//! The bases of one vault and what each declares, read once and read again only when one of their files changes.
+//! The bases of one vault and what each declares, read once and read again only when one of their files changes, and
+//! judged against the register of the vault's database, which is read once at each refresh.
 //!
-//! Every `.base` file is found the first time the vault is asked about, again whenever a record database appears that
-//! was not there before, since another server on the vault may have made its base, and again whenever a base of
-//! records is found to have gone or a sidecar no longer names its database, since either may have been renamed.
-//! Otherwise a base is looked at again only by comparing the metadata of its `.base` file, sidecar, and template with
-//! what was seen last: for a question about one path, the bases whose records folder holds it; for an enumeration or a
-//! write, which list the records, every base. A vault with no base costs nothing after the first look.
+//! Every `.base` file is found the first time the vault is asked about, again whenever another process has changed the
+//! database, which is how a base another server made is found, and again whenever a registered base has gone or a base
+//! of records no longer names itself, since either may have been renamed. Otherwise a base is looked at again only by
+//! comparing the metadata of its `.base` file, sidecar, and template with what was seen last: for a question about one
+//! path, the bases whose records folder holds it; for an enumeration or a write, which list the records, every base. A
+//! vault with no base costs nothing after the first look.
 //!
-//! A sidecar left behind when its `.base` file alone was renamed is found at those same searches, and only when some
-//! database is held by no base: then every note with no `.base` beside it is read for a `database_id`. That costs a
-//! read of the vault's notes, once for each such search, while the database stays unheld. A base whose sidecar is gone,
-//! or no longer speaks of the database that names the base as its owner, is found then too. A database that could not
-//! be read for that is asked again at every question until it can be.
-//!
-//! A base whose database is named only by a marker is judged in [`marked`].
+//! A sidecar left behind when its `.base` file alone was renamed is found at those same searches, and only when no
+//! base holds the id of some row of records: then every note with no `.base` beside it is read for that id.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{DatabaseId, DatabaseRole, list_records_folder};
+use contextos_records::{Access, BaseId, BaseRole, BaseSummary};
 
-use super::declaration::{Asked, BaseToRead, DATABASE_ID, Declaration, Declared, DeclaringVault, Folder, sidecar_of};
+use super::database::{Database, Seen};
+use super::declaration::{
+    BASE_ID, BaseToRead, Declaration, DeclaringVault, Folder, HeldId, Stated, Storage, sidecar_of,
+};
 use super::discovery::{discover, exists_exactly, unpaired_notes};
 use super::error::RecordIssue;
+use super::ownership::{Declared, Judge, Register, Unusable};
 use super::record_name;
 
-mod marked;
-
-pub(crate) use self::marked::MarkedBase;
-use self::marked::{Marked, Markers};
-
 /// The versions of a base's `.base` file, sidecar, and template, `None` for one that is not there.
-type Seen = [Option<FileVersion>; 3];
+type Versions = [Option<FileVersion>; 3];
 
 #[derive(Debug, Default)]
 struct Watched {
-    seen: Seen,
-    /// `None` until the base has been read.
-    declared: Option<Declared>,
+    seen: Versions,
+    /// `None` until the base has been read, and once its `.base` file has gone.
+    stated: Option<Stated>,
+    /// Whether it has been looked at, there or not.
+    read: bool,
 }
 
 impl Watched {
     /// Reads the base again if any of its files changed, returning whether it was a base of records and has gone, or
-    /// no longer names its database.
+    /// no longer names itself.
     fn read(&mut self, vault: DeclaringVault<'_>, base: &str) -> bool {
-        let template = self.declared.as_ref().and_then(|declared| declared.template.as_deref());
+        let template = self.stated.as_ref().and_then(|stated| stated.template.as_deref());
         let seen = versions(vault, base, template);
         // A base that cannot be served is read every time, since its remedy may be a file not watched.
-        let settled = self
-            .declared
-            .as_ref()
-            .is_some_and(|declared| match &declared.declaration {
-                Declaration::Unusable(_) | Declaration::Copied(Err(_)) => false,
-                Declaration::Sqlite(sqlite) => sqlite.folder_check == Asked::Answered,
-                Declaration::Notes | Declaration::Copied(Ok(_)) => true,
-            });
-        if settled && seen == self.seen {
+        let settled = self.stated.as_ref().is_none_or(|stated| {
+            matches!(
+                stated.storage,
+                Storage::Notes | Storage::Copy(Ok(_)) | Storage::Primary(Ok(_))
+            )
+        });
+        if self.read && settled && seen == self.seen {
             return false;
         }
+        self.read = true;
         if seen[0].is_none() {
             self.seen = seen;
             return self.gone();
         }
-        let declared = Declared::from(BaseToRead {
+        let stated = Stated::from(BaseToRead {
             vault,
             base,
-            previous_folder: self.declared.as_ref().and_then(|declared| declared.folder.clone()),
+            previous_folder: self.stated.as_ref().and_then(|stated| stated.folder.clone()),
         });
-        self.seen = versions(vault, base, declared.template.as_deref());
-        // A sidecar that named a database and is no longer there to do so may have been renamed.
-        let sidecar_lost =
-            declared.id.is_none() && self.declared.as_ref().is_some_and(|previous| previous.id.is_some());
-        self.declared = Some(declared);
-        sidecar_lost
-    }
-
-    /// Whether the base, as last read, keeps its records in notes and names no database.
-    fn passes_for_notes(&self) -> bool {
-        self.declared.as_ref().is_some_and(|declared| {
-            declared.id.is_none() && matches!(declared.declaration, Declaration::Notes | Declaration::Copied(_))
-        })
+        self.seen = versions(vault, base, stated.template.as_deref());
+        // A sidecar that held an id and is no longer there to do so may have been renamed.
+        let id_lost = stated.id == HeldId::Absent
+            && self
+                .stated
+                .as_ref()
+                .is_some_and(|previous| previous.id != HeldId::Absent);
+        self.stated = Some(stated);
+        id_lost
     }
 
     /// Notes that there is no such base, returning whether there was one of records.
     fn gone(&mut self) -> bool {
-        let had_records = self
-            .declared
-            .as_ref()
-            .is_some_and(|declared| declared.id.is_some() || !matches!(declared.declaration, Declaration::Notes));
-        self.declared = Some(Declared {
-            declaration: Declaration::Notes,
-            folder: None,
-            template: None,
-            id: None,
-            copy: false,
-            marked_copy: false,
-        });
-        had_records
+        self.stated
+            .take()
+            .is_some_and(|stated| stated.id != HeldId::Absent || !matches!(stated.storage, Storage::Notes))
     }
 }
 
@@ -112,22 +94,19 @@ pub(super) enum Concern<'a> {
 }
 
 impl Concern<'_> {
-    /// Whether the question needs the base at `base` to be up to date.
-    fn touches(self, base: &str, declared: &Declared) -> bool {
+    /// Whether the question needs the base at `base`, whose records folder is `folder`, to be up to date.
+    fn touches(self, base: &str, folder: Option<&Folder>) -> bool {
         match self {
             Self::Every => true,
             Self::Path(path) => {
                 path == base
                     || path == sidecar_of(base)
-                    || declared
-                        .folder
-                        .as_ref()
-                        .is_some_and(|folder| folder.holds(path) || folder.covers(path))
+                    || folder.is_some_and(|folder| folder.holds(path) || folder.covers(path))
             }
             Self::Folder(walked) => {
                 // The base's sidecar lies beside it, and a records folder may bear the name of a note.
                 parent_of(base) == walked
-                    || declared.folder.as_ref().is_some_and(|folder| {
+                    || folder.is_some_and(|folder| {
                         folder.covers(walked) || (parent_of(&folder.path) == walked && record_name(&folder.path))
                     })
             }
@@ -135,26 +114,26 @@ impl Concern<'_> {
     }
 }
 
+/// Where a refresh reads from.
+#[derive(Clone, Copy)]
+pub(super) struct Sources<'a> {
+    pub(super) vault: DeclaringVault<'a>,
+    pub(super) database: &'a Database,
+    pub(super) access: Access,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Catalogue {
     discovered: bool,
-    /// The record databases there were when the vault was last searched for bases.
-    databases: BTreeSet<DatabaseId>,
+    /// The database as it stood when the vault was last searched for bases.
+    seen: Option<Seen>,
+    /// The registered bases whose `.base` files were not there at the last search.
+    gone: BTreeSet<String>,
     bases: BTreeMap<String, Watched>,
-    /// Sidecars left with no `.base` file beside them, by the path that file would have.
-    stranded: BTreeMap<String, Declared>,
-    /// Bases that would pass for bases of notes although a database holds their records. Each stands in place of what
-    /// the base itself declares.
-    unnamed: BTreeMap<String, Declared>,
-    /// Bases refused because a marker says they have a primary database that cannot be used. Each stands in place of
-    /// what the base itself declares.
-    marked: BTreeMap<String, Marked>,
-    markers: Option<Markers>,
-    /// Sidecars left with no `.base` file whose database could not yet be read.
-    unread_sidecars: BTreeSet<String>,
-    /// Databases no base names that could not yet be read, each with the code of why. Each was asked at this very
-    /// question, so nothing need wait on a locked one twice.
-    unread_databases: BTreeMap<DatabaseId, &'static str>,
+    /// Sidecars left with no `.base` file beside them, by the path that file would have, with the row each names.
+    stranded: BTreeMap<String, BaseSummary>,
+    /// Each base as it stands at the last refresh.
+    declared: BTreeMap<String, Declared>,
     /// How many times the bases have been asked about, for tests of what a walk of a folder costs.
     #[cfg(test)]
     pub(super) refreshes: usize,
@@ -166,45 +145,38 @@ impl Catalogue {
         self.bases.entry(base.to_owned()).or_default();
     }
 
-    pub(super) fn refresh(&mut self, vault: DeclaringVault<'_>, concern: Concern<'_>) {
+    pub(super) fn refresh(&mut self, sources: Sources<'_>, concern: Concern<'_>) -> Register {
         #[cfg(test)]
         {
             self.refreshes += 1;
         }
-        // Listed before the search, so that a database appearing during it brings about another. The markers are
-        // taken from the same reading of the folder.
-        let listing = list_records_folder(vault.state_directory)
-            .inspect_err(|error| tracing::warn!(kind = %error.kind(), "the record databases could not be listed"))
-            .ok();
-        let databases = listing
-            .as_ref()
-            .map_or_else(|| self.databases.clone(), |listing| listing.databases.clone());
-        // A database that has gone may have been all that was keeping a base from passing for one of notes.
-        let mut searched = !self.discovered || databases != self.databases;
+        let vault = sources.vault;
+        let (register, seen) = read_register(sources);
+        let gone: BTreeSet<String> = rows(&register)
+            .iter()
+            .map(|row| &row.base.location.path)
+            .filter(|path| !vault.root.path().join(path).is_file())
+            .cloned()
+            .collect();
+        // Looking only, the connection is new each time and cannot tell what others changed.
+        let mut searched = !self.discovered || seen != self.seen || sources.access == Access::Look || gone != self.gone;
         if searched {
             self.search(vault);
         }
-        self.databases = databases;
+        self.seen = seen;
+        self.gone = gone;
         if self.read_bases(vault, concern) {
             searched = true;
             self.search(vault);
             self.read_bases(vault, concern);
         }
-        self.drop_named(vault);
-        if self.drop_reunited(vault) || searched {
-            self.find_stranded(vault);
-            self.find_unnamed(vault);
-        } else {
-            self.retry_unread(vault);
+        self.read_contested(vault, rows(&register));
+        if searched {
+            self.find_stranded(vault, rows(&register));
         }
-        self.mark_copies(vault);
-        let markers = listing.as_ref().map(|listing| listing.markers.as_slice());
-        self.find_marked(vault, concern, markers);
-    }
-
-    /// Searches the vault again at the next question, whatever has changed.
-    pub(super) fn search_again(&mut self) {
-        self.discovered = false;
+        self.drop_reunited(vault);
+        self.judge(sources, &register);
+        register
     }
 
     fn search(&mut self, vault: DeclaringVault<'_>) {
@@ -217,244 +189,182 @@ impl Catalogue {
     /// Brings the bases the question concerns up to date, returning whether a base of records has gone.
     fn read_bases(&mut self, vault: DeclaringVault<'_>, concern: Concern<'_>) -> bool {
         let mut gone = false;
+        let declared = &self.declared;
         for (base, watched) in &mut self.bases {
-            let concerned = watched
-                .declared
-                .as_ref()
-                .is_none_or(|declared| concern.touches(base, declared));
-            if concerned {
+            let folder = declared
+                .get(base)
+                .and_then(|declared| declared.folder.as_ref())
+                .or_else(|| watched.stated.as_ref().and_then(|stated| stated.folder.as_ref()));
+            if !watched.read || concern.touches(base, folder) {
                 gone |= watched.read(vault, base);
             }
         }
         gone
     }
 
-    /// Forgets each stranded sidecar that is no longer stranded, returning whether any was forgotten.
-    fn drop_reunited(&mut self, vault: DeclaringVault<'_>) -> bool {
-        let held = self.held();
-        let before = self.stranded.len();
-        self.stranded.retain(|base, declared| {
-            !vault.root.path().join(base).is_file()
-                && declared.id.as_ref().is_some_and(|id| {
-                    !held.contains(id)
-                        && vault
-                            .sidecar_facts(&sidecar_of(base))
-                            .is_some_and(|facts| facts.id() == Some(id))
-                })
-        });
-        self.stranded.len() < before
+    /// Reads again every base whose claim to a row is in question, whatever the question concerns: one that holds an
+    /// id another holds too, or one recorded at another path, with whatever is at that path.
+    fn read_contested(&mut self, vault: DeclaringVault<'_>, rows: &[BaseSummary]) {
+        let mut holders: BTreeMap<&BaseId, Vec<&String>> = BTreeMap::new();
+        for (base, watched) in &self.bases {
+            if let Some(id) = watched.stated.as_ref().and_then(|stated| stated.id.valid()) {
+                holders.entry(id).or_default().push(base);
+            }
+        }
+        let mut contested: BTreeSet<String> = BTreeSet::new();
+        for (id, bases) in holders {
+            let recorded = rows
+                .iter()
+                .find(|row| row.base.id == *id)
+                .map(|row| &row.base.location.path);
+            if bases.len() > 1 || recorded.is_some_and(|recorded| bases.first() != Some(&recorded)) {
+                contested.extend(bases.into_iter().cloned());
+                contested.extend(recorded.cloned());
+            }
+        }
+        for base in contested {
+            let watched = self.bases.entry(base.clone()).or_default();
+            // A file system that ignores case still answers for a file renamed only in case.
+            if exists_exactly(vault.root.path(), &base) {
+                watched.read(vault, &base);
+            } else {
+                watched.read = true;
+                watched.seen = Versions::default();
+                watched.gone();
+            }
+        }
     }
 
-    fn find_stranded(&mut self, vault: DeclaringVault<'_>) {
-        self.unread_sidecars.clear();
-        let held = self.held();
-        if self.databases.iter().all(|id| held.contains(id)) {
+    /// Whether any base's sidecar holds `id`.
+    fn held(&self, id: &BaseId) -> bool {
+        self.bases
+            .values()
+            .any(|watched| watched.stated.as_ref().and_then(|stated| stated.id.valid()) == Some(id))
+    }
+
+    fn find_stranded(&mut self, vault: DeclaringVault<'_>, rows: &[BaseSummary]) {
+        let unheld: Vec<&BaseSummary> = rows
+            .iter()
+            .filter(|row| row.base.role == BaseRole::Primary && !self.held(&row.base.id))
+            .collect();
+        if unheld.is_empty() {
             return;
         }
         for sidecar in unpaired_notes(vault.root.path()) {
-            self.strand(vault, sidecar);
-        }
-    }
-
-    /// Takes the note at `sidecar`, which has no `.base` file beside it, for a stranded sidecar when it names a primary
-    /// database that no base holds.
-    fn strand(&mut self, vault: DeclaringVault<'_>, sidecar: String) {
-        let base = format!("{}.base", sidecar.strip_suffix(".md").unwrap_or(&sidecar));
-        if vault.root.path().join(&base).is_file()
-            || !vault.text(&sidecar).is_some_and(|(text, _)| text.contains(DATABASE_ID))
-        {
-            return;
-        }
-        let Some(facts) = vault.sidecar_facts(&sidecar) else {
-            return;
-        };
-        let held = self.held();
-        let Some(id) = facts
-            .id()
-            .filter(|id| self.databases.contains(id) && !held.contains(id))
-        else {
-            return;
-        };
-        let summary = match vault.summary(id) {
-            // A copy left behind holds nothing its notes do not.
-            Ok(Some(summary)) if summary.role == DatabaseRole::Primary => summary,
-            Ok(_) => return,
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code(),
-                    "the database of a stranded sidecar could not be read"
-                );
-                self.unread_sidecars.insert(sidecar);
-                return;
+            if !vault.text(&sidecar).is_some_and(|(text, _)| text.contains(BASE_ID)) {
+                continue;
             }
-        };
-        self.stranded.insert(
-            base,
-            Declared {
-                declaration: Declaration::Unusable(Arc::new(RecordIssue::SidecarStranded { sidecar })),
-                folder: Some(Folder {
-                    path: summary.owner.folder,
-                    includes_subfolders: summary.owner.includes_subfolders,
-                }),
-                template: None,
-                id: Some(id.clone()),
-                copy: false,
-                marked_copy: false,
-            },
-        );
-    }
-
-    /// Asks again of each database that could not be read when it was last looked for.
-    fn retry_unread(&mut self, vault: DeclaringVault<'_>) {
-        for sidecar in std::mem::take(&mut self.unread_sidecars) {
-            self.strand(vault, sidecar);
-        }
-        for id in std::mem::take(&mut self.unread_databases).into_keys() {
-            if self.databases.contains(&id) && !self.held().contains(&id) {
-                self.name_owner(vault, id);
+            let Some(facts) = vault.sidecar_facts(&sidecar) else {
+                continue;
+            };
+            if let Some(row) = unheld.iter().find(|row| facts.id() == Some(&row.base.id)) {
+                let base = format!("{}.base", sidecar.strip_suffix(".md").unwrap_or(&sidecar));
+                self.stranded.insert(base, (*row).clone());
             }
         }
     }
 
-    /// Forgets each base that again says for itself where its records are, or has gone.
-    fn drop_named(&mut self, vault: DeclaringVault<'_>) {
-        let Self { bases, unnamed, .. } = self;
-        unnamed.retain(|base, _| {
-            bases.get_mut(base).is_some_and(|watched| {
-                watched.read(vault, base);
-                watched.seen[0].is_some() && watched.passes_for_notes()
-            })
+    /// Forgets each stranded sidecar that is no longer stranded.
+    fn drop_reunited(&mut self, vault: DeclaringVault<'_>) {
+        let Self { stranded, bases, .. } = self;
+        stranded.retain(|base, row| {
+            !vault.root.path().join(base).is_file()
+                && !bases
+                    .values()
+                    .any(|watched| watched.stated.as_ref().and_then(|stated| stated.id.valid()) == Some(&row.base.id))
+                && vault
+                    .sidecar_facts(&sidecar_of(base))
+                    .is_some_and(|facts| facts.id() == Some(&row.base.id))
         });
     }
 
-    fn find_unnamed(&mut self, vault: DeclaringVault<'_>) {
-        self.unread_databases.clear();
-        let mut held = self.held();
-        held.extend(self.stranded.values().filter_map(|declared| declared.id.clone()));
-        let unheld: Vec<DatabaseId> = self.databases.difference(&held).cloned().collect();
-        for id in unheld {
-            self.name_owner(vault, id);
-        }
-    }
-
-    /// Refuses the base that the database `id` records as its owner, when the base would pass for one of notes.
-    fn name_owner(&mut self, vault: DeclaringVault<'_>, id: DatabaseId) {
-        let owner = match vault.summary(&id) {
-            Ok(Some(summary)) if summary.holds_records && summary.role == DatabaseRole::Primary => summary.owner,
-            Ok(_) => return,
-            Err(error) => {
-                tracing::warn!(code = error.code(), "a record database no base names could not be read");
-                self.unread_databases.insert(id, error.code());
-                return;
-            }
-        };
-        let Some(watched) = self.bases.get_mut(&owner.base) else {
-            return;
-        };
-        watched.read(vault, &owner.base);
-        if watched.seen[0].is_none() || !watched.passes_for_notes() {
-            return;
-        }
-        let issue = RecordIssue::DatabaseUnnamed {
-            base: owner.base.clone(),
-            database: id.as_ref().to_owned(),
-        };
-        self.unnamed.insert(
-            owner.base,
-            Declared {
-                declaration: Declaration::Unusable(Arc::new(issue)),
-                folder: Some(Folder {
-                    path: owner.folder,
-                    includes_subfolders: owner.includes_subfolders,
-                }),
-                template: None,
-                id: None,
-                copy: false,
-                marked_copy: false,
-            },
-        );
-    }
-
-    /// The standing refusal of the base at `base` when a database holds its records and its sidecar does not say so.
-    pub(super) fn unnamed(&self, base: &str) -> Option<Arc<RecordIssue>> {
-        let marked = self.marked.get(base).map(|marked| &marked.declared);
-        match &marked.or_else(|| self.unnamed.get(base))?.declaration {
-            Declaration::Unusable(issue) => Some(Arc::clone(issue)),
-            Declaration::Notes | Declaration::Copied(_) | Declaration::Sqlite(_) => None,
-        }
-    }
-
-    /// The databases some base's sidecar names.
-    fn held(&self) -> BTreeSet<DatabaseId> {
-        self.bases
-            .values()
-            .filter_map(|watched| watched.declared.as_ref()?.id.clone())
-            .collect()
-    }
-
-    /// Marks every base that holds a database another has the better claim to. The owner the database records is
-    /// never a copy; when none of those holding it is the owner, which is the original cannot be told, so all are.
-    fn mark_copies(&mut self, vault: DeclaringVault<'_>) {
-        let mut holders: BTreeMap<DatabaseId, Vec<String>> = BTreeMap::new();
-        for (base, watched) in &mut self.bases {
-            if let Some(declared) = &mut watched.declared {
-                declared.copy = false;
-                if let Some(id) = &declared.id {
-                    holders.entry(id.clone()).or_default().push(base.clone());
-                }
-            }
-        }
-        for (id, mut bases) in holders {
-            if bases.len() < 2 {
-                continue;
-            }
-            // Some may not have been looked at since they were renamed or changed.
-            bases.retain(|base| {
-                self.bases.get_mut(base).is_some_and(|watched| {
-                    if !exists_exactly(vault.root.path(), base) {
-                        watched.gone();
-                        return false;
-                    }
-                    watched.read(vault, base);
-                    watched
-                        .declared
-                        .as_ref()
-                        .is_some_and(|declared| declared.id.as_ref() == Some(&id))
+    fn judge(&mut self, sources: Sources<'_>, register: &Register) {
+        let record_paths = |id: &BaseId| {
+            sources
+                .database
+                .with(sources.access, |database| {
+                    Ok(database.map(|(database, _)| database.record_paths(id)).transpose()?)
                 })
-            });
-            if bases.len() < 2 {
-                continue;
-            }
-            let owner = vault.summary(&id).ok().flatten().map(|summary| summary.owner.base);
-            let original = owner.filter(|owner| bases.contains(owner));
-            for base in bases.iter().filter(|base| Some(*base) != original.as_ref()) {
-                if let Some(declared) = self.bases.get_mut(base).and_then(|watched| watched.declared.as_mut()) {
-                    declared.copy = true;
-                }
-            }
+                .unwrap_or_else(|issue: RecordIssue| {
+                    tracing::warn!(code = issue.code(), "the records of a base could not be listed");
+                    None
+                })
+        };
+        let judge = Judge {
+            vault: sources.vault,
+            register,
+            bases: self
+                .bases
+                .iter()
+                .filter_map(|(base, watched)| Some((base.as_str(), watched.stated.as_ref()?)))
+                .collect(),
+            record_paths: &record_paths,
+            stranded: self.stranded.values().map(|row| &row.base.id).collect(),
+        };
+        let mut declared = judge.judge();
+        for (base, row) in &self.stranded {
+            let sidecar = sidecar_of(base);
+            declared.insert(
+                base.clone(),
+                Declared {
+                    declaration: Declaration::Unusable(Arc::new(RecordIssue::SidecarStranded { sidecar })),
+                    folder: Some(Folder::from(&row.base.location)),
+                    template: None,
+                    row: Some(row.base.clone()),
+                    copy: false,
+                },
+            );
         }
+        self.declared = declared;
     }
 
-    /// Every base that has been read.
+    /// Every base there is, as last refreshed.
     pub(super) fn bases(&self) -> impl Iterator<Item = (&str, &Declared)> {
-        self.bases
-            .iter()
-            .filter_map(|(base, watched)| {
-                let marked = self.marked.get(base).map(|marked| &marked.declared);
-                let declared = marked
-                    .or_else(|| self.unnamed.get(base))
-                    .or(watched.declared.as_ref())?;
-                Some((base.as_str(), declared))
-            })
-            .chain(self.stranded.iter().map(|(base, declared)| (base.as_str(), declared)))
+        self.declared.iter().map(|(base, declared)| (base.as_str(), declared))
+    }
+
+    pub(super) fn declared(&self, base: &str) -> Option<&Declared> {
+        self.declared.get(base)
+    }
+
+    /// What the files of the base at `base` say, when it is there.
+    pub(super) fn stated(&self, base: &str) -> Option<&Stated> {
+        self.bases.get(base)?.stated.as_ref()
     }
 
     /// Whether `note` is the sidecar of a known base.
     pub(super) fn is_sidecar(&self, note: &str) -> bool {
-        note.strip_suffix(".md").is_some_and(|stem| {
-            let base = format!("{stem}.base");
-            self.bases.contains_key(&base) || self.stranded.contains_key(&base)
-        })
+        note.strip_suffix(".md")
+            .is_some_and(|stem| self.declared.contains_key(&format!("{stem}.base")))
+    }
+}
+
+fn rows(register: &Register) -> &[BaseSummary] {
+    match register {
+        Register::Rows(rows) => rows,
+        Register::Absent | Register::Unusable(_) => &[],
+    }
+}
+
+/// The register as it stands, with what tells a later reading whether another process has changed the database since.
+fn read_register(sources: Sources<'_>) -> (Register, Option<Seen>) {
+    let unusable = |why| (Register::Unusable(Arc::new(why)), None);
+    if sources.database.directory().is_none() {
+        return unusable(Unusable::InState);
+    }
+    let read = sources.database.with(sources.access, |database| {
+        database
+            .map(|(database, seen)| Ok((database.bases()?, seen)))
+            .transpose()
+    });
+    match read {
+        Ok(None) => (Register::Absent, None),
+        Ok(Some((rows, seen))) => (Register::Rows(rows.into()), Some(seen)),
+        Err(RecordIssue::Database(error)) => unusable(Unusable::Database(error)),
+        Err(issue) => {
+            tracing::warn!(code = issue.code(), "the vault's record database could not be read");
+            unusable(Unusable::Database(contextos_records::RecordsError::Damaged))
+        }
     }
 }
 
@@ -463,7 +373,7 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-fn versions(vault: DeclaringVault<'_>, base: &str, template: Option<&str>) -> Seen {
+fn versions(vault: DeclaringVault<'_>, base: &str, template: Option<&str>) -> Versions {
     let version = |relative: &str| {
         std::fs::metadata(vault.root.path().join(relative))
             .ok()

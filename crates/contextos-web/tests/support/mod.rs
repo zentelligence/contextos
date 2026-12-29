@@ -180,7 +180,7 @@ pub fn write_vault_config_logging_to(
         // `[server] timezone` is fixed so every date a test reads is UTC's on any host, never the runner's own zone.
         format!(
             "[server]\ntimezone = \"UTC\"\n{log_line}\n[[vault]]\npath = {vault_toml_value}\nname = \"contract-fixture\"\n\
-             state_directory = \".contextos\"\n\
+             state_directory = \".contextos\"\nsqlite_directory = \".sqlite\"\n\
              [vault.search]\ntext = false\ngraph = false\n\
              [vault.events]\nretention_days = 36500\n"
         ),
@@ -201,7 +201,7 @@ pub fn write_named_vaults_config(
         let root_value = format!("{root:?}");
         write!(
             text,
-            "[[vault]]\npath = {root_value}\nname = {name:?}\nstate_directory = \".contextos\"\n\
+            "[[vault]]\npath = {root_value}\nname = {name:?}\nstate_directory = \".contextos\"\nsqlite_directory = \".sqlite\"\n\
              [vault.search]\ntext = false\ngraph = false\n\
              [vault.events]\nretention_days = 36500\n"
         )

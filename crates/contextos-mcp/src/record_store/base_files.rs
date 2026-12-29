@@ -1,18 +1,18 @@
-//! What may be done to a base of records' own two files. The sidecar holds the id of the database, so it goes where the
+//! What may be done to a base of records' own two files. The sidecar holds the id of the base, so it goes where the
 //! `.base` file goes; and neither is taken away while the database holds records that only they lead to. Bases of
 //! notes are not looked at beyond their sidecar, and keep every file operation they had.
 
 use std::path::Path;
 
 use contextos_core::{DeleteMode, DeleteMutation, MoveMutation, RecordStoreError, VaultPath, VaultRootId};
-use contextos_records::{DatabaseId, DatabaseRole, PrimaryMarker, database_ids, database_summary, primaries, unmark};
+use contextos_records::{BaseRole, BaseSummary, RecordsError};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
 use super::declaration::{Declaration, DeclaringVault, HeldId, SidecarFacts, sidecar_of};
-use super::discovery::{discover, exists_exactly, unpaired_notes};
+use super::discovery::{discover, unpaired_notes};
 use super::error::RecordIssue;
-use super::identity::holds;
+use super::ownership::{Register, Unusable};
 
 /// The files moved or deleted: the request's path, its vault, and what it names.
 struct Target<'a> {
@@ -52,14 +52,17 @@ impl VaultRecords {
                 self.check_followers(source.root, from)?;
             }
             let sidecar = sidecar_of(from);
-            let Some(facts) = source.vault.sidecar_facts(&sidecar).filter(SidecarFacts::is_sqlite) else {
+            if !source
+                .vault
+                .sidecar_facts(&sidecar)
+                .is_some_and(|facts| facts.is_sqlite())
+            {
                 return Ok(None);
-            };
+            }
             let unsupported = || RecordIssue::BaseMoveUnsupported { path: from.clone() };
             if !kept || !has_extension(&to, "base") {
                 return Err(unsupported().into());
             }
-            self.check_stamped(&source, from, &facts)?;
             let companion = source
                 .vault
                 .path(&sidecar)
@@ -74,7 +77,7 @@ impl VaultRecords {
                 if source.vault.sidecar_facts(from).is_some_and(|facts| facts.is_sqlite()) {
                     return Err(refused().into());
                 }
-            } else if self.stranded_database(&source, from)?.is_some() {
+            } else if self.stranded_row(&source, from)?.is_some() {
                 // Back beside a base that has no sidecar is the one way a stranded sidecar may go.
                 let reunites =
                     same_vault && has_extension(&to, "md") && root.join(&to).with_extension("base").is_file();
@@ -99,10 +102,8 @@ impl VaultRecords {
                 for base in discover(on_disk) {
                     self.check_base_removal(&target, &below(base))?;
                 }
-                if !database_ids(target.vault.state_directory).is_ok_and(|ids| ids.is_empty()) {
-                    for note in unpaired_notes(on_disk) {
-                        self.check_stranded_removal(&target, &below(note))?;
-                    }
+                for note in unpaired_notes(on_disk) {
+                    self.check_stranded_removal(&target, &below(note))?;
                 }
             }
             return Ok(());
@@ -122,33 +123,6 @@ impl VaultRecords {
         Ok(())
     }
 
-    /// As the record store port's `deleted`. A base taken away by a tool with its database emptied has no records
-    /// left to guard, so its marker goes, and no longer refuses another base over its folder. Done only once the
-    /// `.base` file has gone, so that a delete that fails leaves the marker as it was.
-    pub(super) fn retire_markers(&self, request: &DeleteMutation) -> Result<(), RecordIssue> {
-        let path = request.path.portable_relative();
-        if !(has_extension(&path, "base") || request.mode == DeleteMode::HardRecursive) {
-            return Ok(());
-        }
-        let Some((vault, _)) = self.vault(request.path.root_id()) else {
-            return Ok(());
-        };
-        let folder = format!("{path}/");
-        for PrimaryMarker { id, owner } in primaries(vault.state_directory)? {
-            let gone = (owner.base == path || owner.base.starts_with(&folder))
-                && !exists_exactly(vault.root.path(), &owner.base);
-            if !gone {
-                continue;
-            }
-            let emptied = matches!(vault.summary(&id), Ok(Some(summary))
-                if summary.role == DatabaseRole::Primary && !summary.holds_records && summary.owner.base == owner.base);
-            if emptied {
-                unmark(vault.state_directory, &id)?;
-            }
-        }
-        Ok(())
-    }
-
     fn target(&self, path: &VaultPath) -> Option<Target<'_>> {
         let root = path.root_id();
         let (vault, _) = self.vault(root)?;
@@ -159,71 +133,55 @@ impl VaultRecords {
         })
     }
 
-    /// Refuses a base that a database holds the records of while its sidecar does not say so: its path is all that
-    /// leads to them.
+    /// Refuses a base that the database holds the records of while its sidecar does not say so: its path may be all
+    /// that leads to them.
     fn check_named(&self, root: VaultRootId, base: &str) -> Result<(), RecordIssue> {
-        let (vault, mut catalogue) = self.catalogue(root)?;
+        let (_, mut catalogue) = self.catalogue(root)?;
         catalogue.watch(base);
-        catalogue.refresh(vault, Concern::Path(base));
-        catalogue
-            .unnamed(base)
-            .map_or(Ok(()), |issue| Err(RecordIssue::Held(issue)))
+        drop(catalogue);
+        let (_, catalogue) = self.refreshed(root, Concern::Path(base))?;
+        match catalogue.declared(base).map(|declared| &declared.declaration) {
+            Some(Declaration::Unusable(issue)) if matches!(issue.as_ref(), RecordIssue::PrimaryChanged { .. }) => {
+                Err(RecordIssue::Held(issue.clone()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Refuses to carry the base at `base` along inside a folder, when that would lose track of it or of its records.
     fn check_carried(&self, source: &Target<'_>, base: &str, kept: bool) -> Result<(), RecordIssue> {
         self.check_named(source.root, base)?;
-        let Some(facts) = source
+        if !source
             .vault
             .sidecar_facts(&sidecar_of(base))
-            .filter(SidecarFacts::is_sqlite)
-        else {
+            .is_some_and(|facts| facts.is_sqlite())
+        {
             return Ok(());
-        };
+        }
         let unsupported = || RecordIssue::BaseMoveUnsupported {
             path: source.relative.clone(),
         };
         if !kept {
             return Err(unsupported());
         }
-        self.check_stamped(source, base, &facts)?;
-        let declared = {
-            let (vault, mut catalogue) = self.catalogue(source.root)?;
-            catalogue.watch(base);
-            catalogue.refresh(vault, Concern::Path(base));
-            catalogue
-                .bases()
-                .find(|(path, _)| *path == base)
-                .map(|(_, declared)| (declared.declaration.clone(), declared.copy))
-        };
+        let (register, catalogue) = self.judged(source.root, Concern::Path(base))?;
+        let (declaration, row) = catalogue.declared(base).map_or((None, None), |declared| {
+            (Some(declared.declaration.clone()), declared.row.clone())
+        });
+        drop(catalogue);
         let below = format!("{}/", source.relative);
-        let holds_records_below = match declared {
-            Some((Declaration::Sqlite(sqlite), false)) => self
+        let holds_records_below = match declaration {
+            Some(Declaration::Sqlite(sqlite)) => self
                 .entries_of(source.root, &sqlite)?
                 .iter()
                 .any(|entry| entry.path.starts_with(&below)),
             // Where its records are cannot be told.
-            Some((Declaration::Unusable(_), false)) => match facts.id() {
-                Some(id) => {
-                    database_summary(source.vault.state_directory, id)?.is_some_and(|summary| summary.holds_records)
-                }
-                None => false,
-            },
+            Some(Declaration::Unusable(_)) => row
+                .is_some_and(|row| summary_of(&register, row.id.as_ref()).is_some_and(|summary| summary.holds_records)),
             _ => false,
         };
         if holds_records_below {
             return Err(unsupported());
-        }
-        Ok(())
-    }
-
-    /// Refuses to move a base whose database records its path while its sidecar does not name it: the path is all
-    /// that leads to the database.
-    fn check_stamped(&self, target: &Target<'_>, base: &str, facts: &SidecarFacts) -> Result<(), RecordIssue> {
-        if matches!(facts, SidecarFacts::Read { id: HeldId::Absent, .. })
-            && self.adoptable(target.root, base)?.is_some()
-        {
-            return Err(RecordIssue::BaseUnstamped { base: base.to_owned() });
         }
         Ok(())
     }
@@ -238,76 +196,82 @@ impl VaultRecords {
         else {
             return Ok(());
         };
-        let id = match &facts {
+        match &facts {
             SidecarFacts::Read {
                 id: HeldId::Invalid, ..
-            } => {
-                return Err(RecordIssue::InvalidDatabaseId { base: base.to_owned() });
-            }
-            SidecarFacts::Read { id: HeldId::Absent, .. } => self.adoptable(target.root, base)?,
-            SidecarFacts::Read { .. } => facts.id().cloned(),
+            } => return Err(RecordIssue::InvalidBaseId { base: base.to_owned() }),
             SidecarFacts::Unreadable { .. } => {
                 return Err(RecordIssue::UnreadableDeclaration { base: base.to_owned() });
             }
-        };
-        let Some(id) = id else {
+            SidecarFacts::Read { .. } => {}
+        }
+        let (register, catalogue) = self.judged(target.root, Concern::Every)?;
+        let declared = catalogue.declared(base);
+        if declared.is_some_and(|declared| declared.copy) {
             return Ok(());
-        };
-        let summary = database_summary(target.vault.state_directory, &id)?
-            .ok_or_else(|| contextos_records::RecordsError::Missing { base: base.to_owned() })?;
-        if summary.holds_records
-            && summary.role == DatabaseRole::Primary
-            && !self.is_copy(target, base, &id, &summary.owner.base)?
-        {
-            return Err(RecordIssue::BaseHoldsRecords { base: base.to_owned() });
         }
-        Ok(())
+        match &register {
+            Register::Unusable(why) => Err(why.refusing(base)),
+            Register::Absent if facts.names_a_base() => Err(Unusable::Database(RecordsError::Missing).refusing(base)),
+            Register::Absent => Ok(()),
+            Register::Rows(_) => {
+                let row = declared.and_then(|declared| declared.row.as_ref());
+                let Some(row) = row else {
+                    // Its records may be in a database that no longer has this base.
+                    return match facts.id() {
+                        Some(id) => {
+                            Err(Unusable::Database(RecordsError::BaseMissing { base_id: id.clone() }).refusing(base))
+                        }
+                        None => Ok(()),
+                    };
+                };
+                let holds_records = summary_of(&register, row.id.as_ref()).is_some_and(|summary| summary.holds_records);
+                if holds_records && row.role == BaseRole::Primary {
+                    Err(RecordIssue::BaseHoldsRecords { base: base.to_owned() })
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
-    fn is_copy(&self, target: &Target<'_>, base: &str, id: &DatabaseId, owner: &str) -> Result<bool, RecordIssue> {
-        if owner != base && holds(target.vault, owner, id) {
-            return Ok(true);
-        }
-        let (vault, mut catalogue) = self.catalogue(target.root)?;
-        catalogue.watch(base);
-        catalogue.refresh(vault, Concern::Every);
-        Ok(catalogue.bases().any(|(path, declared)| path == base && declared.copy))
-    }
-
-    /// The database that the note at `note`, which has no `.base` beside it, is the stranded sidecar of.
-    fn stranded_database(&self, target: &Target<'_>, note: &str) -> Result<Option<DatabaseId>, RecordIssue> {
+    /// The row that the note at `note`, which has no `.base` beside it, is the stranded sidecar of.
+    fn stranded_row(&self, target: &Target<'_>, note: &str) -> Result<Option<BaseSummary>, RecordIssue> {
         let Some(id) = target.vault.sidecar_facts(note).and_then(|facts| facts.id().cloned()) else {
             return Ok(None);
         };
-        if database_summary(target.vault.state_directory, &id)?
-            .is_none_or(|summary| summary.role != DatabaseRole::Primary)
-        {
-            return Ok(None);
-        }
-        let (vault, mut catalogue) = self.catalogue(target.root)?;
-        catalogue.refresh(vault, Concern::Every);
-        let held = catalogue
-            .bases()
-            .any(|(base, declared)| declared.id.as_ref() == Some(&id) && vault.root.path().join(base).is_file());
-        Ok((!held).then_some(id))
+        let (register, catalogue) = self.judged(target.root, Concern::Every)?;
+        let held = catalogue.bases().any(|(base, _)| {
+            target.vault.root.path().join(base).is_file()
+                && catalogue
+                    .stated(base)
+                    .is_some_and(|stated| stated.id.valid() == Some(&id))
+        });
+        Ok(summary_of(&register, id.as_ref())
+            .filter(|summary| !held && summary.base.role == BaseRole::Primary)
+            .cloned())
     }
 
-    /// Refuses to delete a stranded sidecar whose database holds records.
+    /// Refuses to delete a stranded sidecar whose row holds records.
     fn check_stranded_removal(&self, target: &Target<'_>, note: &str) -> Result<(), RecordIssue> {
-        let Some(id) = self.stranded_database(target, note)? else {
-            return Ok(());
-        };
-        if database_summary(target.vault.state_directory, &id)?.is_some_and(|summary| summary.holds_records) {
+        if self
+            .stranded_row(target, note)?
+            .is_some_and(|summary| summary.holds_records)
+        {
             return Err(RecordIssue::SidecarDeleteUnsupported { path: note.to_owned() });
         }
         Ok(())
     }
 }
 
+/// The register's row with the id `id`, when it can be read and has one.
+fn summary_of<'a>(register: &'a Register, id: &str) -> Option<&'a BaseSummary> {
+    match register {
+        Register::Rows(rows) => rows.iter().find(|row| row.base.id.as_ref() == id),
+        Register::Absent | Register::Unusable(_) => None,
+    }
+}
+
 fn has_extension(path: &str, wanted: &str) -> bool {
     Path::new(path).extension().is_some_and(|extension| extension == wanted)
 }
-
-#[cfg(test)]
-#[path = "base_files_test.rs"]
-mod tests;

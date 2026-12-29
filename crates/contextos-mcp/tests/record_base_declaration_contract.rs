@@ -10,7 +10,7 @@ use support::record_vault::{
 
 /// A server that allows folders to be deleted outright, which is the only way a folder of records is deleted.
 fn destructive(vault: &RecordVault) -> Result<contextos_mcp::ContextOsServer, BoxError> {
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.destructive_delete = true;
     Ok(contextos_mcp::ContextOsServer::try_from(config)?)
 }
@@ -49,7 +49,7 @@ async fn assert_folder_refused(vault: &RecordVault, code: &str) -> Result<(), Bo
     )
     .await?;
     assert!(!vault.path(NEW).exists(), "nothing was written as a note");
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     Ok(())
 }
 
@@ -98,10 +98,26 @@ async fn a_secondary_store_other_than_sqlite_beside_notes_is_refused() -> Result
 }
 
 #[tokio::test]
-async fn a_base_that_was_given_a_database_cannot_quietly_go_back_to_notes() -> Result<(), BoxError> {
-    let vault = RecordVault::declared("database_id: 0123456789abcdef0123456789abcdef\n")?;
+async fn a_base_whose_records_the_database_holds_cannot_quietly_go_back_to_notes() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    let server = vault.server()?;
+    ok(&server, "base_record_create", book("next")).await?;
+    let id = vault.base_id("memory/reading.md")?;
+    vault.put("memory/reading.md", &sidecar(0, &format!("base_id: {id}\n")))?;
 
-    assert_folder_refused(&vault, "records/primary-changed").await
+    for (tool, arguments) in [
+        ("base_record_create", book("next")),
+        ("fs_list_directory", json!({"path": "memory/reading"})),
+        ("base_query", json!({"path": "memory/reading.base"})),
+    ] {
+        assert_eq!(
+            refused(&server, tool, arguments).await?,
+            "records/primary-changed",
+            "{tool}"
+        );
+    }
+    assert!(!vault.path(NEW).exists(), "nothing was written as a note");
+    Ok(())
 }
 
 #[tokio::test]
@@ -143,7 +159,7 @@ async fn the_events_base_cannot_keep_its_records_in_a_database() -> Result<(), B
         refused(&server, "base_record_create", event).await?,
         "records/events-unsupported"
     );
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     Ok(())
 }
 
@@ -173,12 +189,12 @@ async fn indexes_sidecars_and_narrower_bases_are_not_records_of_a_wider_one() ->
 
     assert_eq!(shelved["path"], json!("memory/reading/shelf/book-001.md"));
     assert_eq!(wide["path"], json!("memory/reading/book-001.md"));
-    assert_eq!(vault.databases()?.len(), 2);
+    assert_eq!(vault.register()?.len(), 2);
     let sidecar_read = ok(&server, "fs_read_text_file", json!({"path": "memory/reading/shelf.md"})).await?;
     assert!(
         sidecar_read["content"]
             .as_str()
-            .is_some_and(|text| text.contains("database_id"))
+            .is_some_and(|text| text.contains("base_id"))
     );
     assert!(vault.path("memory/reading/shelf.md").exists());
     let mut outside = book("next");
@@ -250,7 +266,7 @@ async fn a_base_of_notes_beside_a_base_of_records_works_as_before() -> Result<()
     assert_eq!(created["key"], json!("BOOK-005"));
     assert!(vault.path("memory/films/book-005.md").exists());
     assert!(vault.file("memory/films.md")?.contains("BOOK: 5"));
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     Ok(())
 }
 
@@ -259,8 +275,7 @@ async fn a_folder_changed_while_the_database_is_locked_is_refused_once_it_can_be
     let vault = RecordVault::sqlite()?;
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
-    let id = vault.database_id("memory/reading.md")?;
-    let holder = rusqlite::Connection::open(vault.state.path().join(format!("records/{id}.sqlite")))?;
+    let holder = rusqlite::Connection::open(vault.database())?;
     holder.execute_batch("BEGIN EXCLUSIVE")?;
     let changed = vault
         .file("memory/reading.base")?

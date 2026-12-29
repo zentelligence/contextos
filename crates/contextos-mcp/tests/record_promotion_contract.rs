@@ -3,10 +3,10 @@
 
 mod support;
 
-use contextos_records::{DatabaseRole, database_summary};
+use contextos_records::BaseRole;
 use serde_json::{Value, json};
 use support::record_copy::{
-    COPIED, SIDECAR, database, database_id, declare, held, holding, parts, promote, role, written,
+    COPIED, SIDECAR, base_id, columns, database, declare, held, holding, last_key_of, parts, promote, role, written,
 };
 use support::record_notes::{read, server};
 use support::record_vault::{BoxError, RecordVault, SQLITE, book, note, ok, refused, sidecar};
@@ -39,8 +39,7 @@ fn assert_files_untouched(vault: &RecordVault) -> Result<(), BoxError> {
 }
 
 async fn assert_promoted(vault: &RecordVault, server: &contextos_mcp::ContextOsServer) -> Result<(), BoxError> {
-    assert_eq!(role(vault)?, DatabaseRole::Primary);
-    assert!(!vault.file(SIDECAR)?.contains("database_role"));
+    assert_eq!(role(vault)?, BaseRole::Primary);
     assert_eq!(held(vault)?, [ONE, TWO]);
     assert_records(server).await
 }
@@ -85,12 +84,12 @@ async fn a_base_declared_while_a_server_runs_is_promoted_at_its_first_write() ->
     let server = server(&vault)?;
     promote(&vault, "notes")?;
     assert_records(&server).await?;
-    assert_eq!(role(&vault)?, DatabaseRole::Secondary, "a read promotes nothing");
+    assert_eq!(role(&vault)?, BaseRole::Copy, "a read promotes nothing");
 
     let created = ok(&server, "base_record_create", book("next")).await?;
 
     assert_eq!(created["key"], json!("BOOK-008"));
-    assert_eq!(role(&vault)?, DatabaseRole::Primary);
+    assert_eq!(role(&vault)?, BaseRole::Primary);
     Ok(())
 }
 
@@ -195,16 +194,16 @@ async fn a_base_with_an_unfit_note_is_refused_until_the_note_is_corrected() -> R
                 .contains(loose)
         );
         if declared_first {
-            assert_eq!(role(&vault)?, DatabaseRole::Secondary);
+            assert_eq!(role(&vault)?, BaseRole::Copy);
         } else {
-            assert_eq!(vault.databases()?.len(), 0, "nothing changes");
+            assert!(!vault.database().exists(), "nothing changes");
         }
 
         vault.put(loose, &note("BOOK-008", "next"))?;
         let created = ok(&server, "base_record_create", book("next")).await?;
 
         assert_eq!(created["key"], json!("BOOK-009"));
-        assert_eq!(role(&vault)?, DatabaseRole::Primary);
+        assert_eq!(role(&vault)?, BaseRole::Primary);
         assert_eq!(held(&vault)?.len(), 4);
     }
     Ok(())
@@ -253,11 +252,10 @@ async fn going_straight_to_sqlite_imports_notes_and_carries_every_series_past_it
 
     let server = server(&vault)?;
 
-    assert_eq!(role(&vault)?, DatabaseRole::Primary);
+    assert_eq!(role(&vault)?, BaseRole::Primary);
     assert_eq!(held(&vault)?.len(), 5);
-    let database = database(&vault)?;
     for (prefix, last) in [("BOOK", 12), ("ZINE", 20), ("MAP", 5), ("OTHER", 30)] {
-        assert_eq!(database.last_key(prefix)?, last, "{prefix}");
+        assert_eq!(last_key_of(&vault, prefix)?, last, "{prefix}");
     }
     let mut zine = book("next");
     zine["prefix"] = json!("ZINE");
@@ -282,28 +280,21 @@ async fn an_interrupted_promotion_leaves_the_notes_in_charge_and_finishes_later(
     // Stopped part of the way through copying: the database holds some of the notes and is still a copy.
     let vault = books(COPIED, 7)?;
     drop(server(&vault)?);
-    database(&vault)?.delete_paths(&[TWO.to_owned()])?;
+    database(&vault)?
+        .records_of(&base_id(&vault)?, &columns()?)?
+        .delete_paths(&[TWO.to_owned()])?;
     promote(&vault, "notes")?;
     let resumed = server(&vault)?;
     assert_promoted(&vault, &resumed).await?;
 
-    // Stopped after the sidecar stopped calling it a copy and before the database was made primary.
+    // Stopped after the base was registered and before the sidecar was stamped.
     let vault = books(COPIED, 7)?;
     drop(server(&vault)?);
+    let id = base_id(&vault)?;
     promote(&vault, "notes")?;
-    declare(&vault, "database_role: secondary\n", "")?;
+    declare(&vault, &format!("base_id: {}\n", id.as_ref()), "")?;
     let resumed = server(&vault)?;
-    assert_promoted(&vault, &resumed).await?;
-
-    // Stopped before the sidecar was stamped at all.
-    let vault = books(COPIED, 7)?;
-    drop(server(&vault)?);
-    let id = database_id(&vault)?;
-    promote(&vault, "notes")?;
-    declare(&vault, "database_role: secondary\n", "")?;
-    declare(&vault, &format!("database_id: {}\n", id.as_ref()), "")?;
-    let resumed = server(&vault)?;
-    assert_eq!(database_id(&vault)?, id);
+    assert_eq!(base_id(&vault)?, id);
     assert_promoted(&vault, &resumed).await
 }
 
@@ -315,9 +306,11 @@ async fn a_sidecar_that_cannot_be_written_stops_the_promotion_before_the_switch(
     let vault = books(COPIED, 7)?;
     drop(server(&vault)?);
     promote(&vault, "notes")?;
+    let id = base_id(&vault)?;
+    declare(&vault, &format!("base_id: {}\n", id.as_ref()), "")?;
     let folder = vault.path("memory");
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500))?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].index_md.enabled = false;
     config.vaults[0].oplog.enabled = false;
 
@@ -325,7 +318,7 @@ async fn a_sidecar_that_cannot_be_written_stops_the_promotion_before_the_switch(
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
     let stopped = started?;
 
-    assert_eq!(role(&vault)?, DatabaseRole::Secondary);
+    assert_eq!(vault.register()?[0].role, BaseRole::Copy);
     assert_records(&stopped).await?;
     assert_files_untouched(&vault)?;
     drop(stopped);
@@ -346,7 +339,7 @@ async fn two_servers_agree_on_which_store_holds_the_records() -> Result<(), BoxE
     let created = ok(&second, "base_record_create", book("next")).await?;
 
     assert_eq!(created["key"], json!("BOOK-009"));
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     assert_records(&first).await?;
     assert_records(&second).await
 }
@@ -357,22 +350,18 @@ async fn no_edit_of_a_sidecar_turns_a_primary_back_into_a_copy() -> Result<(), B
     drop(server(&vault)?);
     promote(&vault, "notes")?;
     drop(server(&vault)?);
-    let id = database_id(&vault)?;
+    let id = base_id(&vault)?;
     vault.put(ONE, "Edited into something else.\n")?;
 
-    declare(
-        &vault,
-        "primary: sqlite\nsecondary: notes",
-        "secondary: sqlite\ndatabase_role: secondary",
-    )?;
+    declare(&vault, "primary: sqlite\nsecondary: notes", "secondary: sqlite")?;
     let reverted = server(&vault)?;
 
     assert_eq!(
         refused(&reverted, "base_record_create", book("next")).await?,
         "records/primary-changed"
     );
-    let summary = database_summary(vault.state.path(), &id)?.ok_or("no database")?;
-    assert_eq!(summary.role, DatabaseRole::Primary);
+    assert_eq!(base_id(&vault)?, id);
+    assert_eq!(role(&vault)?, BaseRole::Primary);
     assert_eq!(held(&vault)?, [ONE, TWO]);
     Ok(())
 }
@@ -383,23 +372,15 @@ async fn a_lost_primary_is_not_built_again_from_its_notes() -> Result<(), BoxErr
     drop(server(&vault)?);
     promote(&vault, "notes")?;
     drop(server(&vault)?);
-    std::fs::remove_dir_all(vault.state.path().join("records"))?;
+    std::fs::remove_file(vault.database())?;
 
-    for (from, to, code) in [
-        ("secondary: notes", "secondary: notes", "records/database-missing"),
-        (
-            "primary: sqlite\nsecondary: notes",
-            "secondary: sqlite",
-            "records/primary-changed",
-        ),
-    ] {
-        if from != to {
-            declare(&vault, from, to)?;
-        }
-        let server = server(&vault)?;
-        assert_eq!(refused(&server, "base_record_create", book("next")).await?, code);
-        assert_eq!(vault.databases()?.len(), 0);
-    }
+    let server = server(&vault)?;
+
+    assert_eq!(
+        refused(&server, "base_record_create", book("next")).await?,
+        "records/database-missing"
+    );
+    assert!(!vault.database().exists());
     Ok(())
 }
 
@@ -413,7 +394,7 @@ async fn a_note_edited_between_the_stages_is_the_record_that_is_promoted() -> Re
 
     let server = server(&vault)?;
 
-    assert_eq!(role(&vault)?, DatabaseRole::Primary);
+    assert_eq!(role(&vault)?, BaseRole::Primary);
     assert_eq!(parts(&read(&server, ONE).await?)?, parts(&edited)?);
     assert_eq!(vault.file(ONE)?, edited);
     Ok(())

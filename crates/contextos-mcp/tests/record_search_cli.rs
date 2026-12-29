@@ -27,9 +27,10 @@ fn the_index_and_doctor_commands_take_in_records() -> Result<(), BoxError> {
     std::fs::write(
         &config,
         format!(
-            "[[vault]]\npath = {:?}\nstate_directory = {:?}\n[vault.git]\nenabled = false\n",
+            "[[vault]]\npath = {:?}\nstate_directory = {:?}\nsqlite_directory = {:?}\n[vault.git]\nenabled = false\n",
             vault.vault.path(),
-            vault.state.path()
+            vault.state.path(),
+            vault.sqlite.path()
         ),
     )?;
     let config = config.to_str().ok_or("non-UTF-8 config")?;

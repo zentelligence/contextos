@@ -90,7 +90,7 @@ To read a file in parts: read part 0, keep its `version`, pass it as `expected_v
 
 ### Records kept in SQLite
 
-A base whose sidecar declares `primary: sqlite` keeps its records in a database in the vault's state directory. Each record has the path it would have as a note, and the tools above work on that path; `base_record_create` keeps its name and schema. A record need not exist as a file, so plain file readers and Git may not see it. See [`record-storage.md`](record-storage.md) for the declaration, what each tool does with a record, the limits, and the `records/*` codes. The bullets below about reserving a key in the sidecar describe a base of notes: for a SQLite base the database counts the keys, and a refused record spends none.
+A base whose sidecar declares `primary: sqlite` keeps its records in `bases.sqlite`, outside the vault. Each record has the path it would have as a note, and the tools above work on that path; `base_record_create` keeps its name and schema. A record need not exist as a file, so plain file readers and Git may not see it. See [`record-storage.md`](record-storage.md) for a working example. The bullets below about reserving a key in the sidecar describe a base of notes: for a SQLite base the database counts the keys, and a refused record spends none.
 
 ### Keyed bases and id series
 
@@ -268,12 +268,12 @@ What this does not cover, so that it is not mistaken for a guarantee:
 
 ## Diagnostics and maintenance
 
-For a vault with SQLite bases, `doctor` also checks their record databases, and `doctor_resolve`, given the `.base` path of a base whose primary database is missing or damaged, rebuilds it from that base's notes. That loses data and needs the operator's approval: see [Doctor and rebuilding a lost database](record-storage.md#doctor-and-rebuilding-a-lost-database).
+For a vault with SQLite bases, `doctor` also checks `bases.sqlite`, and `doctor_resolve`, given the `.base` path of a base whose records are missing or damaged there, rebuilds them from that base's notes. That loses data and needs the operator's approval: see [Doctor and rebuilding a lost database](record-storage.md#doctor-and-rebuilding-a-lost-database).
 
 | Tool | Purpose |
 | --- | --- |
 | `doctor` | Report read-only health checks for the effective configuration; identical content to `contextos doctor`. Each check carries a stable `kind` and, unless global, its `vault_name`; an auto-fixable check names its stable repair code in `remediation`, and `remediation_tool` only when a callable MCP tool performs it. Each vault's `link_integrity` check ("Link integrity") passes with the number of links checked, or fails, never auto-fixably, with counts and the first ten broken links (see [`search.md`](search.md#link-integrity)). Each vault's `record_conformance` check ("Record conformance", which replaced `base_property`) reports, and never repairs, records whose fixed fields differ from their series template, `base` properties that do not name a base selecting the note (naming the one base that does), and sidecars whose template cannot be used, listing at most 10 of each without showing any value. When the configuration projects definitions to agent hosts, it also reports projection findings (see below). `path` limits the report to one vault plus the global check |
-| `doctor_resolve` | Resolve every currently auto-fixable doctor finding, or, given a `.base` path as `path`, rebuild that base's missing or damaged record database from its notes; each outcome carries its `kind` and, when a configured vault applies, its `vault_name` and the vault's `vault_path` |
+| `doctor_resolve` | Resolve every currently auto-fixable doctor finding, or, given a `.base` path as `path`, rebuild that base's missing or damaged records from its notes; each outcome carries its `kind` and, when a configured vault applies, its `vault_name` and the vault's `vault_path` |
 | `vault_info` | Report server, transport, effective vault configuration, and substrate health, without exposing secrets. `vaults` is in configuration order, which decides which vault's agent and skill definitions win, for host projection and for the plugin's lookups. Also reports `time_zone`: the IANA zone every time written into a vault is shown in, its source (`configured`, `system`, or `undetected`), its offset now, and, for a host zone with no IANA name, the POSIX `rules` it was built from |
 | `vault_index_rebuild` | Rebuild managed `index.md` files for every non-excluded folder in a subtree |
 | `vault_log_append` | Append one explicit manual entry to the shared daily operation log |

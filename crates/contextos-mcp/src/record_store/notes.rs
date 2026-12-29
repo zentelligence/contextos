@@ -16,7 +16,7 @@ use contextos_core::{
     VaultRootId,
 };
 use contextos_fs::NoteFile;
-use contextos_records::{Export, Exporting, SqliteRecords, StoredRecord};
+use contextos_records::{BaseRecords, Export, Exporting, StoredRecord};
 use sha2::{Digest, Sha256};
 
 use super::declaration::SqliteBase;
@@ -174,7 +174,7 @@ impl VaultRecords {
             let Ok(declared) = self.declared_bases(root) else {
                 continue;
             };
-            for (folder, base, _) in declared {
+            for (folder, base) in declared {
                 let (Some(folder), Ok(base)) = (folder, base) else {
                     continue;
                 };
@@ -284,7 +284,7 @@ impl VaultRecords {
     fn with_rows(
         &self,
         note: &NoteAt<'_>,
-        operation: impl FnOnce(&mut SqliteRecords) -> Result<(), contextos_records::RecordsError>,
+        operation: impl FnOnce(&mut BaseRecords<'_>) -> Result<(), contextos_records::RecordsError>,
         outcome: &mut NotesOutcome,
     ) {
         let done = self.with_database(note.root, note.base, |records| Ok(records.map_or(Ok(()), operation)?));
@@ -380,7 +380,7 @@ impl VaultRecords {
 
     /// Removes the note of a record that is gone.
     fn remove_note(&self, note: &NoteAt<'_>, row: Option<&Export>, outcome: &mut NotesOutcome) {
-        let forget = |records: &mut SqliteRecords| records.forget_export(note.relative);
+        let forget = |records: &mut BaseRecords<'_>| records.forget_export(note.relative);
         // A path another base has since taken for a record of its own is that base's to write.
         let taken = |path: &str| {
             let at = At { root: note.root, path };

@@ -1,12 +1,13 @@
 //! A temporary vault with a base that keeps its records in SQLite, and the MCP calls the record contract tests share.
 //!
-//! Every server built here keeps its state in a temporary directory outside the vault, so no test reaches the
-//! operator's home directory and the database can be looked at, removed, or left behind by a moved vault.
+//! Every server built here keeps its state and its database in temporary directories outside the vault, so no test
+//! reaches the operator's home directory and the database can be looked at, removed, or left behind by a moved vault.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
 use contextos_mcp::{Config, ContextOsServer};
+use contextos_records::{Access, BaseRole, VaultDatabase};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
@@ -30,6 +31,8 @@ pub const SQLITE: &str = "primary: sqlite\ntemplate: '[[templates/reading]]'\n";
 pub struct RecordVault {
     pub vault: tempfile::TempDir,
     pub state: tempfile::TempDir,
+    /// Holds the vault's one database, `bases.sqlite`.
+    pub sqlite: tempfile::TempDir,
 }
 
 impl RecordVault {
@@ -50,6 +53,7 @@ impl RecordVault {
         Ok(Self {
             vault: tempfile::Builder::new().prefix("vault").tempdir()?,
             state: tempfile::Builder::new().prefix("state").tempdir()?,
+            sqlite: tempfile::Builder::new().prefix("sqlite").tempdir()?,
         })
     }
 
@@ -69,29 +73,32 @@ impl RecordVault {
         Ok(std::fs::read_to_string(self.path(relative))?)
     }
 
-    /// The configuration of a server over `vault` keeping its state in `state`, with managed indexes and operation
-    /// logging on and Git off.
-    pub fn config(vault: &Path, state: &Path) -> Result<Config, BoxError> {
+    /// The configuration of a server over `vault` keeping its state in `state` and its database in `sqlite`, with
+    /// managed indexes and operation logging on and Git off.
+    pub fn config(vault: &Path, state: &Path, sqlite: &Path) -> Result<Config, BoxError> {
         let mut config = Config::try_from(vec![vault.to_path_buf()])?;
         config.vaults[0].state_directory = Some(state.to_path_buf());
+        config.vaults[0].sqlite_directory = Some(sqlite.to_path_buf());
         config.vaults[0].git.enabled = false;
         Ok(config)
     }
 
-    pub fn server(&self) -> Result<ContextOsServer, BoxError> {
-        Ok(ContextOsServer::try_from(Self::config(
-            self.vault.path(),
-            self.state.path(),
-        )?)?)
+    /// The configuration of a server over this vault and its two folders.
+    pub fn configured(&self) -> Result<Config, BoxError> {
+        Self::config(self.vault.path(), self.state.path(), self.sqlite.path())
     }
 
-    /// The database id the sidecar at `relative` holds.
-    pub fn database_id(&self, relative: &str) -> Result<String, BoxError> {
+    pub fn server(&self) -> Result<ContextOsServer, BoxError> {
+        Ok(ContextOsServer::try_from(self.configured()?)?)
+    }
+
+    /// The id the sidecar at `relative` holds.
+    pub fn base_id(&self, relative: &str) -> Result<String, BoxError> {
         self.file(relative)?
             .lines()
-            .find_map(|line| line.strip_prefix("database_id:"))
+            .find_map(|line| line.strip_prefix("base_id:"))
             .map(|id| id.trim().trim_matches(['\'', '"']).to_owned())
-            .ok_or_else(|| format!("no database_id in {relative}").into())
+            .ok_or_else(|| format!("no base_id in {relative}").into())
     }
 
     /// Renames a file or folder of the vault as anything outside the server would.
@@ -102,32 +109,37 @@ impl RecordVault {
         Ok(std::fs::rename(self.path(from), self.path(to))?)
     }
 
-    /// The record databases in the state directory.
-    pub fn databases(&self) -> Result<Vec<PathBuf>, BoxError> {
-        let folder = self.state.path().join("records");
-        if !folder.is_dir() {
+    /// Where the vault's database is, whether or not it is there.
+    pub fn database(&self) -> PathBuf {
+        contextos_records::database_file(self.sqlite.path())
+    }
+
+    /// Every base the database registers, as its path, id, role, and whether it holds records, in path order.
+    pub fn register(&self) -> Result<Vec<Registered>, BoxError> {
+        if !self.database().is_file() {
             return Ok(Vec::new());
         }
-        let mut found = std::fs::read_dir(folder)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()?;
-        // A marker says whose a database is; it is not one.
-        found.retain(|path| path.extension().is_none_or(|extension| extension != "primary"));
-        Ok(found)
-    }
-
-    /// Where the marker of the database with `id` is kept.
-    pub fn marker(&self, id: &str) -> PathBuf {
-        self.state.path().join("records").join(format!("{id}.primary"))
-    }
-
-    /// Every marker, as the database id it is named for and the base it holds, in id order.
-    pub fn markers(&self) -> Result<Vec<(String, String)>, BoxError> {
-        Ok(contextos_records::primaries(self.state.path())?
+        let database = VaultDatabase::open(self.sqlite.path(), Access::Look)?;
+        Ok(database
+            .bases()?
             .into_iter()
-            .map(|marker| (marker.id.as_ref().to_owned(), marker.owner.base))
+            .map(|summary| Registered {
+                path: summary.base.location.path,
+                id: summary.base.id.as_ref().to_owned(),
+                role: summary.base.role,
+                holds_records: summary.holds_records,
+            })
             .collect())
     }
+}
+
+/// One row of the register.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Registered {
+    pub path: String,
+    pub id: String,
+    pub role: BaseRole,
+    pub holds_records: bool,
 }
 
 /// The structured result of a call that must succeed, with no warnings.

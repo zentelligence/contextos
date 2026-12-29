@@ -28,8 +28,8 @@ pub use team::{
 };
 
 pub use path::{
-    PathError, PortableRelativePath, RESERVED_VAULT_NAMES, VaultChildInput, VaultPath, VaultPathInput, VaultRoot,
-    VaultRootId, VaultRootInput, VaultSet,
+    PathError, PortableRelativePath, RESERVED_VAULT_NAMES, SealedNames, VaultChildInput, VaultPath, VaultPathInput,
+    VaultRoot, VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,
 };
 pub use pipeline::{
     AppendMutation, AppendOutcome, AppliesMutations, Clock, ContentHash, ContentHashError, CreateDirectoryMutation,

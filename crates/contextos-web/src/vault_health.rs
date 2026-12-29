@@ -32,7 +32,7 @@ pub(crate) enum CheckKind {
     RecordDatabaseShared,
     RecordSidecarStranded,
     RecordDatabaseUnnamed,
-    RecordDatabaseAmbiguous,
+    RecordDatabaseLocation,
     RecordFolderChanged,
     RecordImportIncomplete,
     RecordDatabaseUnused,
@@ -67,7 +67,7 @@ impl From<&str> for CheckKind {
             "record_database_shared" => Self::RecordDatabaseShared,
             "record_sidecar_stranded" => Self::RecordSidecarStranded,
             "record_database_unnamed" => Self::RecordDatabaseUnnamed,
-            "record_database_ambiguous" => Self::RecordDatabaseAmbiguous,
+            "record_database_location" => Self::RecordDatabaseLocation,
             "record_folder_changed" => Self::RecordFolderChanged,
             "record_import_incomplete" => Self::RecordImportIncomplete,
             "record_database_unused" => Self::RecordDatabaseUnused,
@@ -103,7 +103,7 @@ impl CheckKind {
             Self::RecordDatabaseShared => "Base copied with its record database",
             Self::RecordSidecarStranded => "Sidecar without its base",
             Self::RecordDatabaseUnnamed => "Record database not named by its base",
-            Self::RecordDatabaseAmbiguous => "Two record databases for one base",
+            Self::RecordDatabaseLocation => "Record database kept in the wrong folder",
             Self::RecordFolderChanged => "Records outside their base's folder",
             Self::RecordImportIncomplete => "Notes not yet in the record database",
             Self::RecordDatabaseUnused => "Record database no base uses",
@@ -126,7 +126,7 @@ impl CheckKind {
             | Self::RecordDatabaseShared
             | Self::RecordSidecarStranded
             | Self::RecordDatabaseUnnamed
-            | Self::RecordDatabaseAmbiguous
+            | Self::RecordDatabaseLocation
             | Self::RecordFolderChanged
             | Self::RecordImportIncomplete
             | Self::RecordDatabaseUnused => CheckGroup::Content,

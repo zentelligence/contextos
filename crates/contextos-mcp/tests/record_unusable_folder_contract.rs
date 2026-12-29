@@ -91,7 +91,7 @@ async fn where_nothing_says_which_folder_is_held_folders_of_notes_stay() -> Resu
     vault.put(BASE, "filters: [\n")?;
     vault.put("attachments/a.txt", "x")?;
     vault.put("indexed/index.md", "x\n")?;
-    let database = vault.databases()?.pop().ok_or("no database")?;
+    let database = vault.database();
     Fault::Damaged.put(&database)?;
     let server = server(&vault)?;
 

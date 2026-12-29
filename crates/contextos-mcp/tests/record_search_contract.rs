@@ -42,7 +42,7 @@ impl Fixture {
     }
 
     fn server_excluding(&self, exclude: Vec<String>) -> Result<ContextOsServer, BoxError> {
-        let mut config = RecordVault::config(self.vault.vault.path(), self.vault.state.path())?;
+        let mut config = self.vault.configured()?;
         // A managed index names its folder's records, and is itself indexed only when next looked for.
         config.vaults[0].index_md.enabled = false;
         config.vaults[0].resources_list_include = vec!["memory/**".to_owned()];
@@ -115,10 +115,6 @@ impl Fixture {
             count("semantic", "documents")?,
             count("text", "stale_estimate")?,
         ])
-    }
-
-    fn database(&self) -> Result<std::path::PathBuf, BoxError> {
-        self.vault.databases()?.pop().ok_or_else(|| "no database".into())
     }
 }
 
@@ -361,7 +357,7 @@ fn an_unreadable_database_leaves_the_indexes_as_they_were() -> Result<(), BoxErr
     fixture.text(&server, "sandworm")?;
     fixture.backlinks(&server, DUNE)?;
     let before = fixture.counts(&server)?;
-    let database = fixture.database()?;
+    let database = fixture.vault.database();
     let kept = std::fs::read(&database)?;
 
     std::fs::write(&database, b"this is not a database, and never was one")?;

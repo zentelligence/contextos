@@ -31,13 +31,18 @@ async fn a_created_record_is_held_in_the_database_and_reads_as_its_note() -> Res
     assert_eq!(created["key"], json!("BOOK-001"));
     assert_eq!(created["path"], json!(FIRST));
     assert!(!vault.path(FIRST).exists(), "a record is not also a note");
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     let stamped = vault.file("memory/reading.md")?;
-    let id = vault.database_id("memory/reading.md")?;
-    assert_eq!(
-        vault.databases()?,
-        [vault.state.path().join("records").join(format!("{id}.sqlite"))],
-        "the database is named by the id its sidecar holds"
+    let id = vault.base_id("memory/reading.md")?;
+    assert!(vault.database().is_file());
+    let register = vault.register()?;
+    assert_eq!(register.len(), 1);
+    assert_eq!(register[0].id, id, "the row is the one the sidecar's id names");
+    assert_eq!(register[0].path, "memory/reading.base");
+    assert_eq!(register[0].role, contextos_records::BaseRole::Primary);
+    assert!(
+        !vault.state.path().join("bases.sqlite").exists(),
+        "the database is kept apart from the state"
     );
     assert!(
         stamped.contains("BOOK: 0"),
@@ -160,7 +165,7 @@ async fn records_are_updated_linked_moved_and_deleted_by_path() -> Result<(), Bo
         "templates/reading.md",
         &support::record_vault::TEMPLATE.replace("columns:\n", "columns:\n  related: {type: list}\n"),
     )?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.destructive_delete = true;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
     ok(&server, "base_record_create", book("next")).await?;
@@ -244,7 +249,7 @@ async fn a_record_its_columns_refuse_reserves_no_key_and_writes_nothing() -> Res
     }
 
     assert_eq!(vault.file("memory/reading.md")?, before);
-    assert_eq!(vault.databases()?.len(), 0, "a refused record creates nothing");
+    assert!(!vault.database().exists(), "a refused record creates nothing");
     assert!(!vault.path("memory/reading").exists());
     for content in ["no frontmatter\n", "---\nstate: next\n---\n"] {
         let code = refused(
@@ -364,9 +369,7 @@ async fn a_lost_database_is_refused_and_never_replaced() -> Result<(), BoxError>
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
     let before = vault.file("memory/reading.md")?;
-    for database in vault.databases()? {
-        std::fs::remove_file(database)?;
-    }
+    std::fs::remove_file(vault.database())?;
 
     for (server, other) in [(server, "memory/other.md"), (vault.server()?, "memory/another.md")] {
         for (tool, arguments) in [
@@ -392,26 +395,48 @@ async fn a_lost_database_is_refused_and_never_replaced() -> Result<(), BoxError>
         }
         ok(&server, "fs_write_file", json!({"path": other, "content": "Fine.\n"})).await?;
     }
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     assert_eq!(vault.file("memory/reading.md")?, before);
     assert!(!vault.path(FIRST).exists());
     Ok(())
 }
 
 #[tokio::test]
-async fn a_vault_that_moved_looks_for_its_database_and_does_not_start_an_empty_one() -> Result<(), BoxError> {
+async fn a_vault_moved_without_its_state_directory_keeps_its_records() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
     let elsewhere = tempfile::Builder::new().prefix("state").tempdir()?;
 
-    let moved = contextos_mcp::ContextOsServer::try_from(RecordVault::config(vault.vault.path(), elsewhere.path())?)?;
+    let moved = contextos_mcp::ContextOsServer::try_from(RecordVault::config(
+        vault.vault.path(),
+        elsewhere.path(),
+        vault.sqlite.path(),
+    )?)?;
+
+    let created = ok(&moved, "base_record_create", book("next")).await?;
+    assert_eq!(created["key"], json!("BOOK-002"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_vault_looking_in_another_database_folder_does_not_start_an_empty_database() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    let server = vault.server()?;
+    ok(&server, "base_record_create", book("next")).await?;
+    let elsewhere = tempfile::Builder::new().prefix("sqlite").tempdir()?;
+
+    let moved = contextos_mcp::ContextOsServer::try_from(RecordVault::config(
+        vault.vault.path(),
+        vault.state.path(),
+        elsewhere.path(),
+    )?)?;
 
     assert_eq!(
         refused(&moved, "base_record_create", book("next")).await?,
         "records/database-missing"
     );
-    assert!(!elsewhere.path().join("records").exists());
+    assert_eq!(std::fs::read_dir(elsewhere.path())?.count(), 0);
     Ok(())
 }
 
@@ -438,7 +463,7 @@ async fn a_base_with_a_note_that_cannot_be_held_is_not_given_a_database() -> Res
     }
     ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
 
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     assert_eq!(vault.file(FIRST)?, unfit);
     assert!(!vault.path("memory/reading/new.md").exists());
     Ok(())
@@ -475,7 +500,7 @@ async fn a_base_declared_after_the_server_started_is_noticed() -> Result<(), Box
     ok(&server, "base_record_create", book("next")).await?;
 
     assert!(!vault.path(FIRST).exists());
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     Ok(())
 }
 
@@ -496,14 +521,14 @@ async fn a_sidecar_edited_outside_the_server_is_noticed_at_the_next_write() -> R
     ok(&server, "base_record_create", book("next")).await?;
 
     assert!(!vault.path(FIRST).exists());
-    assert_eq!(vault.databases()?.len(), 1);
+    assert_eq!(vault.register()?.len(), 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn record_writes_are_logged_and_versioned_without_warnings() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     config.vaults[0].git.destructive_delete = true;
     config.vaults[0].search.text = true;
@@ -591,9 +616,7 @@ async fn a_file_cannot_take_the_place_of_a_record_folder_or_lie_inside_a_record(
         ok(&server, "fs_write_file", json!({"path": path, "content": "x"})).await?;
     }
     // A base whose database cannot be read is left out, and costs other files nothing.
-    for database in vault.databases()? {
-        std::fs::remove_file(database)?;
-    }
+    std::fs::remove_file(vault.database())?;
     ok(
         &server,
         "fs_write_file",

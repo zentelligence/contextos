@@ -28,24 +28,15 @@ pub async fn noted() -> Result<RecordVault, BoxError> {
     books(NOTES).await
 }
 
-/// The one database of the vault.
-pub fn database_path(vault: &RecordVault) -> Result<PathBuf, BoxError> {
-    Ok(vault
-        .state
-        .path()
-        .join("records")
-        .join(format!("{}.sqlite", vault.database_id("memory/reading.md")?)))
-}
-
 pub fn lose(vault: &RecordVault) -> Result<(), BoxError> {
-    Ok(std::fs::remove_file(database_path(vault)?)?)
+    Ok(std::fs::remove_file(vault.database())?)
 }
 
 pub const GARBAGE: &[u8] =
     b"this is not a database, and it is long enough that no header of one can be read from it at all";
 
 pub fn damage(vault: &RecordVault) -> Result<(), BoxError> {
-    Ok(std::fs::write(database_path(vault)?, GARBAGE)?)
+    Ok(std::fs::write(vault.database(), GARBAGE)?)
 }
 
 /// Every file below `root` with its bytes, but for lock files.
@@ -65,17 +56,9 @@ pub fn files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, BoxError> {
     Ok(found)
 }
 
-/// The files of the record databases and of any rebuild of one; the rest of the state is search's and changes as a
-/// server runs.
+/// The database and everything kept beside it.
 pub fn record_state(vault: &RecordVault) -> Result<BTreeMap<PathBuf, Vec<u8>>, BoxError> {
-    let mut found = BTreeMap::new();
-    for folder in ["records", "rebuild"] {
-        let folder = vault.state.path().join(folder);
-        if folder.is_dir() {
-            found.extend(files(&folder)?);
-        }
-    }
-    Ok(found)
+    files(vault.sqlite.path())
 }
 
 pub async fn structured(server: &ContextOsServer, name: &'static str, arguments: Value) -> Result<Value, BoxError> {

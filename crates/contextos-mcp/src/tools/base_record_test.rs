@@ -259,7 +259,10 @@ impl Vault {
         let records = VaultRecords::from(crate::record_store::VaultRecordsConfig {
             roots: self.roots.clone(),
             files: self.filesystem.clone(),
-            state_directories: vec![self.path(".contextos")],
+            directories: vec![crate::record_store::VaultDirectories {
+                state: self.path(".contextos"),
+                sqlite: None,
+            }],
             clock: crate::server::VaultClock::from(contextos_core::LocalClockInput {
                 clock: crate::server_clock::ServerClock::default(),
                 zone: contextos_core::OperatorTimeZone::from(None::<contextos_core::ConfiguredTimeZone>),

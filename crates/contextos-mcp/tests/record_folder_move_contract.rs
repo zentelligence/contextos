@@ -1,8 +1,7 @@
-//! A folder of several bases moved by a tool takes every database's owner and marker with it, or none of them.
+//! A folder of several bases moved by a tool has the register record where every one of them now is, or none of them.
 
 mod support;
 
-use contextos_records::{DatabaseId, database_summary};
 use serde_json::json;
 use support::record_vault::{BoxError, RecordVault, SQLITE, TEMPLATE, call, ok, sidecar};
 
@@ -27,40 +26,33 @@ async fn shelf() -> Result<(RecordVault, Vec<String>), BoxError> {
         let request =
             json!({"path": format!("bases/{name}.base"), "frontmatter": {"state": "a"}, "content": "Body.\n"});
         ok(&server, "base_record_create", request).await?;
-        ids.push(vault.database_id(&format!("bases/{name}.md"))?);
+        ids.push(vault.base_id(&format!("bases/{name}.md"))?);
     }
-    // A base that has nothing to do with the move, whose database is gone.
-    vault.put("other/lost.base", "filters: file.inFolder(\"data/lost\")\n")?;
-    vault.put(
-        "other/lost.md",
-        &sidecar(0, SQLITE).replace("reading.base|reading", "lost.base|lost"),
-    )?;
-    let request = json!({"path": "other/lost.base", "frontmatter": {"state": "a"}, "content": "Body.\n"});
-    ok(&server, "base_record_create", request).await?;
-    std::fs::remove_file(
-        vault
-            .state
-            .path()
-            .join(format!("records/{}.sqlite", vault.database_id("other/lost.md")?)),
-    )?;
     Ok((vault, ids))
 }
 
-/// Every database's owner and marker name its base in `folder`, where its files are.
+/// The register records every base in `folder`, where its files are.
 fn assert_all_in(vault: &RecordVault, ids: &[String], folder: &str) -> Result<(), BoxError> {
-    let markers = vault.markers()?;
-    for (name, id) in BASES.iter().zip(ids) {
-        let base = format!("{folder}/{name}.base");
-        assert!(vault.path(&base).is_file(), "{base}");
-        assert!(markers.contains(&(id.clone(), base.clone())), "{base}: {markers:?}");
-        let summary = database_summary(vault.state.path(), &DatabaseId::try_from(id.as_str())?)?;
-        assert_eq!(summary.map(|summary| summary.owner.base), Some(base));
+    let register = vault.register()?;
+    let rows: Vec<(&str, &str)> = register
+        .iter()
+        .map(|row| (row.path.as_str(), row.id.as_str()))
+        .collect();
+    let expected: Vec<String> = BASES.iter().map(|name| format!("{folder}/{name}.base")).collect();
+    for base in &expected {
+        assert!(vault.path(base).is_file(), "{base}");
     }
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(String::as_str)
+        .zip(ids.iter().map(String::as_str))
+        .collect();
+    assert_eq!(rows, expected);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_folder_of_bases_takes_every_database_with_it() -> Result<(), BoxError> {
+async fn a_folder_of_bases_takes_every_row_with_it() -> Result<(), BoxError> {
     let (vault, ids) = shelf().await?;
 
     ok(
@@ -74,12 +66,14 @@ async fn a_folder_of_bases_takes_every_database_with_it() -> Result<(), BoxError
 }
 
 #[tokio::test]
-async fn a_folder_move_that_one_base_cannot_follow_leaves_every_database_where_it_was() -> Result<(), BoxError> {
-    for blocked in 0..BASES.len() {
+async fn a_folder_move_the_register_cannot_record_leaves_every_base_where_it_was() -> Result<(), BoxError> {
+    for blocked in BASES {
         let (vault, ids) = shelf().await?;
-        // The marker is written beside itself first, so a folder of that name stops it being replaced.
-        let marker = vault.marker(&ids[blocked]);
-        std::fs::create_dir(marker.with_extension("primary.new"))?;
+        // The database refuses to record this one base's new path, after the files have moved.
+        rusqlite::Connection::open(vault.database())?.execute_batch(&format!(
+            "CREATE TRIGGER held BEFORE UPDATE OF path ON bases WHEN NEW.path = 'definitions/{blocked}.base' \
+             BEGIN SELECT RAISE(ABORT, 'held'); END"
+        ))?;
 
         let moving = json!({"source": "bases", "destination": "definitions"});
         let result = call(&vault.server()?, "fs_move_file", moving).await?;

@@ -95,7 +95,7 @@ async fn a_note_that_could_not_be_written_is_a_warning_and_is_written_after_a_re
 
     let vault = notes_vault()?;
     // A managed index could not be written there either, and is not what this is about.
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].index_md.enabled = false;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
     let path = "memory/reading/shelf/dune.md";
@@ -238,7 +238,7 @@ async fn a_link_at_a_note_path_is_not_followed() -> Result<(), BoxError> {
 #[tokio::test]
 async fn a_record_with_a_note_is_found_once_by_search_and_views() -> Result<(), BoxError> {
     let vault = notes_vault()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].search.text = true;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
     let mut sandworm = book("next");
@@ -289,7 +289,7 @@ fn committed(vault: &RecordVault, path: &str) -> Result<Option<String>, BoxError
 #[tokio::test]
 async fn a_generated_note_is_committed_with_each_change_to_its_record() -> Result<(), BoxError> {
     let vault = notes_vault()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     config.vaults[0].git.destructive_delete = true;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
@@ -319,7 +319,7 @@ async fn a_generated_note_is_committed_with_each_change_to_its_record() -> Resul
 #[tokio::test]
 async fn notes_written_while_healing_are_committed() -> Result<(), BoxError> {
     let vault = RecordVault::declared(WITHOUT_NOTES)?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     config.vaults[0].git.destructive_delete = true;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
@@ -349,7 +349,7 @@ async fn a_server_starting_while_the_vault_is_being_written_does_not_wait_and_le
         std::time::Duration::ZERO,
     )?;
     // An unmanaged vault, so that nothing else done as a server starts waits for the lock.
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].managed = false;
     let second = contextos_mcp::ContextOsServer::try_from(config)?;
     // A read needs no lock either.
@@ -368,7 +368,7 @@ async fn a_note_that_could_not_be_removed_is_removed_when_a_server_starts() -> R
     use std::os::unix::fs::PermissionsExt;
 
     let vault = notes_vault()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].index_md.enabled = false;
     config.vaults[0].git.destructive_delete = true;
     let first = contextos_mcp::ContextOsServer::try_from(config)?;

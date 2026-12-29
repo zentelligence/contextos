@@ -19,7 +19,7 @@ use contextos_search::{RecordSource, VaultSearchService};
 use crate::commit_schedule::{TokioScheduler, VersionCollection};
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
-use crate::record_store::{DerivedReads, NoteRouter, VaultRecords, VaultRecordsConfig};
+use crate::record_store::{DerivedReads, NoteRouter, VaultDirectories, VaultRecords, VaultRecordsConfig};
 use crate::server::{
     IndexCollection, MAX_INDEXED_FILES, ManagedGit, ManagedIndexService, ManagedOperationLog, OperationLogCollection,
     Purpose, RoutedMutationService, SearchCollection, SearchUnavailable, SubstrateRouter, VaultClock,
@@ -67,13 +67,13 @@ pub(crate) struct RecordFilesystems {
 pub(crate) fn with_records(
     plain: Filesystem,
     roots: &VaultSet,
-    state_directories: &[PathBuf],
+    directories: &[VaultDirectories],
     clock: &VaultClock,
 ) -> RecordFilesystems {
     let records = Arc::new(VaultRecords::from(VaultRecordsConfig {
         roots: roots.clone(),
         files: plain.clone(),
-        state_directories: state_directories.to_vec(),
+        directories: directories.to_vec(),
         clock: clock.clone(),
     }));
     RecordFilesystems {
@@ -103,16 +103,12 @@ pub(crate) fn record_reader(config: &Config, roots: &VaultSet) -> Result<RecordS
         zone: OperatorTimeZone::try_from(&config.server)?,
     });
     // A vault whose state directory cannot be found is reported and left out by the caller, so it is never asked.
-    let state_directories: Vec<PathBuf> = config
-        .vaults
-        .iter()
-        .zip(roots.iter())
-        .map(|(vault, root)| {
-            crate::state_dir::resolve_state_directory(vault.state_directory.as_deref(), root.path()).unwrap_or_default()
-        })
+    let directories: Vec<VaultDirectories> = crate::state_dir::vault_directories(&config.vaults, roots.iter())
+        .into_iter()
+        .map(Result::unwrap_or_default)
         .collect();
     let filesystem = filesystem(config, roots)?;
-    let records = with_records(filesystem, roots, &state_directories, &clock).records;
+    let records = with_records(filesystem, roots, &directories, &clock).records;
     Ok(record_source(&records, roots))
 }
 
@@ -370,13 +366,10 @@ pub(crate) fn projections(
     })
 }
 
-/// Each vault's derived-state directory.
-pub(crate) fn state_directories(config: &Config, roots: &VaultSet) -> Result<Vec<PathBuf>, ServerBuildError> {
-    Ok(config
-        .vaults
-        .iter()
-        .zip(roots.iter())
-        .map(|(vault, root)| crate::state_dir::resolve_state_directory(vault.state_directory.as_deref(), root.path()))
+/// Where each vault keeps its derived state and its database.
+pub(crate) fn directories(config: &Config, roots: &VaultSet) -> Result<Vec<VaultDirectories>, ServerBuildError> {
+    Ok(crate::state_dir::vault_directories(&config.vaults, roots.iter())
+        .into_iter()
         .collect::<Result<Vec<_>, _>>()?)
 }
 

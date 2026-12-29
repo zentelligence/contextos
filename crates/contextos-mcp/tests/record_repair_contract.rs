@@ -1,5 +1,5 @@
-//! A refusal that names which database is a base's own says exactly what to write in the sidecar, and writing that
-//! with a tool has the base served again. No other write of a `database_id` is accepted.
+//! A refusal that names which id is a base's own says exactly what to write in the sidecar, and writing that
+//! with a tool has the base served again. No other write of a `base_id` is accepted.
 
 mod support;
 
@@ -22,21 +22,15 @@ async fn refusal(server: &ContextOsServer, name: &'static str, arguments: Value)
     Ok((text(&body, "code").to_owned(), text(&body, "remediation").to_owned()))
 }
 
-/// Follows the remedy of a base refused as unnamed, which must say each part of what is then written.
-async fn apply(vault: &RecordVault, sidecar: &str, id: &str) -> Result<ContextOsServer, BoxError> {
+/// Follows the remedy of a base refused with `code`, which must say the id to write and where.
+async fn apply(vault: &RecordVault, sidecar: &str, id: &str, code: &str) -> Result<ContextOsServer, BoxError> {
     let server = server(vault)?;
-    let (code, remediation) = refusal(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
-    assert_eq!(code, "records/database-unnamed", "{remediation}");
-    for part in [
-        sidecar,
-        &format!("database_id: {id}"),
-        "primary: sqlite",
-        "template",
-        "remove database_role",
-    ] {
+    let (found, remediation) = refusal(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
+    assert_eq!(found, code, "{remediation}");
+    for part in [sidecar, &format!("base_id: {id}")] {
         assert!(remediation.contains(part), "{part}: {remediation}");
     }
-    let patch = json!({"database_id": id, "primary": "sqlite", "database_role": null});
+    let patch = json!({"base_id": id, "primary": "sqlite"});
     ok(&server, "frontmatter_update", json!({"path": sidecar, "patch": patch})).await?;
     Ok(server)
 }
@@ -58,28 +52,28 @@ async fn games(vault: &RecordVault) -> Result<String, BoxError> {
     let mut request = book("next");
     request["path"] = json!("memory/games.base");
     ok(&server(vault)?, "base_record_create", request).await?;
-    vault.database_id("memory/games.md")
+    vault.base_id("memory/games.md")
 }
 
 #[tokio::test]
-async fn an_id_that_has_no_database_is_put_right_by_a_tool() -> Result<(), BoxError> {
+async fn an_id_that_has_no_row_is_put_right_by_a_tool() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
+    let id = vault.base_id(SIDECAR)?;
     redeclare(&vault, &id, OTHER)?;
 
-    let server = apply(&vault, SIDECAR, &id).await?;
+    let server = apply(&vault, SIDECAR, &id, "records/base-missing").await?;
 
     assert_served(&server, BASE).await
 }
 
 #[tokio::test]
-async fn the_id_of_another_bases_database_is_put_right_by_a_tool() -> Result<(), BoxError> {
+async fn the_id_of_another_base_is_put_right_by_a_tool() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
+    let id = vault.base_id(SIDECAR)?;
     let other = games(&vault).await?;
     redeclare(&vault, &id, &other)?;
 
-    let server = apply(&vault, SIDECAR, &id).await?;
+    let server = apply(&vault, SIDECAR, &id, "records/base-copied").await?;
 
     assert_served(&server, BASE).await?;
     ok(
@@ -94,29 +88,18 @@ async fn the_id_of_another_bases_database_is_put_right_by_a_tool() -> Result<(),
 #[tokio::test]
 async fn a_base_renamed_by_hand_that_lost_its_id_is_given_it_back_by_a_tool() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
+    let id = vault.base_id(SIDECAR)?;
     vault.rename(BASE, "memory/books.base")?;
     vault.rename(SIDECAR, "memory/books.md")?;
-    strip(&vault, "memory/books.md", "database_id")?;
+    strip(&vault, "memory/books.md", "base_id")?;
 
-    let server = apply(&vault, "memory/books.md", &id).await?;
+    let server = apply(&vault, "memory/books.md", &id, "records/base-unnamed").await?;
 
     assert_served(&server, "memory/books.base").await
 }
 
 #[tokio::test]
-async fn a_primary_marked_as_a_copy_is_unmarked_by_a_tool() -> Result<(), BoxError> {
-    let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
-    redeclare(&vault, "database_id:", "database_role: secondary\ndatabase_id:")?;
-
-    let server = apply(&vault, SIDECAR, &id).await?;
-
-    assert_served(&server, BASE).await
-}
-
-#[tokio::test]
-async fn a_base_cannot_be_given_a_database_in_place_of_the_one_that_may_be_its_own() -> Result<(), BoxError> {
+async fn a_base_cannot_be_given_an_id_in_place_of_the_one_that_is_its_own() -> Result<(), BoxError> {
     for (renamed, emptied) in [(false, false), (true, false), (true, true)] {
         let vault = books(WITHOUT_NOTES).await?;
         if emptied {
@@ -126,7 +109,7 @@ async fn a_base_cannot_be_given_a_database_in_place_of_the_one_that_may_be_its_o
             }
         }
         let other = games(&vault).await?;
-        let id = vault.database_id(SIDECAR)?;
+        let id = vault.base_id(SIDECAR)?;
         let sidecar = if renamed {
             vault.rename(BASE, "memory/books.base")?;
             vault.rename(SIDECAR, "memory/books.md")?;
@@ -137,17 +120,17 @@ async fn a_base_cannot_be_given_a_database_in_place_of_the_one_that_may_be_its_o
         let held = vault.file(sidecar)?;
         let server = server(&vault)?;
 
-        // Another base's database, and one that is not there.
+        // Another base's id, and one that is not registered.
         for wrong in [other.as_str(), OTHER] {
-            let request = json!({"path": sidecar, "patch": {"database_id": wrong}});
+            let request = json!({"path": sidecar, "patch": {"base_id": wrong}});
             assert_eq!(
                 refused(&server, "frontmatter_update", request).await?,
-                "records/database-primary",
+                "records/base-id-changed",
                 "{renamed} {emptied} {wrong}"
             );
             assert_eq!(vault.file(sidecar)?, held);
         }
-        assert_eq!(vault.database_id(sidecar)?, id);
+        assert_eq!(vault.base_id(sidecar)?, id);
     }
     Ok(())
 }
@@ -155,37 +138,14 @@ async fn a_base_cannot_be_given_a_database_in_place_of_the_one_that_may_be_its_o
 #[tokio::test]
 async fn the_refusal_of_a_parting_write_names_the_id_to_leave() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
+    let id = vault.base_id(SIDECAR)?;
     let server = server(&vault)?;
 
-    let request = json!({"path": SIDECAR, "patch": {"database_id": OTHER}});
+    let request = json!({"path": SIDECAR, "patch": {"base_id": OTHER}});
     let (code, remediation) = refusal(&server, "frontmatter_update", request).await?;
 
-    assert_eq!(code, "records/database-primary");
-    assert!(remediation.contains(&format!("database_id: {id}")), "{remediation}");
-    assert!(remediation.contains("database_role"), "{remediation}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_refusal_of_an_unguarded_write_names_the_database() -> Result<(), BoxError> {
-    let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
-    std::fs::remove_file(vault.state.path().join(format!("records/{id}.sqlite")))?;
-    let server = server(&vault)?;
-
-    let request = json!({"path": SIDECAR, "patch": {"database_id": null}});
-    let (code, remediation) = refusal(&server, "frontmatter_update", request).await?;
-
-    assert_eq!(code, "records/database-missing");
-    for part in [
-        format!("records/{id}.sqlite"),
-        format!("records/{id}.primary"),
-        "database_id".to_owned(),
-        SIDECAR.to_owned(),
-    ] {
-        assert!(remediation.contains(&part), "{part}: {remediation}");
-    }
+    assert_eq!(code, "records/base-id-changed");
+    assert!(remediation.contains(&format!("base_id: {id}")), "{remediation}");
     Ok(())
 }
 
@@ -193,15 +153,15 @@ async fn the_refusal_of_an_unguarded_write_names_the_database() -> Result<(), Bo
 #[tokio::test]
 async fn the_right_id_is_not_taken_by_a_sidecar_that_stops_declaring_sqlite() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
+    let id = vault.base_id(SIDECAR)?;
     redeclare(&vault, &id, OTHER)?;
     let server = server(&vault)?;
     let before = vault.file(SIDECAR)?;
 
-    let patch = json!({"database_id": id, "primary": null, "secondary": null});
+    let patch = json!({"base_id": id, "primary": null, "secondary": null});
     let (code, _) = refusal(&server, "frontmatter_update", json!({"path": SIDECAR, "patch": patch})).await?;
 
-    assert_eq!(code, "records/database-missing");
+    assert_eq!(code, "records/base-id-changed");
     assert_eq!(vault.file(SIDECAR)?, before);
     Ok(())
 }

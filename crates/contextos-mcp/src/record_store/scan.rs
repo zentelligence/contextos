@@ -168,15 +168,9 @@ impl VaultRecords {
         base: &SqliteBase,
         visit: &mut dyn FnMut(Found) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>, RecordIssue> {
-        let (vault, mut catalogue) = self.catalogue(root)?;
-        catalogue.refresh(vault, Concern::Every);
+        let (vault, catalogue) = self.refreshed(root, Concern::Every)?;
         Ok(walk(&catalogue, vault.root.path(), Place::from(base), visit))
     }
-}
-
-/// Whether the base's folder holds anything that would have to be one of its records, as the bases are known.
-pub(super) fn holds_notes(catalogue: &Catalogue, root: &Path, place: Place<'_>) -> bool {
-    walk(catalogue, root, place, &mut |_| ControlFlow::Break(())).is_break()
 }
 
 /// Walks the base's folder below `root`, which holds no link the walk follows.

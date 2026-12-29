@@ -1,0 +1,174 @@
+use serde_json::json;
+
+use super::*;
+use crate::test_support::{
+    READINGS, Readings, T0, TestResult, base_id, code, columns, location, path_of, reading, register,
+};
+
+#[test]
+fn a_base_is_found_by_its_id_and_by_its_path_and_listed_with_what_it_holds() -> TestResult {
+    let mut readings = Readings::new()?;
+    let declared = columns(&json!({"state": {"type": "text"}}))?;
+    let books = register(&mut readings.database, "books.base", &declared, BaseRole::Copy)?;
+    let empty = BaseSummary {
+        base: RegisteredBase {
+            id: books.clone(),
+            location: location("books.base"),
+            role: BaseRole::Copy,
+            revision: 0,
+        },
+        holds_records: false,
+        counted_keys: false,
+    };
+    assert_eq!(readings.database.base_with_id(&books)?, Some(empty.clone()));
+    assert_eq!(readings.database.base_at("books.base")?, Some(empty.clone()));
+    assert_eq!(readings.database.base_at("Books.base")?, None);
+    assert_eq!(readings.database.base_with_id(&base_id("none.base"))?, None);
+
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+
+    let listed = readings.database.bases()?;
+    let told: Vec<_> = listed
+        .iter()
+        .map(|summary| {
+            (
+                summary.base.location.path.as_str(),
+                summary.base.role,
+                summary.holds_records,
+                summary.counted_keys,
+            )
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("books.base", BaseRole::Copy, false, false),
+            (READINGS, BaseRole::Primary, true, true)
+        ]
+    );
+
+    // A base whose records are all gone still has its counted keys to lose.
+    readings.records()?.delete_paths(&[path_of("R-001")])?;
+    let left = readings.database.base_at(READINGS)?.ok_or("not registered")?;
+    assert_eq!((left.holds_records, left.counted_keys), (false, true));
+    Ok(())
+}
+
+#[test]
+fn an_id_and_a_path_are_each_registered_once_and_a_refusal_leaves_no_table() -> TestResult {
+    let mut readings = Readings::new()?;
+    let declared = readings.columns.clone();
+    for (id, path) in [(readings.id.clone(), "other.base"), (base_id("other.base"), READINGS)] {
+        let refused = readings.database.register(NewBase {
+            id: &id,
+            location: &location(path),
+            role: BaseRole::Primary,
+            columns: &declared,
+        });
+        assert_eq!(code(refused), Some("records/base-registered"), "{path}");
+    }
+    let tables: i64 = readings.database.connection.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name LIKE 'records%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(tables, 1);
+    Ok(())
+}
+
+#[test]
+fn a_renamed_base_keeps_its_records_under_its_new_path_and_folder() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    let moved = BaseLocation {
+        path: "moved.base".to_owned(),
+        folder: "moved".to_owned(),
+        includes_subfolders: false,
+    };
+
+    readings.database.relocate(&readings.id, &moved)?;
+
+    let found = readings.database.base_at("moved.base")?.ok_or("not found")?;
+    assert_eq!((&found.base.id, &found.base.location), (&readings.id, &moved));
+    assert_eq!(readings.database.base_at(READINGS)?, None);
+    assert_eq!(
+        readings.records()?.get(&path_of("R-001"))?.record,
+        reading("R-001", "next")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_base_is_not_moved_onto_another_and_an_unknown_one_is_not_moved() -> TestResult {
+    let mut readings = Readings::new()?;
+    let declared = readings.columns.clone();
+    register(&mut readings.database, "books.base", &declared, BaseRole::Primary)?;
+
+    let onto = readings.database.relocate(&readings.id, &location("books.base"));
+    let unknown = readings.database.relocate(&base_id("none.base"), &location("x.base"));
+
+    assert_eq!(code(onto), Some("records/base-registered"));
+    assert_eq!(code(unknown), Some("records/base-missing"));
+    assert!(readings.database.base_at(READINGS)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn relocating_a_base_where_it_already_is_writes_nothing() -> TestResult {
+    let mut readings = Readings::new()?;
+    let watcher = readings.again()?;
+    let before = watcher.data_version()?;
+
+    readings.database.relocate(&readings.id, &location(READINGS))?;
+
+    assert_eq!(watcher.data_version()?, before);
+    Ok(())
+}
+
+#[test]
+fn a_change_made_through_another_connection_is_noticed_and_ones_own_is_not() -> TestResult {
+    let mut readings = Readings::new()?;
+    let watcher = readings.again()?;
+    let own = readings.database.data_version()?;
+    let before = watcher.data_version()?;
+
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+
+    assert_ne!(watcher.data_version()?, before);
+    assert_eq!(readings.database.data_version()?, own);
+    Ok(())
+}
+
+#[test]
+fn an_unregistered_id_has_no_records_and_no_paths() -> TestResult {
+    let mut readings = Readings::new()?;
+    let unknown = base_id("none.base");
+    let declared = readings.columns.clone();
+
+    assert_eq!(
+        code(readings.database.records_of(&unknown, &declared)),
+        Some("records/base-missing")
+    );
+    assert_eq!(
+        code(readings.database.record_paths(&unknown)),
+        Some("records/base-missing")
+    );
+    assert_eq!(
+        code(readings.database.reset_copy(&unknown, &declared)),
+        Some("records/base-missing")
+    );
+    Ok(())
+}
+
+#[test]
+fn the_paths_of_a_base_are_told_whatever_its_columns_are() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-002", "next"), T0)?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+
+    assert_eq!(
+        readings.database.record_paths(&readings.id)?,
+        [path_of("R-001"), path_of("R-002")]
+    );
+    Ok(())
+}

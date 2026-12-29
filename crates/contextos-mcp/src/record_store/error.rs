@@ -70,7 +70,9 @@ pub(crate) enum RecordIssue {
     FolderShared { base: String, other: String },
     #[error("{base} declares primary: sqlite, but its records are still its notes: {unfit}")]
     ImportIncomplete { base: String, unfit: Unfit },
-    #[error("{base} has had a record database, but its sidecar no longer declares sqlite as its primary store")]
+    #[error(
+        "the records of {base} are kept in the vault's database, but its sidecar no longer declares sqlite as its primary store"
+    )]
     PrimaryChanged { base: String },
     #[error("a record of {base} cannot be placed at {path}, which is not among its records' paths")]
     OutsideScope { base: String, path: String },
@@ -80,72 +82,60 @@ pub(crate) enum RecordIssue {
     Unrepresentable { path: String },
     #[error("{base} could not be marked in its sidecar as having a record database")]
     Stamp { base: String },
-    #[error("the sidecar of {base} holds a database_id that is not one")]
-    InvalidDatabaseId { base: String },
-    #[error("{base} is a copy: another base holds the record database its sidecar names")]
-    DatabaseShared { base: String },
-    #[error("more than one record database names {base} as its owner, and its sidecar names none")]
-    DatabaseAmbiguous { base: String },
-    #[error("{sidecar} names a record database but has no .base file of its name beside it")]
-    SidecarStranded { sidecar: String },
-    #[error("a record database holds the records of {base}, but its sidecar is gone or no longer declares sqlite")]
-    DatabaseUnnamed { base: String, database: String },
-    /// A base over the folder of one that has gone, whose records a database is marked as holding.
-    #[error(
-        "{base} has the records folder of {gone}, which is no longer in the vault: the marker records/{database}.primary in the state directory says records/{database}.sqlite holds the records of {gone}"
-    )]
-    Orphaned {
+    #[error("the sidecar of {base} holds a base_id that is not one")]
+    InvalidBaseId { base: String },
+    #[error("{base} is a copy: the base_id its sidecar holds is that of {}", other_than(.original))]
+    BaseCopied {
         base: String,
-        gone: String,
-        database: String,
-        code: &'static str,
-        /// Whether the database can be read.
-        readable: bool,
+        original: String,
+        /// The id registered at this base's own path, when that is another than the one it holds.
+        own: Option<String>,
+    },
+    /// The database is there and has no row for the id the sidecar holds.
+    #[error("the vault's record database has no base with the id the sidecar of {base} holds")]
+    BaseMissing {
+        base: String,
+        /// The id registered at this base's path, when one is.
+        registered: Option<String>,
+    },
+    #[error("{sidecar} holds a base_id but has no .base file of its name beside it")]
+    SidecarStranded { sidecar: String },
+    #[error(
+        "{base} holds no base_id, and the vault's database holds records or keys for {}, which is no longer in the vault and had the same records folder",
+        .gone.join(" and ")
+    )]
+    BaseUnnamed {
+        base: String,
+        ids: Vec<String>,
+        gone: Vec<String>,
     },
     #[error("the filters of {base} no longer name a folder that holds all its records, which are in {folder}")]
     FolderChanged { base: String, folder: String },
     #[error("{path} cannot be moved there without parting a base of records from its sidecar or its records")]
     BaseMoveUnsupported { path: String },
-    #[error("{base} has a record database that its sidecar does not name yet, so it cannot be moved")]
-    BaseUnstamped { base: String },
     #[error("{path} is the sidecar of a base of records and is not moved on its own")]
     SidecarMoveUnsupported { path: String },
     #[error("{path} is the sidecar of a base of records and is not deleted on its own")]
     SidecarDeleteUnsupported { path: String },
     #[error("{base} cannot be deleted while its database holds records")]
     BaseHoldsRecords { base: String },
+    /// A write that would part a base from the records the database holds for it.
     #[error(
-        "the record database of {base} cannot be used ({code}), and records/{database}.primary in the state directory says it holds the base's records"
+        "nothing was written: this would change or remove the base_id of {base}, whose records are kept in the vault's database"
     )]
-    Marked {
-        base: String,
-        database: String,
-        code: &'static str,
-    },
-    /// A write that would leave no trace of which database holds a base's records, while that database cannot be used.
-    #[error(
-        "nothing was written: the record database of {base} cannot be used ({code}), and this would stop its sidecar naming it as the base's primary store"
-    )]
-    Unguarded {
+    BaseIdChanged { base: String, own: String },
+    /// The vault's database, or the base's part of it, cannot be used.
+    #[error("the records of {base} cannot be reached: {why}")]
+    Unavailable {
         base: String,
         code: &'static str,
-        /// Whether a marker names the database too.
-        marker: bool,
-        /// The database the sidecar names.
-        database: String,
-        /// The database that is the base's own, which is that one unless another is found to be.
-        own: String,
+        remediation: &'static str,
+        why: String,
     },
-    /// A write that would part a base from the database that holds its records and can be read.
     #[error(
-        "nothing was written: the record database of {base} holds its records, and this would part its sidecar from it ({code})"
+        "{base} cannot be served: the default folder for the vault's database lies inside a state directory, which may be deleted at any time"
     )]
-    Parted {
-        base: String,
-        code: &'static str,
-        /// The database that is the base's own.
-        own: String,
-    },
+    DirectoryInState { base: String },
     /// A tool may not move a base whose database cannot follow it.
     #[error("{base} was not moved: its record database cannot be used ({code}), so it could not follow the base")]
     Unfollowable { base: String, code: &'static str },
@@ -178,52 +168,48 @@ impl RecordIssue {
             Self::FolderSpansBases { .. } => "records/folder-spans-bases",
             Self::Unrepresentable { .. } => "records/unrepresentable",
             Self::Stamp { .. } => "records/stamp-failed",
-            Self::InvalidDatabaseId { .. } => "records/invalid-database-id",
-            Self::DatabaseShared { .. } => "records/database-shared",
-            Self::DatabaseAmbiguous { .. } => "records/database-ambiguous",
+            Self::InvalidBaseId { .. } => "records/invalid-base-id",
+            Self::BaseCopied { .. } => "records/base-copied",
+            Self::BaseMissing { .. } => "records/base-missing",
             Self::SidecarStranded { .. } => "records/sidecar-stranded",
-            Self::DatabaseUnnamed { .. } => "records/database-unnamed",
+            Self::BaseUnnamed { .. } => "records/base-unnamed",
+            Self::BaseIdChanged { .. } => "records/base-id-changed",
+            Self::DirectoryInState { .. } => "records/sqlite-directory-in-state",
             Self::FolderChanged { .. } => "records/folder-changed",
             Self::BaseMoveUnsupported { .. } => "records/base-move-unsupported",
-            Self::BaseUnstamped { .. } => "records/base-unstamped",
             Self::SidecarMoveUnsupported { .. } => "records/sidecar-move-unsupported",
             Self::SidecarDeleteUnsupported { .. } => "records/sidecar-delete-unsupported",
             Self::BaseHoldsRecords { .. } => "records/base-holds-records",
             Self::Held(issue) => issue.code(),
-            Self::Marked { code, .. }
-            | Self::Unguarded { code, .. }
-            | Self::Parted { code, .. }
-            | Self::Orphaned { code, .. }
-            | Self::Unfollowable { code, .. } => code,
+            Self::Unavailable { code, .. } | Self::Unfollowable { code, .. } => code,
             Self::Frontmatter(source) => source.code(),
             Self::Database(source) => source.code(),
         }
     }
 
-    /// Whether the issue is that the database a marker names cannot be used, which a rebuild may lift.
-    pub(crate) const fn lacks_database(&self) -> bool {
-        matches!(self, Self::Marked { .. } | Self::Orphaned { readable: false, .. })
+    /// The same failure, naming `base` when it is one of the database as a whole, or of the base's place in it.
+    pub(crate) fn about(self, base: &str) -> Self {
+        match self {
+            Self::Database(
+                source @ (RecordsError::Missing
+                | RecordsError::Incompatible
+                | RecordsError::Damaged
+                | RecordsError::Busy
+                | RecordsError::Interrupted
+                | RecordsError::BaseMissing { .. }
+                | RecordsError::Storage { .. }
+                | RecordsError::Folder { .. }
+                | RecordsError::Place { .. }),
+            ) => super::ownership::Unusable::Database(source).refusing(base),
+            other => other,
+        }
     }
 
     /// What to do about it. It names files and ids where the operator needs them.
     pub(crate) fn remediation(&self) -> Cow<'static, str> {
         let text: &'static str = match self {
-            Self::DatabaseUnnamed { base, database } => return unnamed_remedy(base, database).into(),
-            Self::Orphaned {
-                base,
-                gone,
-                database,
-                readable,
-                ..
-            } => return orphaned_remedy(base, gone, database, *readable).into(),
-            Self::Unguarded {
-                base,
-                marker,
-                database,
-                own,
-                ..
-            } => return unguarded_remedy(base, database, own, *marker).into(),
-            Self::Parted { base, own, .. } => return parted_remedy(base, own).into(),
+            Self::BaseUnnamed { base, ids, .. } => return unnamed_remedy(base, ids).into(),
+            Self::BaseIdChanged { base, own } => return changed_remedy(base, own).into(),
             Self::UnreadableDeclaration { .. } => {
                 "Correct the base's .base file and its .md sidecar so both can be read, and retry."
             }
@@ -243,7 +229,7 @@ impl RecordIssue {
                 "Correct each note named, outside the server or with primary: notes restored so that the tools can write to them, then declare primary: sqlite and retry."
             }
             Self::PrimaryChanged { .. } => {
-                "Put primary: sqlite back in the sidecar. Deleting a record deletes its note, so to keep notes instead, first put it back and copy the text of every record out of the folder; then delete the records and remove primary, secondary, and database_id."
+                "Put primary: sqlite back in the sidecar, with its base_id as it was. Deleting a record deletes its note, so to keep notes instead, first put it back and copy the text of every record out of the folder; then delete the records and, in a text editor, remove primary, secondary, and base_id."
             }
             Self::OutsideScope { .. } => {
                 "Omit folder and filename, or name a .md path among this base's own records, and retry."
@@ -251,14 +237,22 @@ impl RecordIssue {
             Self::FolderSpansBases { .. } => "Move or delete the records of one base at a time.",
             Self::Unrepresentable { .. } => "Simplify the frontmatter's values, and retry.",
             Self::Stamp { .. } => "Check that the base's sidecar can be written, and retry.",
-            Self::InvalidDatabaseId { .. } => {
-                "Put back the database_id the server wrote, which is the file name of the base's database in the records folder of the state directory, and retry."
+            Self::InvalidBaseId { .. } => {
+                "Put back the base_id the server wrote, 32 lower-case hexadecimal characters, or remove the line so that the base takes up the records registered at its path, and retry."
             }
-            Self::DatabaseShared { .. } => {
-                "Delete the copy's .base and then its sidecar. To start a new base from a copy, remove database_id from its sidecar and give its filters their own folder."
+            Self::BaseCopied { base, own, .. } => {
+                return restoring(
+                    "Delete the copy's .base and then its sidecar. To start a new base from a copy, remove base_id from its sidecar and give its filters their own folder.",
+                    base,
+                    own.as_deref(),
+                );
             }
-            Self::DatabaseAmbiguous { .. } => {
-                "Put the database_id of the database to use in the base's sidecar, and retry."
+            Self::BaseMissing { base, registered } => {
+                return restoring(
+                    "Restore a bases.sqlite that holds the base. Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. To give the records up, remove base_id from the sidecar in a text editor.",
+                    base,
+                    registered.as_deref(),
+                );
             }
             Self::SidecarStranded { .. } => {
                 "Give the sidecar its base's name: move it beside that .base file as <name>.md, or rename the .base file back."
@@ -269,23 +263,16 @@ impl RecordIssue {
             Self::BaseMoveUnsupported { .. } => {
                 "Move the .base file, within its vault and outside dot folders, keeping its .base extension; its sidecar goes with it. Move a folder of records separately."
             }
-            Self::BaseUnstamped { .. } => {
-                "Write any record of the base, which names its database in the sidecar, and retry."
-            }
             Self::SidecarMoveUnsupported { .. } => "Move the .base file instead; its sidecar goes with it.",
             Self::SidecarDeleteUnsupported { .. } => "Delete the records, then the .base file, and the sidecar last.",
             Self::BaseHoldsRecords { .. } => {
                 "Delete the base's records first. To move the base or rename it, move its .base file."
             }
             Self::Held(issue) => return issue.remediation(),
-            Self::Marked { code, .. } => match *code {
-                "records/database-busy" => {
-                    "Retry once the other process has finished. To give the records up instead, remove database_id and database_role from the sidecar in a text editor and delete the marker records/<database id>.primary from the state directory."
-                }
-                _ => {
-                    "Restore the database, or its state directory if the vault was moved, or once you approve the loss call doctor_resolve with the path of the .base file, its sidecar declaring primary: sqlite. To give the records up instead, remove database_id and database_role from the sidecar in a text editor and delete the marker records/<database id>.primary from the state directory."
-                }
-            },
+            Self::Unavailable { code, remediation, .. } => return unavailable_remedy(code, remediation),
+            Self::DirectoryInState { .. } => {
+                "Set [[vault]] sqlite_directory to a folder that lies in no state directory, and restart the server."
+            }
             Self::Unfollowable { .. } => {
                 "Put the database right first: run the doctor tool, which says what is wrong with it, then move the base."
             }
@@ -296,66 +283,46 @@ impl RecordIssue {
     }
 }
 
-fn unnamed_remedy(base: &str, database: &str) -> String {
+fn unnamed_remedy(base: &str, ids: &[String]) -> String {
     format!(
-        "In {}, {}; the database is then used again. If the sidecar is gone, write it again with those keys and the base's key settings.",
+        "In {}, set base_id: {} and primary: sqlite (with secondary: none or notes), and keep or restore the template link; the base then takes up those records and keys. If the sidecar is gone, write it again with those keys and the base's key settings. A new base that is not the one that went needs a records folder of its own.",
         sidecar_of(base),
-        Naming(database)
+        ids.join(" or ")
     )
 }
 
-fn orphaned_remedy(base: &str, gone: &str, database: &str, readable: bool) -> String {
-    let restore = if readable {
-        String::new()
-    } else {
-        format!(
-            "Restore records/{database}.sqlite, or the state directory if the vault was moved, or wait for another process to finish with it. "
-        )
-    };
+fn changed_remedy(base: &str, own: &str) -> String {
     format!(
-        "{restore}Put {gone} and its .md sidecar back. If {base} is that base renamed, then in {}, {}. If the records are not wanted, stop the server and remove records/{database}.sqlite, with any journal beside it, and records/{database}.primary from the state directory.",
-        sidecar_of(base),
-        Naming(database)
-    )
-}
-
-fn unguarded_remedy(base: &str, database: &str, own: &str, marker: bool) -> String {
-    let sidecar = sidecar_of(base);
-    let first = if own == database {
-        format!(
-            "Restore records/{database}.sqlite, or the state directory if the vault was moved, or wait for another process to finish with it, leaving database_id: {database} in {sidecar}."
-        )
-    } else {
-        format!("The database of {base} is {own}: in {sidecar}, {}.", Naming(own))
-    };
-    let and_delete = if marker {
-        format!(", and delete the marker records/{database}.primary from the state directory")
-    } else {
-        String::new()
-    };
-    format!(
-        "{first} To give the records up, remove database_id from the sidecar in a text editor, not through the tools{and_delete}."
-    )
-}
-
-fn parted_remedy(base: &str, own: &str) -> String {
-    format!(
-        "In {}, keep or set database_id: {own} and add no database_role. To give the records up, edit the sidecar in a text editor, not through the tools, and delete the marker records/{own}.primary from the state directory.",
+        "In {}, keep base_id: {own}. To give the records up, remove base_id in a text editor, not through the tools.",
         sidecar_of(base)
     )
 }
 
-/// What a sidecar is to say for its base to use the database with this id.
-struct Naming<'a>(&'a str);
-
-impl std::fmt::Display for Naming<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "set database_id: {} and primary: sqlite (with secondary: none or notes), keep or restore the template link, and remove database_role",
-            self.0
+/// What to do about a database that cannot be used, which for a lost one includes rebuilding it.
+fn unavailable_remedy(code: &str, remediation: &'static str) -> Cow<'static, str> {
+    match code {
+        "records/database-missing" | "records/database-damaged" | "records/base-missing" => format!(
+            "{remediation} Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. To give the records up, remove base_id from the sidecar in a text editor."
         )
+        .into(),
+        _ => remediation.into(),
     }
+}
+
+/// `remedy`, led by the id to put back when one is registered at the base's own path.
+fn restoring(remedy: &'static str, base: &str, registered: Option<&str>) -> Cow<'static, str> {
+    match registered {
+        Some(id) => format!(
+            "This path's own records are registered under another id: if they are this base's, set base_id: {id} in {}. Otherwise: {remedy}",
+            sidecar_of(base)
+        )
+        .into(),
+        None => remedy.into(),
+    }
+}
+
+fn other_than(original: &str) -> &str {
+    if original.is_empty() { "another base" } else { original }
 }
 
 /// The issue as the port reports it: the failures that mean what a file failure means keep that meaning, and every

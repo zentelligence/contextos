@@ -1,10 +1,10 @@
 //! Putting a newly built database in the place of one that is missing or damaged.
 //!
-//! The new database is built whole in a folder of the state directory that nothing else reads, and takes the place in
-//! one rename. Nothing of what was there is removed: a damaged file keeps a second name before the rename covers its
-//! first, and any journal beside the place is renamed aside, both because it is part of what was damaged and because
-//! SQLite would otherwise play it back into the new database. Stopped at any step, the place holds what it held, or
-//! nothing where it held nothing, or the whole new database.
+//! Nothing of what was there is removed: a damaged file keeps a second name before the rename covers its first, and any
+//! journal beside the place is renamed aside, both because it is part of what was damaged and because SQLite would
+//! otherwise play it back into the new database. Stopped at any step, the place holds what it held, or nothing where it
+//! held nothing, or the whole new database. Every name given here begins with the database's own, so what is set aside
+//! is sealed as the database is.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -12,15 +12,12 @@ use std::path::{Path, PathBuf};
 
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::identity::database_file;
-use crate::{DatabaseCondition, DatabaseId, DatabaseRole, RecordsError, inspect_database};
+use crate::RecordsError;
 
-/// The folder under the state directory that a replacement is built in.
-const STAGING: &str = "rebuild";
 /// What SQLite may keep beside a database, by what it adds to the database's name.
-const BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
+pub(crate) const BESIDE: [&str; 3] = ["-journal", "-wal", "-shm"];
 
-/// The file operations a replacement is made of, so that one stopped part-way can be tried.
+/// The file operations that put a database in place, so that one stopped part-way can be tried.
 pub trait PlacesFiles {
     /// Gives the file at `from` the further name `to`, which nothing has.
     ///
@@ -79,136 +76,96 @@ impl PlacesFiles for HostFiles {
     }
 }
 
-/// One database to be put in the place of the lost database with the same id.
-#[derive(Clone, Debug)]
-pub struct Replacement {
-    pub state_directory: PathBuf,
-    pub id: DatabaseId,
-    /// The base the database is for, as errors name it.
-    pub base: String,
-    /// When the replacement is made, which names what is set aside.
-    pub at: OffsetDateTime,
-}
-
-impl Replacement {
-    /// The state directory to build the new database under.
-    #[must_use]
-    pub fn staging(&self) -> PathBuf {
-        self.state_directory.join(STAGING)
+/// Puts the database at `built` in the place of the one at `live`, which is missing or, when `damaged`, unreadable,
+/// returning where everything that was there is now kept. The caller has settled which of the two it is.
+pub(crate) fn take_place(
+    files: &dyn PlacesFiles,
+    built: &Path,
+    live: &Path,
+    damaged: bool,
+    at: OffsetDateTime,
+) -> Result<Vec<PathBuf>, RecordsError> {
+    let Some(folder) = live.parent() else {
+        return Err(RecordsError::Missing);
+    };
+    let at = at.to_offset(UtcOffset::UTC);
+    let label = format!(
+        "damaged-{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    );
+    let aside = unused_name(live, &label)?;
+    let mut kept = Vec::new();
+    if damaged {
+        kept.push(aside.clone());
     }
-
-    /// Removes what an earlier replacement, stopped before it took its place, left half built.
-    ///
-    /// # Errors
-    ///
-    /// Returns why it could not be removed.
-    pub fn clear_staging(&self) -> Result<(), RecordsError> {
-        let staged = database_file(&self.staging(), &self.id);
-        let unfinished = staged.with_extension("new");
-        for file in [
-            suffixed(&staged, BESIDE[0]),
-            suffixed(&unfinished, BESIDE[0]),
-            unfinished,
-            staged,
-        ] {
-            match std::fs::remove_file(file) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(self.failed(error)),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Puts the database built under [`Self::staging`] in the place of the live one, returning where everything that
-    /// was there is now kept. The caller holds the vault's write lock and has closed the new database.
-    ///
-    /// # Errors
-    ///
-    /// Refuses unless the new database is a whole primary and the live one is missing or damaged, and returns the
-    /// failure of a step. Either way the live place holds what it held, or still nothing.
-    pub fn install(&self, files: &dyn PlacesFiles) -> Result<Vec<PathBuf>, RecordsError> {
-        let base = || self.base.clone();
-        match inspect_database(&self.staging(), &self.id) {
-            DatabaseCondition::Sound(built) if built.role == DatabaseRole::Primary => {}
-            _ => return Err(RecordsError::Incompatible { base: base() }),
-        }
-        let damaged = match inspect_database(&self.state_directory, &self.id) {
-            DatabaseCondition::Missing => false,
-            DatabaseCondition::Damaged => true,
-            DatabaseCondition::Busy => return Err(RecordsError::Busy { base: base() }),
-            _ => return Err(RecordsError::Exists { base: base() }),
-        };
-        let live = database_file(&self.state_directory, &self.id);
-        let Some(folder) = live.parent() else {
-            return Err(RecordsError::Missing { base: base() });
-        };
-        std::fs::create_dir_all(folder).map_err(|error| self.failed(error))?;
-        let aside = self.unused_name(folder)?;
-        let mut kept = Vec::new();
-        if damaged {
-            kept.push(aside.clone());
-        }
-        for suffix in BESIDE {
-            let from = suffixed(&live, suffix);
-            if from.try_exists().map_err(|error| self.failed(error))? {
-                let to = suffixed(&aside, suffix);
-                files.rename(&from, &to).map_err(|error| self.failed(error))?;
-                kept.push(to);
-            }
-        }
-        if damaged {
-            files.keep(&live, &aside).map_err(|error| self.failed(error))?;
-        }
-        // What is set aside is on the disk under its new name before anything takes its old one.
-        files.settle(folder).map_err(|error| self.failed(error))?;
+    kept.extend(move_beside(files, live, &aside)?);
+    if damaged {
         files
-            .rename(&database_file(&self.staging(), &self.id), &live)
-            .map_err(|error| self.failed(error))?;
-        // The new database is in place whether or not the folder can be flushed, so a failure here is not one of the
-        // replacement, which must not be reported as not having happened.
-        let _ = files.settle(folder);
-        Ok(kept)
+            .keep(live, &aside)
+            .map_err(|source| RecordsError::Place { source })?;
     }
+    // What is set aside is on the disk under its new name before anything takes its old one.
+    files.settle(folder).map_err(|source| RecordsError::Place { source })?;
+    files
+        .rename(built, live)
+        .map_err(|source| RecordsError::Place { source })?;
+    // The new database is in place whether or not the folder can be flushed, so a failure here is not one of the
+    // replacement, which must not be reported as not having happened.
+    let _ = files.settle(folder);
+    Ok(kept)
+}
 
-    /// A name to set the live database aside under, taken by neither a database nor anything beside one.
-    fn unused_name(&self, folder: &Path) -> Result<PathBuf, RecordsError> {
-        let at = self.at.to_offset(UtcOffset::UTC);
-        let stamp = format!(
-            "{}.damaged-{:04}{:02}{:02}T{:02}{:02}{:02}Z",
-            self.id.as_ref(),
-            at.year(),
-            u8::from(at.month()),
-            at.day(),
-            at.hour(),
-            at.minute(),
-            at.second()
-        );
-        let mut count = 1_u32;
-        loop {
-            let nth = if count == 1 { String::new() } else { format!("-{count}") };
-            let name = folder.join(format!("{stamp}{nth}.sqlite"));
-            let mut taken = false;
-            for suffix in std::iter::once("").chain(BESIDE) {
-                taken |= suffixed(&name, suffix)
-                    .try_exists()
-                    .map_err(|error| self.failed(error))?;
-            }
-            if !taken {
-                return Ok(name);
-            }
-            count = count.saturating_add(1);
-        }
-    }
-
-    fn failed(&self, source: io::Error) -> RecordsError {
-        RecordsError::Place {
-            base: self.base.clone(),
-            source,
-        }
+/// Sets aside what SQLite left beside a database that is not there, which it would play back into the next one.
+pub(crate) fn set_aside_orphans(files: &dyn PlacesFiles, live: &Path) -> Result<(), RecordsError> {
+    let aside = unused_name(live, "orphaned")?;
+    let moved = move_beside(files, live, &aside)?;
+    match live.parent() {
+        Some(folder) if !moved.is_empty() => files.settle(folder).map_err(|source| RecordsError::Place { source }),
+        _ => Ok(()),
     }
 }
 
-fn suffixed(file: &Path, suffix: &str) -> PathBuf {
+/// Renames whatever lies beside `live` to lie beside `aside`, returning the new names.
+fn move_beside(files: &dyn PlacesFiles, live: &Path, aside: &Path) -> Result<Vec<PathBuf>, RecordsError> {
+    let mut moved = Vec::new();
+    for suffix in BESIDE {
+        let from = suffixed(live, suffix);
+        if from.try_exists().map_err(|source| RecordsError::Place { source })? {
+            let to = suffixed(aside, suffix);
+            files
+                .rename(&from, &to)
+                .map_err(|source| RecordsError::Place { source })?;
+            moved.push(to);
+        }
+    }
+    Ok(moved)
+}
+
+/// A name for setting `live` aside under, taken by neither a file nor anything beside one.
+fn unused_name(live: &Path, label: &str) -> Result<PathBuf, RecordsError> {
+    let mut count = 1_u32;
+    loop {
+        let nth = if count == 1 { String::new() } else { format!("-{count}") };
+        let name = suffixed(live, &format!(".{label}{nth}"));
+        let mut taken = false;
+        for suffix in std::iter::once("").chain(BESIDE) {
+            taken |= suffixed(&name, suffix)
+                .try_exists()
+                .map_err(|source| RecordsError::Place { source })?;
+        }
+        if !taken {
+            return Ok(name);
+        }
+        count = count.saturating_add(1);
+    }
+}
+
+pub(crate) fn suffixed(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)

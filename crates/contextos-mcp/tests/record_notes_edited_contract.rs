@@ -247,7 +247,7 @@ async fn restore_child() -> Result<(), BoxError> {
         return Ok(());
     }
     let vault = RecordVault::declared(NOTES)?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     let server = contextos_mcp::ContextOsServer::try_from(config)?;
     ok(&server, "git_init", json!({})).await?;

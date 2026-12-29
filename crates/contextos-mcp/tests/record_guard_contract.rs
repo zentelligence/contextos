@@ -1,13 +1,13 @@
-//! While a base's primary database cannot be used, no tool may take from the sidecar the id that names it, or call it
-//! a copy: in a vault moved without its state there is no marker, and the sidecar is then all that says the notes are
-//! not the records.
+//! No tool may take from a primary base's sidecar the id that leads to its records, or change it, and while the
+//! database cannot be used none may have the sidecar stop declaring SQLite: the sidecar may then be all that says the
+//! notes are not the records.
 
 mod support;
 
 use contextos_mcp::ContextOsServer;
 use serde_json::{Value, json};
-use support::record_lost::{database_path, noted};
-use support::record_marked::{Fault, SIDECAR, called_a_copy, strip};
+use support::record_lost::noted;
+use support::record_marked::{Fault, SIDECAR, strip};
 use support::record_notes::server;
 use support::record_vault::{BoxError, RecordVault, book, call, ok};
 
@@ -30,120 +30,118 @@ fn without_id(vault: &RecordVault) -> Result<String, BoxError> {
     Ok(vault
         .file(SIDECAR)?
         .lines()
-        .filter(|line| !line.starts_with("database_id"))
+        .filter(|line| !line.starts_with("base_id"))
         .flat_map(|line| [line, "\n"])
         .collect())
 }
 
-/// Every tool write that would leave the sidecar no longer naming the database as the primary one.
-fn writes(vault: &RecordVault) -> Result<Vec<(&'static str, Value)>, BoxError> {
-    let id = vault.database_id(SIDECAR)?;
+/// Every tool write that would leave the sidecar no longer naming the records, and the code of its refusal.
+fn writes(vault: &RecordVault) -> Result<Vec<(&'static str, Value, &'static str)>, BoxError> {
+    let id = vault.base_id(SIDECAR)?;
     let line = vault
         .file(SIDECAR)?
         .lines()
-        .find(|line| line.starts_with("database_id"))
+        .find(|line| line.starts_with("base_id"))
         .ok_or("no id")?
         .to_owned();
+    let changed = "records/base-id-changed";
     Ok(vec![
-        ("fs_write_file", json!({"path": SIDECAR, "content": without_id(vault)?})),
         (
             "fs_write_file",
-            json!({"path": SIDECAR, "content": "No frontmatter.\n"}),
+            json!({"path": SIDECAR, "content": without_id(vault)?}),
+            changed,
         ),
         (
             "fs_write_file",
-            json!({"path": SIDECAR, "content": called_a_copy(vault)?}),
+            json!({"path": SIDECAR, "content": "No frontmatter.\n"}),
+            changed,
         ),
         (
             "fs_write_file",
             json!({"path": SIDECAR, "content": vault.file(SIDECAR)?.replace(&id, "0123456789abcdef0123456789abcdef")}),
+            changed,
         ),
         (
             "fs_edit_file",
             json!({"path": SIDECAR, "edits": [{"old_text": format!("{line}\n"), "new_text": ""}]}),
+            changed,
         ),
         (
             "frontmatter_update",
-            json!({"path": SIDECAR, "patch": {"database_id": null}}),
+            json!({"path": SIDECAR, "patch": {"base_id": null}}),
+            changed,
         ),
         (
             "frontmatter_update",
-            json!({"path": SIDECAR, "patch": {"database_role": "secondary"}}),
+            json!({"path": SIDECAR, "patch": {"primary": null, "secondary": null}}),
+            "records/primary-changed",
         ),
     ])
 }
 
 #[tokio::test]
-async fn no_write_takes_the_id_of_a_database_that_cannot_be_used() -> Result<(), BoxError> {
-    for marked in [false, true] {
-        for fault in [Fault::Missing, Fault::Damaged] {
-            let vault = noted().await?;
-            let id = vault.database_id(SIDECAR)?;
-            let database = database_path(&vault)?;
-            if !marked {
-                std::fs::remove_file(vault.marker(&id))?;
-            }
-            fault.put(&database)?;
-            let server = server(&vault)?;
-            let held = vault.file(SIDECAR)?;
+async fn no_write_parts_a_base_from_records_whose_database_cannot_be_used() -> Result<(), BoxError> {
+    for fault in [Fault::Missing, Fault::Damaged, Fault::Locked] {
+        let vault = noted().await?;
+        let server = server(&vault)?;
+        let held = vault.file(SIDECAR)?;
+        let writes = writes(&vault)?;
+        let replaced = replacing(&server, String::new()).await?;
+        let holder = fault.put(&vault.database())?;
 
-            for (tool, mut arguments) in writes(&vault)? {
-                if tool == "fs_write_file" {
-                    let content = arguments["content"].as_str().unwrap_or_default().to_owned();
-                    arguments = replacing(&server, content).await?;
-                }
-                let (code, remediation) = refusal(&server, tool, arguments.clone()).await?;
-                assert_eq!(code, fault.code(), "{tool} {arguments}");
-                assert_eq!(remediation.contains(".primary"), marked, "{remediation}");
-                assert_eq!(vault.file(SIDECAR)?, held, "{tool} {arguments}");
+        for (tool, mut arguments, expected) in writes {
+            if tool == "fs_write_file" {
+                arguments["expected_hash"] = replaced["expected_hash"].clone();
             }
-            // A write that leaves the id as it is goes on, warning only that the notes could not be looked after.
-            let kept = json!({"path": SIDECAR, "patch": {"last_update": "t1"}});
-            let result = call(&server, "frontmatter_update", kept).await?;
-            assert_eq!(result.is_error, Some(false), "{result:?}");
+            let (code, remediation) = refusal(&server, tool, arguments.clone()).await?;
+            assert_eq!(code, expected, "{fault:?} {tool} {arguments}");
+            if expected == "records/base-id-changed" {
+                assert!(remediation.contains("base_id: "), "{remediation}");
+                assert!(remediation.contains(SIDECAR), "{remediation}");
+            }
+            assert_eq!(vault.file(SIDECAR)?, held, "{tool} {arguments}");
         }
+        drop(holder);
     }
     Ok(())
 }
 
+/// A write that leaves the id as it is goes on, warning only that the notes could not be looked after.
 #[tokio::test]
-async fn a_write_is_refused_while_another_process_holds_the_database() -> Result<(), BoxError> {
+async fn a_write_that_keeps_the_id_is_made_while_the_database_is_lost() -> Result<(), BoxError> {
     let vault = noted().await?;
     let server = server(&vault)?;
-    let held = vault.file(SIDECAR)?;
-    let write = replacing(&server, without_id(&vault)?).await?;
-    let holder = Fault::Locked.put(&database_path(&vault)?)?;
+    Fault::Missing.put(&vault.database())?;
 
+    let kept = json!({"path": SIDECAR, "patch": {"last_update": "t1"}});
+    let result = call(&server, "frontmatter_update", kept).await?;
+
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_id_of_records_in_a_sound_database_cannot_be_written_away_either() -> Result<(), BoxError> {
+    let vault = noted().await?;
+    let id = vault.base_id(SIDECAR)?;
+    let server = server(&vault)?;
+
+    let write = replacing(&server, without_id(&vault)?).await?;
     let (code, _) = refusal(&server, "fs_write_file", write).await?;
 
-    assert_eq!(code, "records/database-busy");
-    assert_eq!(vault.file(SIDECAR)?, held);
-    drop(holder);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_id_of_a_database_that_can_be_used_may_be_written_away_since_it_is_found_again() -> Result<(), BoxError> {
-    let vault = noted().await?;
-    let id = vault.database_id(SIDECAR)?;
-    let server = server(&vault)?;
-
-    let write = replacing(&server, without_id(&vault)?).await?;
-    ok(&server, "fs_write_file", write).await?;
+    assert_eq!(code, "records/base-id-changed");
+    assert_eq!(vault.base_id(SIDECAR)?, id);
     ok(&server, "base_record_create", book("next")).await?;
-
-    assert_eq!(vault.database_id(SIDECAR)?, id);
     Ok(())
 }
 
-/// By hand, outside the tools, in a vault that has no marker, is how the records are given up.
+/// By hand, outside the tools, is how the records are given up.
 #[tokio::test]
-async fn an_id_removed_by_hand_where_there_is_no_marker_leaves_a_base_of_notes_to_be_taken_in() -> Result<(), BoxError>
+async fn an_id_removed_by_hand_once_the_database_is_gone_leaves_a_base_of_notes_to_be_taken_in() -> Result<(), BoxError>
 {
     let vault = noted().await?;
-    std::fs::remove_file(vault.marker(&vault.database_id(SIDECAR)?))?;
-    std::fs::remove_file(database_path(&vault)?)?;
-    strip(&vault, SIDECAR, "database_id")?;
+    std::fs::remove_file(vault.database())?;
+    strip(&vault, SIDECAR, "base_id")?;
     let server = server(&vault)?;
 
     let created = ok(&server, "base_record_create", book("next")).await?;
@@ -155,7 +153,7 @@ async fn an_id_removed_by_hand_where_there_is_no_marker_leaves_a_base_of_notes_t
 #[tokio::test]
 async fn restoring_an_earlier_sidecar_over_a_lost_database_is_refused() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     let server = ContextOsServer::try_from(config)?;
     ok(&server, "git_init", json!({})).await?;
@@ -164,13 +162,13 @@ async fn restoring_an_earlier_sidecar_over_a_lost_database_is_refused() -> Resul
     let before_the_database = repository.head()?.peel_to_commit()?.id().to_string();
     ok(&server, "base_record_create", book("next")).await?;
     server.flush_git()?;
-    std::fs::remove_file(database_path(&vault)?)?;
+    std::fs::remove_file(vault.database())?;
     let held = vault.file(SIDECAR)?;
 
     let request = json!({"path": SIDECAR, "ref": before_the_database});
     let (code, _) = refusal(&server, "git_restore", request).await?;
 
-    assert_eq!(code, "records/database-missing");
+    assert_eq!(code, "records/base-id-changed");
     assert_eq!(vault.file(SIDECAR)?, held);
     Ok(())
 }

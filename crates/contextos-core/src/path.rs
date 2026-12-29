@@ -155,6 +155,15 @@ pub struct VaultSet {
     roots: Vec<VaultRoot>,
     /// Folders that no path of this set may name.
     sealed: Vec<PathBuf>,
+    /// Folders in which every entry whose name begins with the given one is sealed.
+    sealed_names: Vec<SealedNames>,
+}
+
+/// The entries of `folder` whose names begin with `beginning`, and all that lies in them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedNames {
+    pub folder: PathBuf,
+    pub beginning: String,
 }
 
 impl TryFrom<Vec<VaultRoot>> for VaultSet {
@@ -183,6 +192,7 @@ impl TryFrom<Vec<VaultRoot>> for VaultSet {
         Ok(Self {
             roots: value,
             sealed: Vec::new(),
+            sealed_names: Vec::new(),
         })
     }
 }
@@ -199,10 +209,36 @@ impl VaultSet {
         Ok(self)
     }
 
-    /// Whether the resolved path `path` is a sealed folder or lies in one.
+    /// This set with every entry of `folder` whose name begins with `beginning` sealed, along with all that lies in
+    /// one, whether or not any exists yet. The folder itself and its other entries stay open.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the folder cannot be resolved.
+    pub fn sealing_names(mut self, folder: &Path, beginning: &str) -> Result<Self, PathError> {
+        self.sealed_names.push(SealedNames {
+            folder: resolve_with_missing_suffix(folder)?,
+            beginning: beginning.to_lowercase(),
+        });
+        Ok(self)
+    }
+
+    /// Whether the resolved path `path` is sealed or lies in what is.
     #[must_use]
     pub fn seals(&self, path: &Path) -> bool {
         self.sealed.iter().any(|folder| lies_within(path, folder))
+            || self.sealed_names.iter().any(|names| {
+                lies_within(path, &names.folder)
+                    && path
+                        .components()
+                        .nth(names.folder.components().count())
+                        .is_some_and(|name| {
+                            name.as_os_str()
+                                .to_string_lossy()
+                                .to_lowercase()
+                                .starts_with(&names.beginning)
+                        })
+            })
     }
 
     /// Whether the resolved path `path` is a folder that holds a sealed one, or is one, so that moving or removing it
@@ -210,6 +246,13 @@ impl VaultSet {
     #[must_use]
     pub fn holds_sealed(&self, path: &Path) -> bool {
         self.sealed.iter().any(|folder| lies_within(folder, path))
+            || self.sealed_names.iter().any(|names| lies_within(&names.folder, path))
+    }
+
+    /// The names sealed within a folder.
+    #[must_use]
+    pub fn sealed_names(&self) -> &[SealedNames] {
+        &self.sealed_names
     }
 
     /// The sealed folders.
@@ -687,7 +730,13 @@ fn windows_rewrites(name: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
-fn resolve_with_missing_suffix(candidate: &Path) -> Result<PathBuf, PathError> {
+/// `candidate` with its links resolved as far as it exists, and the rest of its names as given, so that two spellings
+/// of one folder compare equal before it is made.
+///
+/// # Errors
+///
+/// Returns why the path cannot be inspected.
+pub fn resolve_with_missing_suffix(candidate: &Path) -> Result<PathBuf, PathError> {
     let mut ancestor = candidate;
     let mut suffix = Vec::<OsString>::new();
 

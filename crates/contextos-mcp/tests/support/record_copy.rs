@@ -2,9 +2,7 @@
 #![allow(dead_code)]
 
 use contextos_obsidian::FrontmatterDocument;
-use contextos_records::{
-    DatabaseId, DatabaseRole, Owner, RecordColumns, RecordDatabase, SqliteRecords, database_summary,
-};
+use contextos_records::{Access, BaseId, BaseRole, RecordColumns, StoredRecord, VaultDatabase};
 use serde_json::{Map, Value, json};
 
 use super::record_vault::{BoxError, RecordVault, sidecar};
@@ -45,45 +43,55 @@ pub fn promote(vault: &RecordVault, secondary: &str) -> Result<(), BoxError> {
 }
 
 /// The id the reading base's sidecar holds.
-pub fn database_id(vault: &RecordVault) -> Result<DatabaseId, BoxError> {
-    Ok(DatabaseId::try_from(vault.database_id(SIDECAR)?.as_str())?)
+pub fn base_id(vault: &RecordVault) -> Result<BaseId, BoxError> {
+    Ok(BaseId::try_from(vault.base_id(SIDECAR)?.as_str())?)
 }
 
-pub fn role(vault: &RecordVault) -> Result<DatabaseRole, BoxError> {
-    Ok(database_summary(vault.state.path(), &database_id(vault)?)?
-        .ok_or("no database")?
+/// What the database is to the reading base.
+pub fn role(vault: &RecordVault) -> Result<BaseRole, BoxError> {
+    Ok(database(vault)?
+        .base_with_id(&base_id(vault)?)?
+        .ok_or("no row for the base")?
+        .base
         .role)
 }
 
-/// The database of the reading base, opened as the test's own.
-pub fn database(vault: &RecordVault) -> Result<SqliteRecords, BoxError> {
+/// The vault's database, opened as the test's own.
+pub fn database(vault: &RecordVault) -> Result<VaultDatabase, BoxError> {
+    Ok(VaultDatabase::open(vault.sqlite.path(), Access::Change)?)
+}
+
+/// The columns the reading base's template declares.
+pub fn columns() -> Result<RecordColumns, BoxError> {
     let template = json!({"columns": {
         "state": {"type": "text", "required": true},
         "pages": {"type": "integer"},
         "authors": {"type": "list"},
         "due": {"type": "date"},
     }});
-    let columns = RecordColumns::try_from(template.as_object().ok_or("not a map")?)?;
-    Ok(SqliteRecords::open(RecordDatabase {
-        state_directory: vault.state.path().to_path_buf(),
-        id: database_id(vault)?,
-        owner: Owner {
-            base: "memory/reading.base".to_owned(),
-            folder: "memory/reading".to_owned(),
-            includes_subfolders: true,
-        },
-        columns,
-        role: DatabaseRole::Secondary,
-    })?)
+    Ok(RecordColumns::try_from(template.as_object().ok_or("not a map")?)?)
 }
 
-/// The paths the database holds a record at.
-pub fn held(vault: &RecordVault) -> Result<Vec<String>, BoxError> {
+/// The record the database holds of the reading base at `path`.
+pub fn stored(vault: &RecordVault, path: &str) -> Result<StoredRecord, BoxError> {
+    Ok(database(vault)?.records_of(&base_id(vault)?, &columns()?)?.get(path)?)
+}
+
+/// The highest number the database has counted under the reading base's prefix.
+pub fn last_key(vault: &RecordVault) -> Result<u64, BoxError> {
+    last_key_of(vault, "BOOK")
+}
+
+/// The highest number the database has counted under `prefix` for the reading base.
+pub fn last_key_of(vault: &RecordVault, prefix: &str) -> Result<u64, BoxError> {
     Ok(database(vault)?
-        .entries()?
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect())
+        .records_of(&base_id(vault)?, &columns()?)?
+        .last_key(prefix)?)
+}
+
+/// The paths the database holds a record of the reading base at.
+pub fn held(vault: &RecordVault) -> Result<Vec<String>, BoxError> {
+    Ok(database(vault)?.record_paths(&base_id(vault)?)?)
 }
 
 /// The fields and body of note text.

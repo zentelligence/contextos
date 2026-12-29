@@ -13,7 +13,7 @@ pub const SECOND: &str = "memory/reading/book-002.md";
 
 /// A server over the vault that allows a delete to bypass the trash.
 pub fn server(vault: &RecordVault) -> Result<ContextOsServer, BoxError> {
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.destructive_delete = true;
     Ok(ContextOsServer::try_from(config)?)
 }

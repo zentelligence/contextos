@@ -1,4 +1,4 @@
-//! What `doctor_resolve` does when its `path` names a base: rebuild that base's lost record database from its notes,
+//! What `doctor_resolve` does when its `path` names a base: rebuild that base's lost records from its notes,
 //! or say why not. Naming the base is the operator's approval, so such a call does nothing else, and no other call
 //! rebuilds anything.
 
@@ -17,7 +17,7 @@ use crate::doctor::record_databases::{LOSSES, STALE_NOTES, inspector};
 use crate::doctor::{DoctorCheck, DoctorError, DoctorReport, LinkSources};
 use crate::doctor_kind::DoctorKind;
 use crate::projection_wiring::Projection;
-use crate::record_store::{Loss, RebuildRefusal, Rebuilt, VaultRecords, only_looking};
+use crate::record_store::{Loss, Others, RebuildRefusal, Rebuilt, VaultRecords, only_looking};
 use crate::server_clock::ServerClock;
 
 /// The `.base` file a `path` argument names.
@@ -68,9 +68,26 @@ fn outcome(
 
 const fn kind_of(loss: Loss) -> DoctorKind {
     match loss {
-        Loss::Missing => DoctorKind::RecordDatabaseMissing,
+        Loss::Missing | Loss::Absent => DoctorKind::RecordDatabaseMissing,
         Loss::Damaged => DoctorKind::RecordDatabaseDamaged,
     }
+}
+
+/// What a rebuild of a damaged database does with the other bases it holds, in the words of `carried` and `left`.
+fn others_of(others: &Others, carried: &str, left: &str) -> String {
+    if others.register_unreadable {
+        return format!("; the damaged database cannot say which bases it held, so no other base {carried}");
+    }
+    let mut told = String::new();
+    for (paths, what) in [(&others.carried, carried), (&others.left, left)] {
+        if !paths.is_empty() {
+            told.push_str("; ");
+            told.push_str(what);
+            told.push_str(": ");
+            told.push_str(&paths.join(", "));
+        }
+    }
+    told
 }
 
 fn refusal(roots: &VaultSet, root: VaultRootId, refused: &RebuildRefusal) -> DoctorResolveOutcome {
@@ -97,9 +114,14 @@ pub(super) fn preview(
             } else {
                 format!("; {STALE_NOTES}")
             };
+            let others = others_of(
+                &plan.others,
+                "would be carried across as it was",
+                "cannot be carried, and would be left refused",
+            );
             let message = format!(
-                "would rebuild the record database of {relative} from {} notes, keeping whatever is in its place; \
-                 {LOSSES}{stale}",
+                "would rebuild the records of {relative} from {} notes, keeping whatever is damaged; \
+                 {LOSSES}{stale}{others}",
                 plan.notes
             );
             outcome(roots, root, kind_of(plan.loss), false, message)
@@ -185,9 +207,14 @@ fn done(
     logged: &[OperationWarning],
 ) -> DoctorResolveOutcome {
     let mut message = format!(
-        "rebuilt the record database of {relative} from {} notes; {LOSSES}",
+        "rebuilt the records of {relative} from {} notes; {LOSSES}",
         rebuilt.records.len()
     );
+    message.push_str(&others_of(
+        &rebuilt.others,
+        "was carried across as it was",
+        "could not be carried, and is left refused",
+    ));
     for (index, kept) in rebuilt.kept.iter().enumerate() {
         let lead = if index == 0 {
             "; what was in its place is kept at "
@@ -215,7 +242,7 @@ fn done(
         message.push_str(&warning.code);
     }
     if let Some(code) = rebuilt.unstamped {
-        message.push_str("; the sidecar could not be given the database's id: ");
+        message.push_str("; the sidecar could not be given the base's id: ");
         message.push_str(code);
     }
     for warning in logged {

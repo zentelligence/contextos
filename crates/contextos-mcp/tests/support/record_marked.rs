@@ -1,5 +1,5 @@
-//! A base of records whose sidecar no longer names its database, or calls it a copy, while the database cannot be
-//! used: what the contract tests about that do to the vault, and what must be unchanged afterwards.
+//! A base of records whose sidecar no longer holds its id while the database cannot be used: what the contract tests
+//! about that do to the vault, and what must be unchanged afterwards.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -20,14 +20,6 @@ pub fn strip(vault: &RecordVault, relative: &str, key: &str) -> Result<(), BoxEr
         .collect();
     assert_ne!(held, kept, "{held}");
     vault.put(relative, &kept)
-}
-
-/// The sidecar as it reads with its database called a copy of the notes.
-pub fn called_a_copy(vault: &RecordVault) -> Result<String, BoxError> {
-    let held = vault.file(SIDECAR)?;
-    let changed = held.replacen("database_id:", "database_role: secondary\ndatabase_id:", 1);
-    assert_ne!(held, changed, "{held}");
-    Ok(changed)
 }
 
 /// What is wrong with a database.

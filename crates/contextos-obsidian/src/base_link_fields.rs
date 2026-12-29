@@ -41,7 +41,7 @@ const RESERVED_FIELD_NAMES: &[&str] = &[
     "fixed_fields",
     "key_prefix",
     "key_prefixes",
-    "database_id",
+    "base_id",
     "key_format",
     "last_id",
     "last_create",

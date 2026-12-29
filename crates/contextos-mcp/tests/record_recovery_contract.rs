@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use contextos_mcp::{ContextOsServer, resolve_for_cli};
 use serde_json::{Value, json};
 use support::record_lost::{
-    BASE, FIRST, GARBAGE, SECOND, books, damage, database_path, files, findings, lose, noted, rebuild, rebuilt,
-    record_state, resolve, text,
+    BASE, FIRST, GARBAGE, SECOND, books, damage, files, findings, lose, noted, rebuild, rebuilt, record_state, resolve,
+    text,
 };
 use support::record_notes::{WITHOUT_NOTES, read, server};
 use support::record_vault::{BoxError, READING_BASE, RecordVault, book, call, note, ok, refused};
@@ -23,9 +23,11 @@ async fn assert_lost(server: &ContextOsServer, code: &str) -> Result<(), BoxErro
     Ok(())
 }
 
-/// The names of the files in the records folder.
+/// The files of the sqlite directory.
 fn kept(vault: &RecordVault) -> Result<Vec<PathBuf>, BoxError> {
-    let mut found = vault.databases()?;
+    let mut found = std::fs::read_dir(vault.sqlite.path())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
     found.sort();
     Ok(found)
 }
@@ -71,7 +73,7 @@ async fn a_missing_database_is_rebuilt_from_the_notes_with_its_counters() -> Res
             assert_eq!(std::fs::read(&path)?, bytes, "{}", path.display());
         }
     }
-    assert_eq!(kept(&vault)?, [database_path(&vault)?]);
+    assert_eq!(kept(&vault)?, [vault.database()]);
     assert_eq!(findings(&server).await?[0]["kind"], json!("record_databases"));
     let created = ok(&server, "base_record_create", book("next")).await?;
     assert_eq!(created["key"], json!("BOOK-003"));
@@ -107,7 +109,7 @@ async fn the_counter_is_at_least_the_sidecars_and_the_highest_key_in_use() -> Re
 #[tokio::test]
 async fn a_damaged_database_and_its_journals_are_renamed_aside_and_kept() -> Result<(), BoxError> {
     let vault = noted().await?;
-    let file = database_path(&vault)?;
+    let file = vault.database();
     damage(&vault)?;
     let sibling = |suffix: &str| PathBuf::from(format!("{}{suffix}", file.display()));
     // A journal whose header is zeroed is one SQLite does not play back.
@@ -137,7 +139,7 @@ async fn a_damaged_database_and_its_journals_are_renamed_aside_and_kept() -> Res
 #[tokio::test]
 async fn a_journal_left_beside_a_missing_database_is_moved_aside_first() -> Result<(), BoxError> {
     let vault = noted().await?;
-    let file = database_path(&vault)?;
+    let file = vault.database();
     lose(&vault)?;
     let journal = PathBuf::from(format!("{}-journal", file.display()));
     std::fs::write(&journal, b"left behind by the lost database")?;
@@ -180,7 +182,7 @@ async fn a_database_that_can_be_read_is_never_rebuilt() -> Result<(), BoxError> 
 async fn a_locked_database_is_never_rebuilt() -> Result<(), BoxError> {
     let vault = noted().await?;
     let server = server(&vault)?;
-    let holder = rusqlite::Connection::open(database_path(&vault)?)?;
+    let holder = rusqlite::Connection::open(vault.database())?;
     holder.execute_batch("BEGIN EXCLUSIVE")?;
 
     let outcomes = rebuild(&server, false).await?;
@@ -192,7 +194,7 @@ async fn a_locked_database_is_never_rebuilt() -> Result<(), BoxError> {
     assert_eq!(outcomes[0]["resolved"], json!(false));
     holder.execute_batch("ROLLBACK")?;
     drop(holder);
-    assert_eq!(kept(&vault)?, [database_path(&vault)?]);
+    assert_eq!(kept(&vault)?, [vault.database()]);
     read(&server, FIRST).await?;
     Ok(())
 }
@@ -200,10 +202,10 @@ async fn a_locked_database_is_never_rebuilt() -> Result<(), BoxError> {
 #[tokio::test]
 async fn a_database_of_another_layout_or_an_empty_file_is_never_rebuilt() -> Result<(), BoxError> {
     let vault = noted().await?;
-    rusqlite::Connection::open(database_path(&vault)?)?.pragma_update(None, "user_version", 99)?;
+    rusqlite::Connection::open(vault.database())?.pragma_update(None, "user_version", 99)?;
     assert_refused(&vault, &server(&vault)?, "records/database-incompatible").await?;
 
-    std::fs::write(database_path(&vault)?, b"")?;
+    std::fs::write(vault.database(), b"")?;
     assert_refused(&vault, &server(&vault)?, "records/database-incompatible").await
 }
 
@@ -213,7 +215,7 @@ async fn a_database_without_read_permission_is_never_rebuilt() -> Result<(), Box
     use std::os::unix::fs::PermissionsExt;
     let vault = noted().await?;
     let server = server(&vault)?;
-    let file = database_path(&vault)?;
+    let file = vault.database();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
     if std::fs::File::open(&file).is_ok() {
         return Ok(());
@@ -259,7 +261,7 @@ async fn a_copy_of_a_base_with_a_lost_database_is_not_rebuilt() -> Result<(), Bo
     vault.put("copy/reading.md", &vault.file("memory/reading.md")?)?;
     lose(&vault)?;
 
-    assert_refused(&vault, &server(&vault)?, "records/database-shared").await
+    assert_refused(&vault, &server(&vault)?, "records/base-copied").await
 }
 
 #[tokio::test]
@@ -307,7 +309,7 @@ async fn nothing_but_naming_the_base_brings_a_lost_database_back() -> Result<(),
         } else {
             lose(&vault)?;
         }
-        let database = database_path(&vault)?;
+        let database = vault.database();
         let unchanged = || {
             if damaged {
                 std::fs::read(&database).is_ok_and(|held| held == GARBAGE)
@@ -347,7 +349,7 @@ async fn nothing_but_naming_the_base_brings_a_lost_database_back() -> Result<(),
             attempt(&server, name, arguments).await?;
             assert!(unchanged(), "{name}");
         }
-        resolve_for_cli(RecordVault::config(vault.vault.path(), vault.state.path())?).await?;
+        resolve_for_cli(vault.configured()?).await?;
         assert!(unchanged(), "contextos doctor --resolve");
         assert_eq!(kept(&vault)?.len(), usize::from(damaged));
     }
@@ -376,15 +378,10 @@ async fn resolving_every_finding_reports_no_rebuild() -> Result<(), BoxError> {
 async fn a_build_left_unfinished_changes_nothing_and_is_started_again() -> Result<(), BoxError> {
     let vault = noted().await?;
     lose(&vault)?;
-    let id = vault.database_id("memory/reading.md")?;
-    let staging = vault.state.path().join("rebuild/records");
-    std::fs::create_dir_all(&staging)?;
-    for name in [
-        format!("{id}.sqlite"),
-        format!("{id}.sqlite-journal"),
-        format!("{id}.new"),
-    ] {
-        std::fs::write(staging.join(name), b"half made")?;
+    for suffix in [".rebuild", ".rebuild-journal", ".rebuild.new"] {
+        let mut left = vault.database().into_os_string();
+        left.push(suffix);
+        std::fs::write(left, b"half made")?;
     }
     let server = server(&vault)?;
     assert_lost(&server, "records/database-missing").await?;
@@ -400,14 +397,17 @@ async fn a_build_left_unfinished_changes_nothing_and_is_started_again() -> Resul
 async fn a_rebuild_that_cannot_be_built_leaves_the_damaged_database_in_place() -> Result<(), BoxError> {
     let vault = noted().await?;
     damage(&vault)?;
-    std::fs::write(vault.state.path().join("rebuild"), b"in the way")?;
+    let mut staged = vault.database().into_os_string();
+    staged.push(".rebuild");
+    let staged = PathBuf::from(staged);
+    std::fs::create_dir_all(staged.join("in-the-way"))?;
     let server = server(&vault)?;
 
     let (resolved, message) = rebuilt(&server).await?;
 
     assert!(!resolved, "{message}");
-    assert_eq!(std::fs::read(database_path(&vault)?)?, GARBAGE);
-    assert_eq!(kept(&vault)?, [database_path(&vault)?]);
+    assert_eq!(std::fs::read(vault.database())?, GARBAGE);
+    assert_eq!(kept(&vault)?, [vault.database(), staged]);
     assert_lost(&server, "records/database-damaged").await?;
     Ok(())
 }

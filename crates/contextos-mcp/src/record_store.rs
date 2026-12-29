@@ -8,8 +8,9 @@
 //! A base of notes may keep a copy of them in SQLite, which changes nothing about how the base is served. SQLite
 //! becomes its primary store only once the database holds every note.
 //!
-//! A base's database has a permanent id, which the sidecar holds, so renaming the two files changes nothing but the
-//! path the database records as its owner, at the next write.
+//! Each vault has one database, kept apart from everything that can be built again, with a register of its bases. A
+//! base has a permanent id there, which its sidecar holds, so renaming the two files changes nothing but the path the
+//! register records, at the next write.
 
 mod base_files;
 mod carried;
@@ -26,6 +27,7 @@ mod health;
 mod identity;
 mod note;
 mod notes;
+mod ownership;
 mod promotion;
 mod recovery;
 mod router;
@@ -44,14 +46,15 @@ use contextos_core::{
 use contextos_fs::Filesystem;
 use contextos_records::{Access, Record, RecordsError, StoredRecord};
 
-use self::catalogue::{Catalogue, Concern};
+use self::catalogue::{Catalogue, Concern, Sources};
 use self::claims::deepest;
-use self::database::Databases;
+use self::database::Database;
 use self::declaration::{Declaration, DeclaringVault, SqliteBase};
 pub(crate) use self::error::{RecordIssue, Unfit};
 pub(crate) use self::health::{DatabaseFinding, DatabaseReport, Loss, Lost};
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
-pub(crate) use self::recovery::{RebuildRefusal, Rebuilt, not_lost};
+use self::ownership::{Register, Unusable};
+pub(crate) use self::recovery::{Others, RebuildRefusal, Rebuilt};
 pub(crate) use self::router::NoteRouter;
 use crate::server::{RoutedMutationService, VaultClock};
 
@@ -60,9 +63,24 @@ pub(crate) struct VaultRecordsConfig {
     pub(crate) roots: VaultSet,
     /// The plain files of every vault, with no record store attached.
     pub(crate) files: Filesystem,
-    /// Each vault's state directory, in configuration order.
-    pub(crate) state_directories: Vec<PathBuf>,
+    /// Where each vault keeps its derived state and its database, in configuration order.
+    pub(crate) directories: Vec<VaultDirectories>,
     pub(crate) clock: VaultClock,
+}
+
+/// Where one vault keeps what the record store needs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VaultDirectories {
+    pub(crate) state: PathBuf,
+    /// `None` when the default folder of the database cannot be used.
+    pub(crate) sqlite: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Vault {
+    state_directory: PathBuf,
+    database: Database,
+    catalogue: Mutex<Catalogue>,
 }
 
 /// The records of every vault's SQLite bases.
@@ -71,8 +89,7 @@ pub(crate) struct VaultRecords {
     roots: VaultSet,
     files: Filesystem,
     clock: VaultClock,
-    vaults: Vec<(PathBuf, Mutex<Catalogue>)>,
-    databases: Databases,
+    vaults: Vec<Vault>,
     unreported: Mutex<notes::Unreported>,
     /// The notes last found unfit for the copy of each base, so that each is reported once unless a change names it.
     reported: Mutex<Reported>,
@@ -100,11 +117,14 @@ impl From<VaultRecordsConfig> for VaultRecords {
             files: value.files,
             clock: value.clock,
             vaults: value
-                .state_directories
+                .directories
                 .into_iter()
-                .map(|directory| (directory, Mutex::default()))
+                .map(|directories| Vault {
+                    state_directory: directories.state,
+                    database: Database::from(directories.sqlite),
+                    catalogue: Mutex::default(),
+                })
                 .collect(),
-            databases: Databases::default(),
             unreported: Mutex::default(),
             reported: Mutex::default(),
             writer: OnceLock::new(),
@@ -127,20 +147,16 @@ impl VaultRecords {
     pub(crate) fn check_base(&self, base: &VaultPath) -> Result<(), RecordStoreError> {
         let relative = base.portable_relative();
         let root = base.root_id();
-        let declared = {
-            let (vault, mut catalogue) = self.catalogue(root)?;
-            catalogue.watch(&relative);
-            catalogue.refresh(vault, Concern::Path(&relative));
-            catalogue
-                .bases()
-                .find(|(path, _)| *path == relative)
-                .map(|(_, declared)| (declared.declaration.clone(), declared.copy))
-        };
+        self.catalogue(root)?.1.watch(&relative);
+        let declared = self
+            .refreshed(root, Concern::Path(&relative))?
+            .1
+            .declared(&relative)
+            .map(|declared| declared.declaration.clone());
         match declared {
-            None | Some((Declaration::Notes | Declaration::Copied(_), _)) => Ok(()),
-            Some((_, true)) => Err(RecordIssue::DatabaseShared { base: relative }.into()),
-            Some((Declaration::Unusable(issue), false)) => Err(issue.as_ref().into()),
-            Some((Declaration::Sqlite(sqlite), false)) => match self.with_database(root, &sqlite, |_| Ok(())) {
+            None | Some(Declaration::Notes | Declaration::Copied(_)) => Ok(()),
+            Some(Declaration::Unusable(issue)) => Err(issue.as_ref().into()),
+            Some(Declaration::Sqlite(sqlite)) => match self.with_database(root, &sqlite, |_| Ok(())) {
                 // Its notes can all be taken, so reading them as they are is reading the records.
                 Err(RecordIssue::ImportIncomplete { .. }) => Ok(self.assess(root, &sqlite)?),
                 checked => Ok(checked?),
@@ -158,8 +174,8 @@ impl VaultRecords {
         let relative = base.portable_relative();
         let (_, catalogue) = self.catalogue(base.root_id())?;
         Ok(catalogue
-            .bases()
-            .any(|(path, declared)| path == relative && matches!(declared.declaration, Declaration::Sqlite(_))))
+            .declared(&relative)
+            .is_some_and(|declared| matches!(declared.declaration, Declaration::Sqlite(_))))
     }
 
     /// The highest key number the base's database has stored under `prefix`, or 0 for a new base.
@@ -169,16 +185,14 @@ impl VaultRecords {
     /// Returns why the database cannot be used.
     pub(crate) fn last_key(&self, base: &VaultPath, prefix: &str) -> Result<u64, RecordStoreError> {
         let relative = base.portable_relative();
-        let sqlite = {
-            let (_, catalogue) = self.catalogue(base.root_id())?;
-            catalogue
-                .bases()
-                .find(|(path, _)| *path == relative)
-                .and_then(|(_, declared)| match &declared.declaration {
-                    Declaration::Sqlite(sqlite) => Some(Arc::clone(sqlite)),
-                    Declaration::Notes | Declaration::Copied(_) | Declaration::Unusable(_) => None,
-                })
-        };
+        let sqlite = self
+            .catalogue(base.root_id())?
+            .1
+            .declared(&relative)
+            .and_then(|declared| match &declared.declaration {
+                Declaration::Sqlite(sqlite) => Some(Arc::clone(sqlite)),
+                Declaration::Notes | Declaration::Copied(_) | Declaration::Unusable(_) => None,
+            });
         let Some(sqlite) = sqlite else {
             return Ok(0);
         };
@@ -213,31 +227,76 @@ impl VaultRecords {
     }
 
     fn forget_catalogues(&self) {
-        for (_, catalogue) in &self.vaults {
-            *catalogue.lock().unwrap_or_else(PoisonError::into_inner) = Catalogue::default();
+        for vault in &self.vaults {
+            *vault.catalogue.lock().unwrap_or_else(PoisonError::into_inner) = Catalogue::default();
         }
     }
 
-    fn vault(&self, root: VaultRootId) -> Option<(DeclaringVault<'_>, &Mutex<Catalogue>)> {
+    fn vault(&self, root: VaultRootId) -> Option<(DeclaringVault<'_>, &Vault)> {
         let index = usize::try_from(root).ok()?;
-        let (state_directory, catalogue) = self.vaults.get(index)?;
+        let vault = self.vaults.get(index)?;
         Some((
             DeclaringVault {
                 files: &self.files,
                 roots: &self.roots,
                 root: self.roots.root(root)?,
-                state_directory,
-                access: access(),
             },
-            catalogue,
+            vault,
         ))
     }
 
+    /// The vault's database, for a question about the base at `base`.
+    fn database(&self, root: VaultRootId, base: &str) -> Result<&Database, RecordIssue> {
+        let (_, vault) = self
+            .vault(root)
+            .ok_or_else(|| RecordIssue::UnreadableDeclaration { base: base.to_owned() })?;
+        if vault.database.directory().is_none() {
+            return Err(Unusable::InState.refusing(base));
+        }
+        Ok(&vault.database)
+    }
+
     fn catalogue(&self, root: VaultRootId) -> Result<(DeclaringVault<'_>, MutexGuard<'_, Catalogue>), RecordIssue> {
-        let (vault, catalogue) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+        let (declaring, vault) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
             base: "a vault that is not configured".to_owned(),
         })?;
-        Ok((vault, catalogue.lock().unwrap_or_else(PoisonError::into_inner)))
+        Ok((
+            declaring,
+            vault.catalogue.lock().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+
+    /// The catalogue brought up to date for a question, with the register it was judged against.
+    fn judged(
+        &self,
+        root: VaultRootId,
+        concern: Concern<'_>,
+    ) -> Result<(Register, MutexGuard<'_, Catalogue>), RecordIssue> {
+        let (declaring, vault) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+            base: "a vault that is not configured".to_owned(),
+        })?;
+        let mut catalogue = vault.catalogue.lock().unwrap_or_else(PoisonError::into_inner);
+        let register = catalogue.refresh(
+            Sources {
+                vault: declaring,
+                database: &vault.database,
+                access: access(),
+            },
+            concern,
+        );
+        Ok((register, catalogue))
+    }
+
+    fn refreshed(
+        &self,
+        root: VaultRootId,
+        concern: Concern<'_>,
+    ) -> Result<(DeclaringVault<'_>, MutexGuard<'_, Catalogue>), RecordIssue> {
+        let (_, catalogue) = self.judged(root, concern)?;
+        let (declaring, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
+            base: "a vault that is not configured".to_owned(),
+        })?;
+        Ok((declaring, catalogue))
     }
 
     /// Takes note of a `.base` file being asked about, which is how one made through the server is found.
@@ -257,8 +316,7 @@ impl VaultRecords {
         if !record_name(at.path) {
             return Ok(None);
         }
-        let (vault, mut catalogue) = self.catalogue(at.root)?;
-        catalogue.refresh(vault, Concern::Path(at.path));
+        let (vault, catalogue) = self.refreshed(at.root, Concern::Path(at.path))?;
         let holder = deepest(&catalogue, |declared| {
             declared.folder.as_ref().is_some_and(|folder| folder.holds(at.path))
         });
@@ -418,8 +476,7 @@ impl RecordStore for VaultRecords {
         let relative = folder.portable_relative();
         let root = folder.root_id();
         let holder = {
-            let (vault, mut catalogue) = self.catalogue(root)?;
-            catalogue.refresh(vault, Concern::Path(&relative));
+            let (_, catalogue) = self.refreshed(root, Concern::Path(&relative))?;
             deepest(&catalogue, |declared| {
                 declared.folder.as_ref().is_some_and(|folder| folder.covers(&relative))
             })
@@ -441,7 +498,7 @@ impl RecordStore for VaultRecords {
     fn listing(&self, root: VaultRootId) -> Result<RecordListing, RecordStoreError> {
         let declared = self.declared_bases(root)?;
         let mut listing = RecordListing::default();
-        for (folder, declaration, _) in declared {
+        for (folder, declaration) in declared {
             // One base that cannot be read leaves the rest of the vault listed; its own folder refuses.
             let issue = match declaration {
                 Ok(base) => match self.entries_of(root, &base) {
@@ -468,7 +525,7 @@ impl RecordStore for VaultRecords {
     fn write(&self, request: &WriteMutation) -> Result<WriteOutcome, RecordStoreError> {
         let (base, relative) = self.claimed(&request.path)?;
         let root = request.path.root_id();
-        self.settle(root, &base)?;
+        let base = self.settle(root, &base)?;
         let text = std::str::from_utf8(request.content.as_bytes())
             .map_err(|_| RecordIssue::Unrepresentable { path: relative.clone() })?;
         let CheckedRecord { record, note } = CheckedRecord::try_from(SubmittedNote {
@@ -490,7 +547,7 @@ impl RecordStore for VaultRecords {
             content_hash: note.content_hash.clone(),
             created: current.is_none(),
         };
-        self.ready(root, &base)?;
+        let base = self.ready(root, &base)?;
         // The same text again changes nothing about the record.
         if current_hash.as_ref() != Some(&note.content_hash) {
             self.put(root, &base, &record, current.map(|(stored, _)| stored))?;
@@ -528,10 +585,6 @@ impl RecordStore for VaultRecords {
 
     fn moved(&self, request: &MoveMutation) -> Result<(), RecordStoreError> {
         self.follow_move(request)
-    }
-
-    fn deleted(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
-        Ok(self.retire_markers(request)?)
     }
 
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
@@ -600,9 +653,7 @@ impl VaultRecords {
     ) -> Result<(), RecordIssue> {
         let now = self.clock.now();
         self.with_database(root, base, |records| {
-            let records = records.ok_or_else(|| RecordsError::Missing {
-                base: base.base.clone(),
-            })?;
+            let records = records.ok_or(RecordsError::Missing)?;
             Ok(match current {
                 None => records.insert(record, now),
                 Some(stored) => records.update(record, &stored.record.content_hash, now),
@@ -683,10 +734,6 @@ impl RecordStore for DerivedReads {
 
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
         self.records.check_delete(request)
-    }
-
-    fn deleted(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
-        self.records.deleted(request)
     }
 }
 

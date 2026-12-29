@@ -1,55 +1,21 @@
-use std::error::Error;
-
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use time::macros::datetime;
+use serde_json::json;
 
 use super::*;
-use crate::DatabaseRole;
-use crate::{DatabaseId, NewDatabase, Owner, Record, RecordColumns, RecordDatabase};
-
-type TestResult = Result<(), Box<dyn Error>>;
-
-const T0: OffsetDateTime = datetime!(2026-12-29 10:00 +11);
-const T1: OffsetDateTime = datetime!(2026-12-29 10:05 +11);
-
-fn hash_of(text: &str) -> ContentHash {
-    ContentHash::from(<[u8; 32]>::from(Sha256::digest(text.as_bytes())))
-}
+use crate::copy::copies_sql;
+use crate::test_support::{Readings, T0, T1, TestResult, hash_of, object};
+use crate::{BaseRecords, Record};
 
 fn record(path: &str, id: &str, state: &str) -> Record {
-    let frontmatter: Map<String, Value> = [("id", json!(id)), ("state", json!(state))]
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect();
     Record {
         path: path.to_owned(),
-        frontmatter,
+        frontmatter: object(json!({"id": id, "state": state})),
         body: String::new(),
         content_hash: hash_of(state),
         size: 1,
     }
 }
 
-fn database(state: &std::path::Path) -> Result<SqliteRecords, Box<dyn Error>> {
-    let columns = json!({"columns": {"state": {"type": "text"}}});
-    Ok(SqliteRecords::create(RecordDatabase {
-        state_directory: state.to_path_buf(),
-        id: DatabaseId::from(NewDatabase {
-            base: "memory/a.base",
-            at: datetime!(2026-12-29 10:00 +11),
-        }),
-        owner: Owner {
-            base: "memory/a.base".to_owned(),
-            folder: "memory/a".to_owned(),
-            includes_subfolders: true,
-        },
-        columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
-        role: DatabaseRole::Primary,
-    })?)
-}
-
-fn export(records: &SqliteRecords, path: &str, at: OffsetDateTime) -> Result<Export, Box<dyn Error>> {
+fn export(records: &BaseRecords<'_>, path: &str, at: OffsetDateTime) -> Result<Export, RecordsError> {
     Ok(Export {
         revision: records.get(path)?.revision,
         hash: hash_of("note"),
@@ -59,13 +25,14 @@ fn export(records: &SqliteRecords, path: &str, at: OffsetDateTime) -> Result<Exp
 
 #[test]
 fn what_is_left_to_export_is_the_records_ahead_of_their_rows_and_the_rows_without_records() -> TestResult {
-    let state = tempfile::tempdir()?;
-    let mut records = database(state.path())?;
+    let mut readings = Readings::new()?;
+    let mut records = readings.records()?;
     records.insert(&record("memory/a/done.md", "a", "1"), T0)?;
     records.insert(&record("memory/a/ahead.md", "b", "1"), T0)?;
     records.insert(&record("memory/a/gone.md", "c", "1"), T0)?;
     for path in ["memory/a/done.md", "memory/a/ahead.md", "memory/a/gone.md"] {
-        records.record_export(path, &export(&records, path, T1)?)?;
+        let row = export(&records, path, T1)?;
+        records.record_export(path, &row)?;
     }
     records.update(&record("memory/a/ahead.md", "b", "2"), &hash_of("1"), T1)?;
     records.delete("memory/a/gone.md", &hash_of("1"))?;
@@ -81,8 +48,8 @@ fn what_is_left_to_export_is_the_records_ahead_of_their_rows_and_the_rows_withou
 
 #[test]
 fn an_export_changes_nothing_about_its_record_and_outlives_it() -> TestResult {
-    let state = tempfile::tempdir()?;
-    let mut records = database(state.path())?;
+    let mut readings = Readings::new()?;
+    let mut records = readings.records()?;
     records.insert(&record("memory/a/one.md", "a", "1"), T0)?;
     let before = records.get("memory/a/one.md")?;
     let row = export(&records, "memory/a/one.md", T1)?;
@@ -100,8 +67,8 @@ fn an_export_changes_nothing_about_its_record_and_outlives_it() -> TestResult {
 
 #[test]
 fn rows_go_with_their_records_when_they_move() -> TestResult {
-    let state = tempfile::tempdir()?;
-    let mut records = database(state.path())?;
+    let mut readings = Readings::new()?;
+    let mut records = readings.records()?;
     records.insert(&record("memory/a/old/one.md", "a", "1"), T0)?;
     let row = export(&records, "memory/a/old/one.md", T1)?;
     records.record_export("memory/a/old/one.md", &row)?;
@@ -118,17 +85,17 @@ fn rows_go_with_their_records_when_they_move() -> TestResult {
 
 #[test]
 fn what_each_write_asks_of_the_rows_is_answered_from_indexes_the_database_keeps() -> TestResult {
-    let state = tempfile::tempdir()?;
-    let records = database(state.path())?;
+    let mut readings = Readings::new()?;
+    let records = readings.records()?;
     for sql in [
-        pending_sql(Exporting::Every),
-        pending_sql(Exporting::Removals),
-        crate::copy::COPIES.to_owned(),
+        pending_sql(&records.table, Exporting::Every),
+        pending_sql(&records.table, Exporting::Removals),
+        copies_sql(&records.table),
     ] {
         let plan = records
             .connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-            .query_map([], |row| row.get::<_, String>(3))?
+            .query_map(params![records.number], |row| row.get::<_, String>(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // Each row is looked up in the records, neither by reading all of them for it nor by way of an automatic
         // index, which SQLite builds over every record for one statement and then throws away.
@@ -141,8 +108,8 @@ fn what_each_write_asks_of_the_rows_is_answered_from_indexes_the_database_keeps(
 
 #[test]
 fn a_moved_folder_takes_the_rows_of_notes_whose_records_are_gone() -> TestResult {
-    let state = tempfile::tempdir()?;
-    let mut records = database(state.path())?;
+    let mut readings = Readings::new()?;
+    let mut records = readings.records()?;
     records.insert(&record("memory/a/old/kept.md", "a", "1"), T0)?;
     records.insert(&record("memory/a/old/gone.md", "b", "1"), T0)?;
     let row = export(&records, "memory/a/old/gone.md", T1)?;

@@ -16,9 +16,11 @@ struct Fixture {
     server: ContextOsServer,
 }
 
-fn server_over(vault: &std::path::Path, state: &std::path::Path) -> Result<ContextOsServer, BoxError> {
+/// A server over `vault` whose state and database are kept in folders of their own under `home`.
+fn server_over(vault: &std::path::Path, home: &std::path::Path) -> Result<ContextOsServer, BoxError> {
     let mut config = Config::try_from(vec![vault.to_path_buf()])?;
-    config.vaults[0].state_directory = Some(state.to_path_buf());
+    config.vaults[0].state_directory = Some(home.join("state"));
+    config.vaults[0].sqlite_directory = Some(home.join("sqlite"));
     config.vaults[0].git.enabled = false;
     Ok(ContextOsServer::try_from(config)?)
 }
@@ -287,22 +289,12 @@ fn a_base_and_its_copy_claim_their_folder() -> Result<(), BoxError> {
 }
 
 #[test]
-fn a_base_refused_for_what_its_database_marker_says_claims_its_folder() -> Result<(), BoxError> {
-    for damaged in [false, true] {
-        let fixture = reading()?;
-        // The sidecar no longer names the database, and in one case the database cannot be read either.
-        place(fixture.vault.path(), "bases/reading.md", &sidecar(""))?;
-        if damaged {
-            for entry in std::fs::read_dir(fixture.state.path().join("records"))? {
-                let file = entry?.path();
-                if file.extension().is_some_and(|extension| extension == "sqlite") {
-                    std::fs::write(file, "damaged")?;
-                }
-            }
-        }
+fn a_base_refused_for_what_the_register_says_claims_its_folder() -> Result<(), BoxError> {
+    let fixture = reading()?;
+    // The sidecar no longer declares the store that holds the base's records.
+    place(fixture.vault.path(), "bases/reading.md", &sidecar(""))?;
 
-        assert_eq!(claimed(&fixture, &["data/reading", "data"])?, [true, false]);
-    }
+    assert_eq!(claimed(&fixture, &["data/reading", "data"])?, [true, false]);
     Ok(())
 }
 

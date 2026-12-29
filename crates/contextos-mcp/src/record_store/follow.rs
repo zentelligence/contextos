@@ -7,7 +7,6 @@ use std::sync::{Arc, PoisonError};
 
 use contextos_core::{OperationEvent, VaultPath, VaultRootId};
 use contextos_fs::lock_host;
-use contextos_records::{DatabaseId, DatabaseRole, unmark};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -20,18 +19,13 @@ use super::notes::{NotesOutcome, Touched};
 enum Work {
     Copy(CopyBase),
     Promote(Arc<SqliteBase>),
-    /// Only to see that the database a base of notes names is still no more than a copy.
-    Confirm,
 }
 
 /// A base with such work, and the files a change to which may bear on it.
 struct Stored {
     base: String,
-    /// The database that the sidecar of a base of notes names.
-    named: Option<DatabaseId>,
     folder: Option<Folder>,
     template: Option<String>,
-    shared: bool,
     work: Work,
 }
 
@@ -76,14 +70,14 @@ impl VaultRecords {
     /// work. Returns the notes written or removed.
     pub(crate) fn finish_notes(&self) -> Vec<VaultPath> {
         let mut changed = Vec::new();
-        for (index, (state_directory, _)) in self.vaults.iter().enumerate() {
+        for (index, vault) in self.vaults.iter().enumerate() {
             let Ok(root) = VaultRootId::try_from(index) else {
                 continue;
             };
             if self.stored_bases(root).is_empty() {
                 continue;
             }
-            let lock = state_directory.join(contextos_fs::HOST_WRITE_LOCK);
+            let lock = vault.state_directory.join(contextos_fs::HOST_WRITE_LOCK);
             let _guard = match lock_host(&lock, std::time::Duration::ZERO) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -130,40 +124,22 @@ impl VaultRecords {
         }
     }
 
-    /// Removes the marker of the database `id` once it is seen to be no more than a copy.
-    fn unmark_copy(&self, root: VaultRootId, id: &DatabaseId) -> Result<(), RecordIssue> {
-        let Some((vault, _)) = self.vault(root) else {
-            return Ok(());
-        };
-        if vault
-            .summary(id)?
-            .is_some_and(|summary| summary.role == DatabaseRole::Secondary)
-        {
-            unmark(vault.state_directory, id)?;
-        }
-        Ok(())
-    }
-
     fn stored_bases(&self, root: VaultRootId) -> Vec<Stored> {
-        let Ok((vault, mut catalogue)) = self.catalogue(root) else {
+        let Ok((_, catalogue)) = self.refreshed(root, Concern::Every) else {
             return Vec::new();
         };
-        catalogue.refresh(vault, Concern::Every);
         catalogue
             .bases()
             .filter_map(|(path, declared)| {
                 let work = match &declared.declaration {
                     Declaration::Copied(copy) => Work::Copy(copy.clone()),
-                    Declaration::Sqlite(base) if !declared.copy => Work::Promote(Arc::clone(base)),
-                    Declaration::Notes if declared.id.is_some() => Work::Confirm,
-                    Declaration::Sqlite(_) | Declaration::Notes | Declaration::Unusable(_) => return None,
+                    Declaration::Sqlite(base) => Work::Promote(Arc::clone(base)),
+                    Declaration::Notes | Declaration::Unusable(_) => return None,
                 };
                 Some(Stored {
                     base: path.to_owned(),
-                    named: declared.id.clone().filter(|_| matches!(work, Work::Confirm)),
                     folder: declared.folder.clone(),
                     template: declared.template.clone(),
-                    shared: declared.copy,
                     work,
                 })
             })
@@ -172,25 +148,17 @@ impl VaultRecords {
 
     fn work(&self, root: VaultRootId, stored: &Stored, named: &BTreeSet<String>, outcome: &mut NotesOutcome) {
         match &stored.work {
-            Work::Confirm => {
-                if let Some(id) = &stored.named
-                    && let Err(issue) = self.unmark_copy(root, id)
-                {
-                    tracing::warn!(code = issue.code(), "the marker of a copy could not be removed");
-                }
-            }
             Work::Copy(copy) => self.keep_copy(
                 root,
                 &Copying {
                     base: &stored.base,
                     copy,
-                    shared: stored.shared,
                 },
                 named,
                 outcome,
             ),
             Work::Promote(base) => match self.settle(root, base) {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(issue @ RecordIssue::ImportIncomplete { .. }) => outcome.warn(issue.code(), issue.to_string()),
                 // Its records are served, or refused with this, whenever they are asked for.
                 Err(issue) => tracing::warn!(code = issue.code(), "a base could not be settled"),

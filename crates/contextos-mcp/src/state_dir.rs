@@ -23,22 +23,29 @@
 //! against the vault root (opting back into in-vault storage, an
 //! operator's explicit choice to accept that trade-off), an absolute path
 //! is used exactly as given.
+//!
+//! The vault's record database is not derived state, since it cannot be built
+//! again, so it is kept apart: under `~/.contextos/sqlite` by the same vault
+//! key, or where `[[vault]] sqlite_directory` says, under the same path rules.
+//! Everything in a state directory may be deleted, so a database is never
+//! kept inside one.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use contextos_core::{PathError, VaultRoot, VaultRootInput, VaultSet};
+use contextos_core::{PathError, VaultRoot, VaultRootInput, VaultSet, resolve_with_missing_suffix};
 use contextos_host::HostFolders;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::config::{Config, ConfigError, VaultConfig};
+use crate::record_store::VaultDirectories;
 
 /// Typed failure resolving a vault's derived-state directory.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum StateDirError {
     #[error(
-        "could not resolve the operator's home directory for derived vault state; set [[vault]] state_directory explicitly"
+        "could not resolve the operator's home directory for a vault's folders; set [[vault]] state_directory and sqlite_directory explicitly"
     )]
     HomeDirectoryUnavailable,
 }
@@ -62,7 +69,7 @@ pub(crate) fn resolve_state_directory(
     }
 }
 
-/// The vaults a configuration names, with the folders holding their databases sealed.
+/// The vaults a configuration names, with their databases sealed.
 impl TryFrom<&Config> for VaultSet {
     type Error = ConfigError;
 
@@ -88,23 +95,111 @@ impl TryFrom<&Config> for VaultSet {
     }
 }
 
-/// `set` with the folders that hold each vault's databases sealed, which matters for a state directory inside a vault:
-/// a database there is a file of the vault, and closing one opened as a file drops the locks SQLite holds on it.
+/// The name a database and everything kept beside it begin with.
+const DATABASE_NAME: &str = "bases.sqlite";
+
+/// `set` with each vault's database sealed, which matters for one kept inside a vault: it is a file of the vault, and
+/// closing one opened as a file drops the locks SQLite holds on it.
 ///
 /// # Errors
 ///
 /// Returns why a folder cannot be resolved.
 fn sealing_databases(mut set: VaultSet, vaults: &[VaultConfig]) -> Result<VaultSet, PathError> {
     for vault in vaults {
-        // A state directory that cannot be found holds no database, and the server says so when it needs one.
-        let Ok(state) = resolve_state_directory(vault.state_directory.as_deref(), &vault.path) else {
+        // A folder that cannot be found holds no database, and the server says so when it needs one.
+        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &vault.path) else {
             continue;
         };
-        for folder in ["records", "rebuild"] {
-            set = set.sealing(&state.join(folder))?;
-        }
+        set = set.sealing_names(&directory, DATABASE_NAME)?;
     }
     Ok(set)
+}
+
+/// Resolves where one vault's record database is kept, by the path rules of [`resolve_state_directory`].
+///
+/// # Errors
+///
+/// As [`resolve_state_directory`].
+pub(crate) fn resolve_sqlite_directory(
+    override_directory: Option<&Path>,
+    vault_root: &Path,
+) -> Result<PathBuf, StateDirError> {
+    if let Some(path) = override_directory {
+        return resolve_state_directory(Some(path), vault_root);
+    }
+    let folders = HostFolders::detect().ok_or(StateDirError::HomeDirectoryUnavailable)?;
+    Ok(vault_sqlite_directory(&default_state_root(folders.home()), vault_root))
+}
+
+fn vault_sqlite_directory(app_data_root: &Path, vault_root: &Path) -> PathBuf {
+    app_data_root.join("sqlite").join(vault_state_key(vault_root))
+}
+
+/// A path as it is compared with another: resolved as far as it exists, and as given where it cannot be inspected.
+fn resolved(path: &Path) -> PathBuf {
+    resolve_with_missing_suffix(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The state directories of every vault, resolved. One that cannot be found holds nothing.
+fn state_directories_of(vaults: &[VaultConfig]) -> Vec<PathBuf> {
+    vaults
+        .iter()
+        .filter_map(|vault| resolve_state_directory(vault.state_directory.as_deref(), &vault.path).ok())
+        .map(|path| resolved(&path))
+        .collect()
+}
+
+/// Where each vault keeps its derived state and its database, in configuration order. A default database folder that
+/// falls inside some vault's state directory is given as `None`, so that only the bases that need it are refused.
+///
+/// Each is [`StateDirError::HomeDirectoryUnavailable`] when a default is needed and there is no home directory.
+pub(crate) fn vault_directories<'a>(
+    vaults: &[VaultConfig],
+    roots: impl Iterator<Item = &'a VaultRoot>,
+) -> Vec<Result<VaultDirectories, StateDirError>> {
+    let states = state_directories_of(vaults);
+    vaults
+        .iter()
+        .zip(roots)
+        .map(|(vault, root)| {
+            let state = resolve_state_directory(vault.state_directory.as_deref(), root.path())?;
+            let database = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), root.path())?;
+            let exposed = states.iter().any(|state| resolved(&database).starts_with(state));
+            Ok(VaultDirectories {
+                state,
+                sqlite: (!exposed).then_some(database),
+            })
+        })
+        .collect()
+}
+
+/// Refuses a configured database folder that lies in a state directory, or that two vaults would share.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::SqliteDirectoryInState`] or [`ConfigError::SqliteDirectoryShared`].
+pub(crate) fn check_sqlite_directories(vaults: &[VaultConfig]) -> Result<(), ConfigError> {
+    let states = state_directories_of(vaults);
+    let mut held: Vec<(PathBuf, &VaultConfig)> = Vec::new();
+    for vault in vaults {
+        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &vault.path) else {
+            continue;
+        };
+        let directory = resolved(&directory);
+        if vault.sqlite_directory.is_some() && states.iter().any(|state| directory.starts_with(state)) {
+            return Err(ConfigError::SqliteDirectoryInState {
+                vault: vault.path.clone(),
+            });
+        }
+        if let Some((_, other)) = held.iter().find(|(other, _)| *other == directory) {
+            return Err(ConfigError::SqliteDirectoryShared {
+                vault: vault.path.clone(),
+                other: other.path.clone(),
+            });
+        }
+        held.push((directory, vault));
+    }
+    Ok(())
 }
 
 fn default_state_directory(vault_root: &Path) -> Result<PathBuf, StateDirError> {
@@ -142,62 +237,5 @@ fn vault_state_key(vault_root: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_vault_root_always_resolves_to_the_same_key() {
-        let first = vault_state_key(Path::new("vaults/vault"));
-        let second = vault_state_key(Path::new("vaults/vault"));
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn different_vault_roots_resolve_to_different_keys() {
-        let vault = vault_state_key(Path::new("vaults/vault"));
-        let other = vault_state_key(Path::new("vaults/other"));
-        assert_ne!(vault, other);
-    }
-
-    #[test]
-    fn key_is_a_lowercase_sha256_hex_digest() {
-        let key = vault_state_key(Path::new("vaults/vault"));
-        assert_eq!(key.len(), 64);
-        assert!(key.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-    }
-
-    #[test]
-    fn default_directory_is_scoped_under_the_state_root_and_a_vaults_segment() {
-        let state_root = Path::new("state-root");
-        let resolved = vault_state_directory(state_root, Path::new("vaults/vault"));
-        assert!(resolved.starts_with(state_root.join("vaults")));
-    }
-
-    #[test]
-    fn default_state_root_is_a_hidden_directory_under_the_home_directory_not_a_platform_app_data_directory() {
-        let home_dir = Path::new("/home/example");
-        let resolved = default_state_root(home_dir);
-        assert_eq!(resolved, home_dir.join(".contextos"));
-    }
-
-    #[test]
-    fn override_uses_an_absolute_path_exactly() -> Result<(), Box<dyn std::error::Error>> {
-        let vault_root = tempfile::tempdir()?;
-        let custom_state = tempfile::tempdir()?;
-
-        let resolved = resolve_state_directory(Some(custom_state.path()), vault_root.path())?;
-
-        assert_eq!(resolved, custom_state.path());
-        Ok(())
-    }
-
-    #[test]
-    fn override_resolves_a_relative_path_against_the_vault_root() -> Result<(), Box<dyn std::error::Error>> {
-        let vault_root = tempfile::tempdir()?;
-
-        let resolved = resolve_state_directory(Some(Path::new(".contextos")), vault_root.path())?;
-
-        assert_eq!(resolved, vault_root.path().join(".contextos"));
-        Ok(())
-    }
-}
+#[path = "state_dir_test.rs"]
+mod tests;

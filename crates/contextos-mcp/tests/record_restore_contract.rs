@@ -11,7 +11,7 @@ use support::record_vault::{BoxError, RecordVault, book, call, ok};
 /// Two books with their notes, committed, and then both changed; with the commit.
 async fn changed_books() -> Result<(RecordVault, ContextOsServer, String), BoxError> {
     let vault = RecordVault::declared(NOTES)?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].git.enabled = true;
     let server = ContextOsServer::try_from(config)?;
     ok(&server, "git_init", json!({})).await?;
@@ -61,9 +61,7 @@ async fn restoring_generated_notes_restores_their_records() -> Result<(), BoxErr
 #[tokio::test]
 async fn a_restore_over_a_base_whose_database_is_gone_says_so_and_how_to_mend_it() -> Result<(), BoxError> {
     let (vault, server, baseline) = changed_books().await?;
-    for database in vault.databases()? {
-        std::fs::remove_file(database)?;
-    }
+    std::fs::remove_file(vault.database())?;
 
     let (failed, body) = restore(&server, FIRST, &baseline).await?;
 
@@ -72,7 +70,7 @@ async fn a_restore_over_a_base_whose_database_is_gone_says_so_and_how_to_mend_it
     assert!(
         body["remediation"]
             .as_str()
-            .is_some_and(|text| text.starts_with("Restore the database")),
+            .is_some_and(|text| text.starts_with("Restore bases.sqlite")),
         "{body}"
     );
     Ok(())

@@ -1,26 +1,34 @@
-//! Keeps a base's records in SQLite: the columns its template declares, and the database that holds them.
+//! Keeps the records of a vault's bases in SQLite: one database for the vault, holding a register of its bases, a
+//! records table for each, and the columns, counters, and generated notes of them all.
 
+mod base_id;
 mod columns;
 mod condition;
+mod connection;
 mod copy;
+mod database;
 mod error;
 mod exports;
-mod identity;
-mod marker;
+mod layout;
 mod patience;
+mod rebuild;
+mod records;
+mod register;
 mod replace;
-mod store;
+mod values;
+mod writes;
 
+#[cfg(test)]
+mod test_support;
+
+pub use base_id::{BaseId, InvalidBaseId, NewBaseId};
 pub use columns::{ColumnType, RecordColumn, RecordColumns, RecordColumnsError};
 pub use condition::{DatabaseCondition, inspect_database};
 pub use copy::{CopyChanges, NoteCopy};
+pub use database::{Access, DataVersion, VaultDatabase, database_file};
 pub use error::RecordsError;
 pub use exports::{Export, Exporting};
-pub use identity::{
-    DatabaseId, DatabaseRole, DatabaseSummary, InvalidDatabaseId, NewDatabase, Owner, RecordsFolderListing,
-    claim_database, database_file, database_ids, database_summary, database_summary_as, list_records_folder,
-    record_paths, record_paths_as,
-};
-pub use marker::{PrimaryMarker, mark_primary, marker_files, primaries, unmark};
-pub use replace::{HostFiles, PlacesFiles, Replacement};
-pub use store::{Access, Record, RecordDatabase, RecordEntry, SqliteRecords, StoredRecord};
+pub use rebuild::{Rebuild, Salvage, SalvagedBase, survey_damaged};
+pub use records::{BaseRecords, Record, RecordEntry, StoredRecord};
+pub use register::{BaseLocation, BaseRole, BaseSummary, NewBase, RegisteredBase};
+pub use replace::{HostFiles, PlacesFiles};

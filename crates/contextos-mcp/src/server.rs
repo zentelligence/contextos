@@ -293,12 +293,16 @@ impl ContextOsServer {
             clock: time,
             zone: OperatorTimeZone::try_from(&value.server)?,
         });
-        let state_directories = compose::state_directories(&value, &roots)?;
+        let directories = compose::directories(&value, &roots)?;
+        let state_directories: Vec<std::path::PathBuf> = directories
+            .iter()
+            .map(|directories| directories.state.clone())
+            .collect();
         let compose::RecordFilesystems {
             records,
             tools,
             derived: filesystem,
-        } = compose::with_records(compose::filesystem(&value, &roots)?, &roots, &state_directories, &clock);
+        } = compose::with_records(compose::filesystem(&value, &roots)?, &roots, &directories, &clock);
         let plain_mutations = FilesystemService::from(FilesystemServiceConfig {
             filesystem: filesystem.clone(),
             clock: clock.clone(),

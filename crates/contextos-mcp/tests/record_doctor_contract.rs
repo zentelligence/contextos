@@ -6,8 +6,7 @@ use contextos_mcp::ContextOsServer;
 use serde_json::{Value, json};
 use support::record_copy::{COPIED, holding, written};
 use support::record_lost::{
-    BASE, FIRST, SECOND, books, damage, database_path, files, finding, findings, lose, noted, rebuild, record_state,
-    resolve, text,
+    BASE, FIRST, SECOND, books, damage, files, finding, findings, lose, noted, rebuild, record_state, resolve, text,
 };
 use support::record_notes::{WITHOUT_NOTES, server};
 use support::record_vault::{BoxError, READING_BASE, RecordVault, SQLITE};
@@ -113,7 +112,7 @@ async fn a_damaged_database_is_reported() -> Result<(), BoxError> {
 #[tokio::test]
 async fn a_database_cut_short_is_damaged() -> Result<(), BoxError> {
     let vault = noted().await?;
-    let file = database_path(&vault)?;
+    let file = vault.database();
     let bytes = std::fs::read(&file)?;
     std::fs::write(&file, &bytes[..bytes.len() / 2])?;
 
@@ -161,7 +160,7 @@ async fn a_lost_database_with_no_notes_has_only_restoring_it() -> Result<(), Box
 async fn a_locked_database_is_not_called_damaged() -> Result<(), BoxError> {
     let vault = noted().await?;
     let server = server(&vault)?;
-    let holder = rusqlite::Connection::open(database_path(&vault)?)?;
+    let holder = rusqlite::Connection::open(vault.database())?;
     holder.execute_batch("BEGIN EXCLUSIVE")?;
 
     let found = finding(&server, "record_database_unreadable").await?;
@@ -176,12 +175,12 @@ async fn a_locked_database_is_not_called_damaged() -> Result<(), BoxError> {
 async fn a_database_of_another_layout_or_an_empty_file_is_unreadable_and_not_offered_a_rebuild() -> Result<(), BoxError>
 {
     let vault = noted().await?;
-    rusqlite::Connection::open(database_path(&vault)?)?.pragma_update(None, "user_version", 99)?;
+    rusqlite::Connection::open(vault.database())?.pragma_update(None, "user_version", 99)?;
     let found = looked(&vault, &server(&vault)?, "record_database_unreadable").await?;
     assert_fails(&found, "records/database-incompatible");
     assert!(!offers_rebuild(&found), "{found}");
 
-    std::fs::write(database_path(&vault)?, b"")?;
+    std::fs::write(vault.database(), b"")?;
     let found = looked(&vault, &server(&vault)?, "record_database_unreadable").await?;
     assert_fails(&found, "records/database-incompatible");
     assert!(text(&found, "message").contains("empty"), "{found}");
@@ -194,7 +193,7 @@ async fn a_database_without_read_permission_is_unreadable() -> Result<(), BoxErr
     use std::os::unix::fs::PermissionsExt;
     let vault = noted().await?;
     let server = server(&vault)?;
-    let file = database_path(&vault)?;
+    let file = vault.database();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
     // A privileged user reads it regardless, and then there is nothing to report.
     if std::fs::File::open(&file).is_ok() {
@@ -221,7 +220,7 @@ async fn a_copy_of_a_base_is_reported() -> Result<(), BoxError> {
 
     assert_eq!(text(&found, "status"), "fail", "{found}");
     assert!(text(&found, "message").contains("copy/reading.base"), "{found}");
-    assert!(text(&found, "message").contains("records/database-shared"), "{found}");
+    assert!(text(&found, "message").contains("records/base-copied"), "{found}");
     Ok(())
 }
 
@@ -245,31 +244,8 @@ async fn a_base_whose_sidecar_no_longer_names_its_database_is_reported() -> Resu
 
     let found = looked(&vault, &server(&vault)?, "record_database_unnamed").await?;
 
-    assert_fails(&found, "records/database-unnamed");
+    assert_fails(&found, "records/primary-changed");
     Ok(())
-}
-
-#[tokio::test]
-async fn two_databases_for_one_base_with_no_id_are_reported() -> Result<(), BoxError> {
-    let vault = noted().await?;
-    let sidecar = vault.file("memory/reading.md")?;
-    let without_id: String = sidecar
-        .lines()
-        .filter(|line| !line.starts_with("database_id"))
-        .flat_map(|line| [line, "\n"])
-        .collect();
-    vault.put("memory/reading.md", &without_id)?;
-    let file = database_path_of(&vault)?;
-    std::fs::copy(&file, file.with_file_name("00000000000000000000000000000000.sqlite"))?;
-
-    let found = looked(&vault, &server(&vault)?, "record_database_ambiguous").await?;
-
-    assert_fails(&found, "records/database-ambiguous");
-    Ok(())
-}
-
-fn database_path_of(vault: &RecordVault) -> Result<std::path::PathBuf, BoxError> {
-    Ok(vault.databases()?.into_iter().next().ok_or("no database")?)
 }
 
 #[tokio::test]
@@ -319,7 +295,7 @@ async fn the_copy_left_by_a_base_of_notes_is_only_noted() -> Result<(), BoxError
 async fn an_unmanaged_vault_has_its_record_databases_checked() -> Result<(), BoxError> {
     let vault = noted().await?;
     lose(&vault)?;
-    let mut config = RecordVault::config(vault.vault.path(), vault.state.path())?;
+    let mut config = vault.configured()?;
     config.vaults[0].managed = false;
     let server = ContextOsServer::try_from(config)?;
 
@@ -332,7 +308,7 @@ async fn an_unmanaged_vault_has_its_record_databases_checked() -> Result<(), Box
 async fn a_journal_still_to_be_played_back_is_reported_and_left_to_be_played() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
     let server = server(&vault)?;
-    let mut journal = database_path(&vault)?.into_os_string();
+    let mut journal = vault.database().into_os_string();
     journal.push("-journal");
     std::fs::write(journal, [1_u8; 64])?;
 
@@ -349,7 +325,7 @@ async fn a_journal_still_to_be_played_back_is_reported_and_left_to_be_played() -
 async fn a_dry_run_rebuild_leaves_a_journal_still_to_be_played_back() -> Result<(), BoxError> {
     let vault = books(WITHOUT_NOTES).await?;
     let server = server(&vault)?;
-    let mut journal = database_path(&vault)?.into_os_string();
+    let mut journal = vault.database().into_os_string();
     journal.push("-journal");
     std::fs::write(journal, [1_u8; 64])?;
     let before = record_state(&vault)?;

@@ -2,18 +2,14 @@
 //! it is a warning on a change that stands, and it can always be built again.
 
 use std::collections::{BTreeSet, hash_map::Entry};
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use contextos_core::{Clock, VaultRootId};
-use contextos_records::{
-    CopyChanges, DatabaseId, DatabaseRole, NewDatabase, NoteCopy, Owner, RecordDatabase, RecordsError, SqliteRecords,
-    database_summary, unmark,
-};
+use contextos_records::{BaseRecords, BaseRole, CopyChanges, NoteCopy, RecordsError};
 
 use super::VaultRecords;
 use super::declaration::{CopyBase, SqliteBase};
 use super::error::{NAMED_UNFIT, RecordIssue};
-use super::identity::{Stamp, holds};
 use super::notes::NotesOutcome;
 use super::scan::Scanned;
 
@@ -22,11 +18,10 @@ const UNFIT: &str = "records/note-unfit";
 /// The database could not be brought up to date with the notes. It is tried again at the next write to the base.
 const FAILED: &str = "records/copy-failed";
 
-/// A base of notes that keeps a copy, and whether another base holds the database it names.
+/// A base of notes that keeps a copy.
 pub(super) struct Copying<'a> {
     pub(super) base: &'a str,
     pub(super) copy: &'a CopyBase,
-    pub(super) shared: bool,
 }
 
 impl VaultRecords {
@@ -41,10 +36,6 @@ impl VaultRecords {
     ) {
         let name = copying.base;
         let kept = match copying.copy {
-            _ if copying.shared => {
-                let issue = RecordIssue::DatabaseShared { base: name.to_owned() };
-                Err(format!("{}: {issue}", issue.code()))
-            }
             Err(issue) => Err(format!("{}: {issue}", issue.code())),
             Ok(base) => self
                 .copy(root, base)
@@ -92,84 +83,63 @@ impl VaultRecords {
     /// Copies the base's notes, returning those that could not be.
     fn copy(&self, root: VaultRootId, base: &SqliteBase) -> Result<Vec<(String, String)>, RecordIssue> {
         let scanned = self.scan(root, base)?;
-        let (id, _) = self.copy_into(root, base, &scanned)?;
-        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::Stamp {
-            base: base.base.clone(),
+        let base = self.copy_base(root, base)?;
+        self.copy_records(root, &base, |records| {
+            self.fill(records, &base, &scanned, |records, changes| {
+                Ok(records.apply_copies(changes)?)
+            })
         })?;
-        // Confirmed still a copy, so a marker left by a promotion that stopped short must not outlast it.
-        unmark(vault.state_directory, &id)?;
-        self.stamp(
-            vault,
-            Stamp {
-                base,
-                id: &id,
-                copy: true,
-            },
-        )?;
+        self.name_in_sidecar(root, &base)?;
         Ok(scanned.unfit.0)
     }
 
-    /// Makes the base's secondary database hold exactly the fit notes, creating or replacing it as needed, with every
-    /// count at least the sidecar's and the highest key copied. A primary database is never touched.
-    pub(super) fn copy_into(
+    /// The base registered as a copy, at its present path. A base whose records the database alone holds is never one.
+    pub(super) fn copy_base(&self, root: VaultRootId, base: &SqliteBase) -> Result<Arc<SqliteBase>, RecordIssue> {
+        let base = self.registered(root, base, BaseRole::Copy)?;
+        if base.row.as_ref().is_some_and(|row| row.role == BaseRole::Primary) {
+            return Err(RecordIssue::PrimaryChanged {
+                base: base.base.clone(),
+            });
+        }
+        self.claim(root, &base)?;
+        Ok(base)
+    }
+
+    /// Runs `operation` on the records of a copy, emptied first when its template no longer fits what it holds.
+    pub(super) fn copy_records<T>(
         &self,
         root: VaultRootId,
         base: &SqliteBase,
-        scanned: &Scanned,
-    ) -> Result<(DatabaseId, SqliteRecords), RecordIssue> {
-        let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::Stamp {
+        operation: impl FnOnce(&mut BaseRecords<'_>) -> Result<T, RecordIssue>,
+    ) -> Result<T, RecordIssue> {
+        let row = base.row.as_ref().ok_or_else(|| RecordIssue::Stamp {
             base: base.base.clone(),
         })?;
-        let held = match &base.id {
-            Some(id) => Some(id.clone()),
-            None => self.adoptable(root, &base.base)?,
-        };
-        let summary = match &held {
-            Some(id) => database_summary(vault.state_directory, id)?,
-            None => None,
-        };
-        let id = held.unwrap_or_else(|| {
-            DatabaseId::from(NewDatabase {
-                base: &base.base,
-                at: self.clock.now(),
+        self.database(root, &base.base)?
+            .with(super::access(), |database| {
+                let Some((database, _)) = database else {
+                    return Err(RecordsError::Missing.into());
+                };
+                if let Err(error) = database.records_of(&row.id, &base.columns) {
+                    if !matches!(error, RecordsError::ColumnChanged { .. }) {
+                        return Err(error.into());
+                    }
+                    database.reset_copy(&row.id, &base.columns)?;
+                }
+                operation(&mut database.records_of(&row.id, &base.columns)?)
             })
-        });
-        let database = RecordDatabase {
-            state_directory: vault.state_directory.to_path_buf(),
-            id: id.clone(),
-            owner: Owner::from(base),
-            columns: base.columns.clone(),
-            role: DatabaseRole::Secondary,
-        };
-        let mut records = match summary {
-            None => SqliteRecords::create(database)?,
-            Some(summary) if summary.role == DatabaseRole::Primary => {
-                return Err(RecordIssue::PrimaryChanged {
-                    base: base.base.clone(),
-                });
-            }
-            Some(summary) if summary.owner.base != base.base && holds(vault, &summary.owner.base, &id) => {
-                return Err(RecordIssue::DatabaseShared {
-                    base: base.base.clone(),
-                });
-            }
-            Some(_) => match SqliteRecords::open(database.clone()) {
-                Err(RecordsError::ColumnChanged { .. }) => SqliteRecords::replace(database)?,
-                opened => opened?,
-            },
-        };
-        self.fill(&mut records, base, scanned)?;
-        Ok((id, records))
+            .map_err(|issue| issue.about(&base.base))
     }
 
-    /// Makes `records` hold exactly the fit notes, with every count at least the sidecar's and the highest key copied.
-    pub(super) fn fill(
+    /// Hands `apply` the changes that leave the records holding exactly the fit notes, with every count at least the
+    /// sidecar's and the highest key copied.
+    pub(super) fn fill<T>(
         &self,
-        records: &mut SqliteRecords,
+        records: &mut BaseRecords<'_>,
         base: &SqliteBase,
         scanned: &Scanned,
-    ) -> Result<(), RecordIssue> {
-        records.claim(&Owner::from(base))?;
+        apply: impl FnOnce(&mut BaseRecords<'_>, CopyChanges<'_>) -> Result<T, RecordIssue>,
+    ) -> Result<T, RecordIssue> {
         let copies = records.copies()?;
         let unchanged: BTreeSet<&str> = scanned
             .fit
@@ -194,11 +164,13 @@ impl VaultRecords {
                 copied: self.clock.now(),
             })
             .collect();
-        records.apply_copies(CopyChanges {
-            stale: &stale,
-            notes: &notes,
-            counts: &base.numbers,
-        })?;
-        Ok(())
+        apply(
+            records,
+            CopyChanges {
+                stale: &stale,
+                notes: &notes,
+                counts: &base.numbers,
+            },
+        )
     }
 }

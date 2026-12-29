@@ -70,7 +70,7 @@ async fn assert_unmoved(vault: &RecordVault, server: &ContextOsServer) -> Result
 #[tokio::test]
 async fn moving_a_base_takes_its_sidecar_along_as_one_operation() -> Result<(), BoxError> {
     let (vault, server) = one_book().await?;
-    let id = vault.database_id("memory/reading.md")?;
+    let id = vault.base_id("memory/reading.md")?;
 
     ok(
         &server,
@@ -82,7 +82,7 @@ async fn moving_a_base_takes_its_sidecar_along_as_one_operation() -> Result<(), 
     assert!(vault.path("bases/books.base").is_file());
     assert!(!vault.path("memory/reading.base").exists());
     assert!(!vault.path("memory/reading.md").exists());
-    assert_eq!(vault.database_id("bases/books.md")?, id);
+    assert_eq!(vault.base_id("bases/books.md")?, id);
     server.flush_substrates()?;
     let logged = log(&vault)?;
     let moves: Vec<&str> = logged.lines().filter(|line| line.contains("bases/books")).collect();
@@ -216,16 +216,14 @@ async fn a_base_is_deleted_only_once_its_database_holds_no_record() -> Result<()
     ok(&server, "fs_delete_file", deleting("memory/reading.base")).await?;
     assert!(vault.path("memory/reading.md").is_file(), "the sidecar is left");
     ok(&server, "fs_delete_file", deleting("memory/reading.md")).await?;
-    assert_eq!(vault.databases()?.len(), 1, "no path deletes a database");
+    assert_eq!(vault.register()?.len(), 1, "no path deletes a database");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_base_whose_database_is_missing_is_not_deleted() -> Result<(), BoxError> {
     let (vault, server) = one_book().await?;
-    for database in vault.databases()? {
-        std::fs::remove_file(database)?;
-    }
+    std::fs::remove_file(vault.database())?;
 
     assert_eq!(
         refused(&server, "fs_delete_file", deleting("memory/reading.base")).await?,

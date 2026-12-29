@@ -1,7 +1,8 @@
-//! What one base declares about where its records are kept, read from its `.base` file, its sidecar, and, for a base
-//! that keeps them in SQLite, the template that declares their columns.
+//! What one base's own files say about where its records are kept: its `.base` file, its sidecar, and, for a base that
+//! keeps them in SQLite, the template that declares their columns. Which rows of the vault's database are the base's is
+//! judged separately, from what is read here.
 
-use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,23 +12,14 @@ use contextos_obsidian::{
     BaseDocument, BaseSidecar, BaseSidecarError, FrontmatterDocument, RecordStore as DeclaredStore, RecordsFolder,
     records_folder,
 };
-use contextos_records::{
-    Access, DatabaseId, DatabaseRole, DatabaseSummary, RecordColumns, RecordsError, database_ids, database_summary_as,
-    record_paths_as,
-};
+use contextos_records::{BaseId, BaseLocation, RecordColumns, RegisteredBase};
 use serde_json::{Map, Value};
 
 use super::error::RecordIssue;
-use super::identity::holds;
 use crate::tools::base_record_template::{TemplateProblem, TemplateReader, TemplateSpec, TemplateVault};
 
-/// The sidecar key holding the permanent id of a base's database, which the server stamps once it has created it.
-pub(super) const DATABASE_ID: &str = "database_id";
-
-/// The sidecar key the server sets to [`COPY_ROLE`] beside the id of a database that only copies the base's notes, and
-/// removes before making that database primary. Without it a database that is gone is never built again.
-pub(super) const DATABASE_ROLE: &str = "database_role";
-pub(super) const COPY_ROLE: &str = "secondary";
+/// The sidecar key holding the permanent id of a base, which the server stamps once it has registered it.
+pub(super) const BASE_ID: &str = "base_id";
 
 /// One vault's files as declarations are read from them: the plain files, never the records.
 #[derive(Clone, Copy)]
@@ -35,8 +27,6 @@ pub(super) struct DeclaringVault<'a> {
     pub(super) files: &'a Filesystem,
     pub(super) roots: &'a VaultSet,
     pub(super) root: &'a VaultRoot,
-    pub(super) state_directory: &'a Path,
-    pub(super) access: Access,
 }
 
 impl DeclaringVault<'_> {
@@ -59,81 +49,7 @@ impl DeclaringVault<'_> {
         Some((text.into_owned(), exact))
     }
 
-    /// What the database `id` says of itself, or `None` when there is none.
-    pub(super) fn summary(&self, id: &DatabaseId) -> Result<Option<DatabaseSummary>, RecordsError> {
-        database_summary_as(self.access, self.state_directory, id)
-    }
-
-    /// The databases that record the base at `base` as their owner and hold the only full copy of records.
-    fn primaries_owned_by(&self, base: &str) -> Vec<DatabaseId> {
-        let mut owned = self.databases_owned_by(base);
-        owned.retain(|id| matches!(self.summary(id), Ok(Some(summary)) if summary.role == DatabaseRole::Primary));
-        owned
-    }
-
-    /// Whether the database `id` is a base's primary store. When it can be asked, it answers for itself. One that is
-    /// gone or cannot be read is taken to be primary unless the sidecar is `marked` as holding a copy's id.
-    pub(super) fn holds_primary(&self, id: &DatabaseId, marked: bool) -> bool {
-        match self.summary(id) {
-            Ok(Some(summary)) => summary.role == DatabaseRole::Primary,
-            Ok(None) => !marked,
-            Err(error) => {
-                tracing::warn!(code = error.code(), "a record database could not be read");
-                !marked
-            }
-        }
-    }
-
-    /// The records folder the filters of the `.base` file at `base` name.
-    pub(super) fn declared_folder(&self, base: &str) -> Option<Folder> {
-        let (text, _) = self.text(base)?;
-        Folder::named_by(&BaseDocument::try_from(text.as_str()).ok()?)
-    }
-
-    /// The folder the primary database `id` last had its records in, when `folder` does not hold every one of them.
-    fn folder_left(&self, base: &str, id: &DatabaseId, folder: &Folder) -> FolderCheck {
-        // A database that cannot be read says so when it is used.
-        let Ok(Some(summary)) = self.summary(id) else {
-            return FolderCheck::NotMade;
-        };
-        // Another base's own database is not this one's to follow: the base naming it is a copy, whose own folder is
-        // the one to refuse.
-        if summary.owner.base != base && holds(*self, &summary.owner.base, id) {
-            return FolderCheck::Holds;
-        }
-        let recorded = Folder {
-            path: summary.owner.folder,
-            includes_subfolders: summary.owner.includes_subfolders,
-        };
-        if summary.role != DatabaseRole::Primary || recorded == *folder {
-            return FolderCheck::Holds;
-        }
-        match record_paths_as(self.access, self.state_directory, id) {
-            Ok(paths) if paths.iter().any(|path| !folder.holds(path)) => FolderCheck::Left(recorded),
-            Ok(_) => FolderCheck::Holds,
-            Err(_) => FolderCheck::NotMade,
-        }
-    }
-
-    /// The databases that record the base at `base` as their owner. One that cannot be read can be attributed to no
-    /// base, so it is passed over.
-    pub(super) fn databases_owned_by(&self, base: &str) -> Vec<DatabaseId> {
-        let ids = database_ids(self.state_directory).unwrap_or_else(|error| {
-            tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
-            BTreeSet::default()
-        });
-        ids.into_iter()
-            .filter(|id| match self.summary(id) {
-                Ok(summary) => summary.is_some_and(|summary| summary.owner.base == base),
-                Err(error) => {
-                    tracing::warn!(code = error.code(), "a record database could not be read");
-                    false
-                }
-            })
-            .collect()
-    }
-
-    /// What the file at `sidecar` says about a record database, or `None` when there is no such file.
+    /// What the file at `sidecar` says about where records are kept, or `None` when there is no such file.
     pub(super) fn sidecar_facts(&self, sidecar: &str) -> Option<SidecarFacts> {
         if !self.root.path().join(sidecar).is_file() {
             return None;
@@ -148,49 +64,21 @@ impl DeclaringVault<'_> {
             });
         };
         let frontmatter = document.frontmatter();
-        let named_sqlite = frontmatter.get("primary").and_then(Value::as_str) == Some("sqlite");
-        let id = frontmatter
-            .get(DATABASE_ID)
-            .map_or(HeldId::Absent, |value| match SidecarId::from(value).0 {
-                Some(id) => HeldId::Valid(id),
-                None => HeldId::Invalid,
-            });
-        // Where the sidecar does not say so, the database it names may still be a primary one.
-        let sqlite = named_sqlite
-            || match &id {
-                HeldId::Absent => false,
-                HeldId::Invalid => true,
-                HeldId::Valid(id) => self.holds_primary(id, marked_copy(frontmatter)),
-            };
-        Some(SidecarFacts::Read { sqlite, id })
+        Some(SidecarFacts::Read {
+            sqlite: frontmatter.get("primary").and_then(Value::as_str) == Some("sqlite"),
+            id: HeldId::from(frontmatter),
+        })
     }
 }
 
-/// Whether the database could be asked if the folder holds all its records. Unanswered, the declaration is to be read
-/// again, so that a folder changed meanwhile is not taken for the records'.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Asked {
-    Answered,
-    Unanswered,
-}
-
-/// Whether the folder a base names holds all its database's records.
-enum FolderCheck {
-    Holds,
-    /// Some are in the folder the database records.
-    Left(Folder),
-    /// The database could not be asked.
-    NotMade,
-}
-
-/// What a sidecar says about a record database, read without judging the rest of its declaration.
+/// What a sidecar says about where records are kept, read without judging the rest of its declaration.
 pub(super) enum SidecarFacts {
     Read { sqlite: bool, id: HeldId },
     Unreadable { sqlite: bool },
 }
 
 impl SidecarFacts {
-    /// Whether the sidecar is that of a base of records.
+    /// Whether the sidecar declares SQLite the primary store.
     pub(super) const fn is_sqlite(&self) -> bool {
         match self {
             Self::Read { sqlite, .. } | Self::Unreadable { sqlite } => *sqlite,
@@ -198,7 +86,7 @@ impl SidecarFacts {
     }
 
     /// The valid id the sidecar holds.
-    pub(super) const fn id(&self) -> Option<&DatabaseId> {
+    pub(super) const fn id(&self) -> Option<&BaseId> {
         match self {
             Self::Read {
                 id: HeldId::Valid(id), ..
@@ -206,22 +94,47 @@ impl SidecarFacts {
             _ => None,
         }
     }
+
+    /// Whether the sidecar holds anything under `base_id`.
+    pub(super) const fn names_a_base(&self) -> bool {
+        matches!(
+            self,
+            Self::Read {
+                id: HeldId::Invalid | HeldId::Valid(_),
+                ..
+            }
+        )
+    }
 }
 
-/// What a sidecar holds as its `database_id`.
+/// What a sidecar holds as its `base_id`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum HeldId {
+    #[default]
     Absent,
     /// Something that is not an id.
     Invalid,
-    Valid(DatabaseId),
+    Valid(BaseId),
 }
 
-/// A sidecar's `database_id`, checked before it can name a file.
-struct SidecarId(Option<DatabaseId>);
+impl HeldId {
+    pub(super) const fn valid(&self) -> Option<&BaseId> {
+        match self {
+            Self::Valid(id) => Some(id),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
+}
 
-impl From<&Value> for SidecarId {
-    fn from(value: &Value) -> Self {
-        Self(value.as_str().and_then(|text| DatabaseId::try_from(text).ok()))
+impl From<&Map<String, Value>> for HeldId {
+    fn from(frontmatter: &Map<String, Value>) -> Self {
+        match frontmatter.get(BASE_ID) {
+            None | Some(Value::Null) => Self::Absent,
+            Some(value) => value
+                .as_str()
+                .and_then(|text| BaseId::try_from(text).ok())
+                .map_or(Self::Invalid, Self::Valid),
+        }
     }
 }
 
@@ -230,6 +143,15 @@ impl From<&Value> for SidecarId {
 pub(super) struct Folder {
     pub(super) path: String,
     pub(super) includes_subfolders: bool,
+}
+
+impl From<&BaseLocation> for Folder {
+    fn from(location: &BaseLocation) -> Self {
+        Self {
+            path: location.folder.clone(),
+            includes_subfolders: location.includes_subfolders,
+        }
+    }
 }
 
 impl Folder {
@@ -260,35 +182,48 @@ impl Folder {
     }
 }
 
-/// A base whose records are kept in SQLite and whose declaration can be used.
+/// What the files of a base that declares a SQLite store say, when they can be used.
 #[derive(Debug)]
-pub(super) struct SqliteBase {
+pub(super) struct BaseDefinition {
     /// The `.base` file's vault-relative path.
     pub(super) base: String,
     pub(super) columns: RecordColumns,
-    /// The id of the base's database, once one has been created and the sidecar stamped with it.
-    pub(super) id: Option<DatabaseId>,
-    /// What that database said of itself when the declaration was read.
-    pub(super) ownership: Ownership,
+    /// The id the sidecar holds, once the server has stamped it.
+    pub(super) id: Option<BaseId>,
     /// The folder the base's filters confine its records to.
     pub(super) folder: Folder,
     /// Whether the sidecar counts any record written before there was a database.
     pub(super) assigned: bool,
     /// Whether every record is also written as a note at its path.
     pub(super) notes: bool,
-    /// Whether the sidecar marks the database it names as a copy of the notes.
-    pub(super) marked_copy: bool,
     /// The number the sidecar counts in each series.
     pub(super) numbers: Vec<(String, u64)>,
-    pub(super) folder_check: Asked,
 }
 
-/// Whether the database a sidecar names was a primary recording its base as owner, in which case no marker has to be
-/// asked about the base.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Ownership {
-    Recorded,
-    Unrecorded,
+impl From<&BaseDefinition> for BaseLocation {
+    fn from(definition: &BaseDefinition) -> Self {
+        Self {
+            path: definition.base.clone(),
+            folder: definition.folder.path.clone(),
+            includes_subfolders: definition.folder.includes_subfolders,
+        }
+    }
+}
+
+/// A base that declares a SQLite store, with the row of the vault's database that is its own.
+#[derive(Clone, Debug)]
+pub(super) struct SqliteBase {
+    pub(super) definition: Arc<BaseDefinition>,
+    /// `None` for a base that is new and not yet registered.
+    pub(super) row: Option<RegisteredBase>,
+}
+
+impl Deref for SqliteBase {
+    type Target = BaseDefinition;
+
+    fn deref(&self) -> &BaseDefinition {
+        &self.definition
+    }
 }
 
 /// A base of notes that keeps a copy of them in SQLite, or why that copy cannot be kept.
@@ -306,19 +241,37 @@ pub(super) enum Declaration {
     Unusable(Arc<RecordIssue>),
 }
 
-/// One base as last read.
-#[derive(Debug)]
-pub(super) struct Declared {
-    pub(super) declaration: Declaration,
+/// The store the sidecar's own storage keys name.
+#[derive(Clone, Debug, Default)]
+pub(super) enum Storage {
+    #[default]
+    Notes,
+    /// Notes hold the records, and SQLite is to keep a copy.
+    Copy(Result<Arc<BaseDefinition>, Arc<RecordIssue>>),
+    Primary(Result<Arc<BaseDefinition>, Arc<RecordIssue>>),
+    /// A declaration that cannot be served whatever the database says.
+    Refused(Arc<RecordIssue>),
+    /// The sidecar cannot be read; `records` is whether it still visibly speaks of a database.
+    Unreadable {
+        records: bool,
+    },
+}
+
+/// What one base's files say, as last read.
+#[derive(Debug, Default)]
+pub(super) struct Stated {
+    pub(super) storage: Storage,
+    pub(super) id: HeldId,
     pub(super) folder: Option<Folder>,
     /// The template's vault-relative path, when one was resolved, so that a change to it is noticed.
     pub(super) template: Option<String>,
-    /// The database the sidecar names, when it names one validly.
-    pub(super) id: Option<DatabaseId>,
-    /// Whether another base holds that database, so that this one is a copy of it.
-    pub(super) copy: bool,
-    /// Whether the sidecar calls the database it names a copy of the notes.
-    pub(super) marked_copy: bool,
+}
+
+impl Stated {
+    /// Whether the files declare SQLite the base's primary store.
+    pub(super) const fn is_primary(&self) -> bool {
+        matches!(self.storage, Storage::Primary(_))
+    }
 }
 
 /// A base to read: its vault, its `.base` file, and the folder it named when last read.
@@ -333,7 +286,7 @@ pub(super) fn sidecar_of(base: &str) -> String {
     Path::new(base).with_extension("md").to_string_lossy().into_owned()
 }
 
-impl From<BaseToRead<'_>> for Declared {
+impl From<BaseToRead<'_>> for Stated {
     fn from(value: BaseToRead<'_>) -> Self {
         let BaseToRead {
             vault,
@@ -346,52 +299,32 @@ impl From<BaseToRead<'_>> for Declared {
             // A definition that no longer reads keeps claiming the folder it last named.
             _ => previous_folder,
         };
-        let mut declared = Self {
-            declaration: Declaration::Notes,
+        let mut stated = Self {
             folder,
-            template: None,
-            id: None,
-            copy: false,
-            marked_copy: false,
+            ..Self::default()
         };
         let sidecar = sidecar_of(base);
         if !vault.root.path().join(&sidecar).exists() {
-            return declared;
+            return stated;
         }
-        let unreadable =
-            || Declaration::Unusable(Arc::new(RecordIssue::UnreadableDeclaration { base: base.to_owned() }));
         let Some((text, exact)) = vault.text(&sidecar) else {
-            if !vault.primaries_owned_by(base).is_empty() {
-                declared.declaration = unreadable();
-            }
-            return declared;
+            stated.storage = Storage::Unreadable { records: false };
+            return stated;
         };
         let parsed = FrontmatterDocument::try_from(text.as_str()).ok().filter(|_| exact);
         let Some(frontmatter) = parsed.map(|document| document.frontmatter().clone()) else {
-            if mentions_records(&text) || !vault.primaries_owned_by(base).is_empty() {
-                declared.declaration = unreadable();
-            }
-            return declared;
+            stated.storage = Storage::Unreadable {
+                records: mentions_records(&text),
+            };
+            return stated;
         };
-        declared.id = frontmatter.get(DATABASE_ID).and_then(|value| SidecarId::from(value).0);
-        declared.marked_copy = marked_copy(&frontmatter);
-        let keys = StorageKeys::from(&frontmatter);
-        // A database that is primary stays so, whatever the sidecar is edited to say.
-        let reverted = matches!(keys, StorageKeys::Notes | StorageKeys::Copy)
-            && frontmatter.contains_key(DATABASE_ID)
-            && declared
-                .id
-                .as_ref()
-                .is_none_or(|id| vault.holds_primary(id, marked_copy(&frontmatter)));
-        let keys = match keys {
-            StorageKeys::Notes | StorageKeys::Copy if reverted => StorageKeys::Refused(Refusal::PrimaryChanged),
-            keys => keys,
-        };
-        let copied = match keys {
-            StorageKeys::Notes => return declared,
-            StorageKeys::Refused(refusal) => {
-                declared.declaration = Declaration::Unusable(Arc::new(refusal.issue(base)));
-                return declared;
+        stated.id = HeldId::from(&frontmatter);
+        let copied = match StorageKeys::from(&frontmatter) {
+            StorageKeys::Notes => return stated,
+            StorageKeys::Unsupported => {
+                stated.storage =
+                    Storage::Refused(Arc::new(RecordIssue::SecondaryUnsupported { base: base.to_owned() }));
+                return stated;
             }
             StorageKeys::Copy => true,
             StorageKeys::Primary => false,
@@ -402,79 +335,34 @@ impl From<BaseToRead<'_>> for Declared {
                 base: base.to_owned(),
                 source,
             }),
-            Some(Ok(_)) => {
-                sqlite_base(vault, base, &frontmatter, declared.folder.as_ref()).map(|(sqlite, template)| {
-                    declared.template = Some(template);
-                    sqlite
-                })
-            }
+            Some(Ok(_)) => sqlite_base(vault, base, &frontmatter, stated.folder.as_ref()).map(|(sqlite, template)| {
+                stated.template = Some(template);
+                sqlite
+            }),
         };
-        declared.declaration = match sqlite {
+        stated.storage = match sqlite {
             // The events base refuses SQLite in either position.
-            Err(issue @ RecordIssue::EventsUnsupported { .. }) => Declaration::Unusable(Arc::new(issue)),
-            sqlite if copied => Declaration::Copied(sqlite.map(Arc::new).map_err(Arc::new)),
-            Ok(mut sqlite) => match sqlite.id.as_ref().map(|id| vault.folder_left(base, id, &sqlite.folder)) {
-                // The folder that holds the records stays claimed, so that nothing there passes for a note.
-                Some(FolderCheck::Left(left)) => {
-                    let issue = RecordIssue::FolderChanged {
-                        base: base.to_owned(),
-                        folder: left.path.clone(),
-                    };
-                    declared.folder = Some(left);
-                    Declaration::Unusable(Arc::new(issue))
-                }
-                check => {
-                    if matches!(check, Some(FolderCheck::NotMade)) {
-                        sqlite.folder_check = Asked::Unanswered;
-                    }
-                    Declaration::Sqlite(Arc::new(sqlite))
-                }
-            },
-            Err(issue) => Declaration::Unusable(Arc::new(issue)),
+            Err(issue @ RecordIssue::EventsUnsupported { .. }) => Storage::Refused(Arc::new(issue)),
+            sqlite if copied => Storage::Copy(sqlite.map(Arc::new).map_err(Arc::new)),
+            sqlite => Storage::Primary(sqlite.map(Arc::new).map_err(Arc::new)),
         };
-        declared
+        stated
     }
-}
-
-/// Whether the sidecar marks the database it names as a copy of the notes.
-pub(super) fn marked_copy(frontmatter: &Map<String, Value>) -> bool {
-    frontmatter.get(DATABASE_ROLE).and_then(Value::as_str) == Some(COPY_ROLE)
 }
 
 /// Whether a sidecar that cannot be parsed still visibly says that a database holds the base's records.
 fn mentions_records(text: &str) -> bool {
-    let copy = text
-        .lines()
-        .any(|line| line.starts_with(DATABASE_ROLE) && line.contains(COPY_ROLE));
-    text.lines().any(|line| {
-        (line.starts_with(DATABASE_ID) && !copy) || (line.starts_with("primary:") && line.contains("sqlite"))
-    })
+    text.lines()
+        .any(|line| line.starts_with(BASE_ID) || (line.starts_with("primary:") && line.contains("sqlite")))
 }
 
 /// What the sidecar's own storage keys settle before anything else is read.
 enum StorageKeys {
     Notes,
-    /// Notes hold the records, and SQLite is to keep a copy.
     Copy,
-    Refused(Refusal),
+    Unsupported,
     /// The sidecar names a primary store other than notes, which the sidecar codec then judges.
     Primary,
-}
-
-#[derive(Clone, Copy)]
-enum Refusal {
-    Secondary,
-    PrimaryChanged,
-}
-
-impl Refusal {
-    fn issue(self, base: &str) -> RecordIssue {
-        let base = base.to_owned();
-        match self {
-            Self::Secondary => RecordIssue::SecondaryUnsupported { base },
-            Self::PrimaryChanged => RecordIssue::PrimaryChanged { base },
-        }
-    }
 }
 
 impl From<&Map<String, Value>> for StorageKeys {
@@ -485,7 +373,7 @@ impl From<&Map<String, Value>> for StorageKeys {
             None | Some(Some("none")) => {}
             Some(Some("notes")) if database_is_primary => {}
             Some(Some("sqlite")) if !database_is_primary => return Self::Copy,
-            _ => return Self::Refused(Refusal::Secondary),
+            _ => return Self::Unsupported,
         }
         if database_is_primary {
             Self::Primary
@@ -500,7 +388,7 @@ fn sqlite_base(
     base: &str,
     frontmatter: &Map<String, Value>,
     folder: Option<&Folder>,
-) -> Result<(SqliteBase, String), RecordIssue> {
+) -> Result<(BaseDefinition, String), RecordIssue> {
     let owned = || base.to_owned();
     let unusable_sidecar = |source| RecordIssue::Sidecar { base: owned(), source };
     let sidecar = BaseSidecar::try_from(frontmatter).map_err(unusable_sidecar)?;
@@ -512,14 +400,11 @@ fn sqlite_base(
         return Err(RecordIssue::EventsUnsupported { base: owned() });
     }
     let folder = folder.cloned().ok_or_else(|| RecordIssue::NoFolder { base: owned() })?;
-    let id = frontmatter
-        .get(DATABASE_ID)
-        .map(|value| {
-            SidecarId::from(value)
-                .0
-                .ok_or_else(|| RecordIssue::InvalidDatabaseId { base: owned() })
-        })
-        .transpose()?;
+    let id = match HeldId::from(frontmatter) {
+        HeldId::Absent => None,
+        HeldId::Invalid => return Err(RecordIssue::InvalidBaseId { base: owned() }),
+        HeldId::Valid(id) => Some(id),
+    };
     let declaration = sidecar.series_templates();
     let link = declaration
         .template_for(None)
@@ -541,31 +426,19 @@ fn sqlite_base(
         .map_err(unusable)?;
     let columns =
         RecordColumns::try_from(&fields).map_err(|source| RecordIssue::TemplateColumns { base: owned(), source })?;
-    let recorded = id.as_ref().is_some_and(|id| {
-        matches!(vault.summary(id), Ok(Some(summary))
-            if summary.role == DatabaseRole::Primary && summary.owner.base == base)
-    });
-    let ownership = if recorded {
-        Ownership::Recorded
-    } else {
-        Ownership::Unrecorded
-    };
     Ok((
-        SqliteBase {
-            ownership,
+        BaseDefinition {
             base: owned(),
             columns,
             id,
             folder,
             assigned: sidecar.series().iter().any(|series| series.last_id() > 0),
             notes: sidecar.storage().secondary() == Some(DeclaredStore::Notes),
-            marked_copy: marked_copy(frontmatter),
             numbers: sidecar
                 .series()
                 .iter()
                 .map(|series| (series.prefix().to_owned(), series.last_id()))
                 .collect(),
-            folder_check: Asked::Answered,
         },
         template,
     ))

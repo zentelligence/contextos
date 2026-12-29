@@ -5,23 +5,22 @@ use contextos_core::{
     VaultPathInput, VaultRoot, VaultSet,
 };
 use contextos_fs::{Filesystem, FilesystemConfig, FsLimits, default_hidden_patterns};
-use contextos_records::{
-    DatabaseId, DatabaseRole, NewDatabase, Owner, Record, RecordColumns, RecordDatabase, SqliteRecords,
-};
+use contextos_records::{BaseId, BaseLocation, BaseRole, NewBase, NewBaseId, Record, RecordColumns, VaultDatabase};
 use serde_json::json;
 use time::macros::datetime;
 
-use crate::record_store::{VaultRecords, VaultRecordsConfig};
+use crate::record_store::{VaultDirectories, VaultRecords, VaultRecordsConfig};
 use crate::server_clock::ServerClock;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn a_folder_holding_a_base_whose_database_holds_records_is_not_deleted_recursively() -> TestResult {
+fn a_folder_holding_a_base_that_holds_records_is_not_deleted_recursively() -> TestResult {
     let vault = tempfile::Builder::new().prefix("vault").tempdir()?;
     let state = tempfile::tempdir()?;
+    let sqlite = tempfile::tempdir()?;
     let at = datetime!(2026-12-29 10:00 +11);
-    let id = DatabaseId::from(NewDatabase {
+    let id = BaseId::from(NewBaseId {
         base: "library/a.base",
         at,
     });
@@ -32,19 +31,20 @@ fn a_folder_holding_a_base_whose_database_holds_records_is_not_deleted_recursive
     )?;
     std::fs::write(
         vault.path().join("library/a.md"),
-        format!("---\nprimary: sqlite\ndatabase_id: '{}'\n---\n", id.as_ref()),
+        format!("---\nprimary: sqlite\nbase_id: '{}'\n---\n", id.as_ref()),
     )?;
     let columns = json!({"columns": {"state": {"type": "text"}}});
-    let mut database = SqliteRecords::create(RecordDatabase {
-        state_directory: state.path().to_path_buf(),
-        id,
-        owner: Owner {
-            base: "library/a.base".to_owned(),
+    let columns = RecordColumns::try_from(columns.as_object().ok_or("an object")?)?;
+    let mut database = VaultDatabase::open_or_create(sqlite.path())?;
+    database.register(NewBase {
+        id: &id,
+        location: &BaseLocation {
+            path: "library/a.base".to_owned(),
             folder: "held".to_owned(),
             includes_subfolders: true,
         },
-        columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
-        role: DatabaseRole::Primary,
+        role: BaseRole::Primary,
+        columns: &columns,
     })?;
     let roots = VaultSet::try_from(vec![VaultRoot::try_from(vault.path().to_path_buf())?])?;
     let files = Filesystem::try_from(FilesystemConfig {
@@ -59,7 +59,10 @@ fn a_folder_holding_a_base_whose_database_holds_records_is_not_deleted_recursive
     let records = VaultRecords::from(VaultRecordsConfig {
         roots: roots.clone(),
         files,
-        state_directories: vec![state.path().to_path_buf()],
+        directories: vec![VaultDirectories {
+            state: state.path().to_path_buf(),
+            sqlite: Some(sqlite.path().to_path_buf()),
+        }],
         clock: LocalClock::from(LocalClockInput {
             clock: ServerClock::from(move || at),
             zone: OperatorTimeZone::try_from(&crate::config::ServerConfig::default())?,
@@ -79,7 +82,7 @@ fn a_folder_holding_a_base_whose_database_holds_records_is_not_deleted_recursive
         "an empty database keeps nothing"
     );
 
-    database.insert(
+    database.records_of(&id, &columns)?.insert(
         &Record {
             path: "held/one.md".to_owned(),
             frontmatter: json!({"id": "one"}).as_object().cloned().ok_or("an object")?,

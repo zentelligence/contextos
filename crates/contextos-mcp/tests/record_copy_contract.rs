@@ -3,9 +3,11 @@
 
 mod support;
 
-use contextos_records::{DatabaseRole, database_summary};
+use contextos_records::BaseRole;
 use serde_json::{Value, json};
-use support::record_copy::{COPIED, SIDECAR, database, database_id, declare, held, holding, parts, role, written};
+use support::record_copy::{
+    COPIED, SIDECAR, base_id, declare, held, holding, last_key, parts, promote, role, stored, written,
+};
 use support::record_notes::{read, server, warned};
 use support::record_vault::{BoxError, RecordVault, TEMPLATE, book, note, ok, refused};
 
@@ -23,10 +25,9 @@ fn two_books() -> Result<RecordVault, BoxError> {
 /// Every record of the copy has its note's fields and body.
 fn assert_copied(vault: &RecordVault, paths: &[&str]) -> Result<(), BoxError> {
     assert_eq!(held(vault)?, paths);
-    let database = database(vault)?;
     for path in paths {
         let (fields, body) = parts(&vault.file(path)?)?;
-        let stored = database.get(path)?.record;
+        let stored = stored(vault, path)?.record;
         assert_eq!(stored.frontmatter, fields, "{path}");
         assert_eq!(stored.body, body, "{path}");
     }
@@ -40,12 +41,16 @@ async fn a_server_that_starts_copies_every_note_and_changes_none() -> Result<(),
 
     let server = server(&vault)?;
 
-    assert_eq!(role(&vault)?, DatabaseRole::Secondary);
-    assert!(vault.file(SIDECAR)?.contains("database_role: secondary"));
+    assert_eq!(role(&vault)?, BaseRole::Copy);
+    assert_eq!(vault.register()?.len(), 1);
+    assert!(
+        !vault.file(SIDECAR)?.contains("database"),
+        "the register alone says it is a copy"
+    );
     assert_copied(&vault, &[ONE, TWO])?;
     assert_eq!([vault.file(ONE)?, vault.file(TWO)?], before);
     assert_eq!(read(&server, ONE).await?, before[0]);
-    assert_eq!(database(&vault)?.last_key("BOOK")?, 2);
+    assert_eq!(last_key(&vault)?, 2);
     Ok(())
 }
 
@@ -81,7 +86,7 @@ async fn keys_and_conflict_checks_stay_those_of_a_base_of_notes_and_each_change_
     assert_copied(&vault, &[TWO])?;
     ok(&server, "fs_delete_file", json!({"path": TWO, "hard": true})).await?;
     assert_copied(&vault, &[])?;
-    assert_eq!(database(&vault)?.last_key("BOOK")?, 1, "a number is never given back");
+    assert_eq!(last_key(&vault)?, 1, "a number is never given back");
     Ok(())
 }
 
@@ -202,11 +207,11 @@ async fn a_report_from_the_start_is_given_at_the_next_write() -> Result<(), BoxE
 async fn a_lost_copy_is_built_again_and_one_whose_columns_changed_is_replaced() -> Result<(), BoxError> {
     let vault = two_books()?;
     drop(server(&vault)?);
-    let id = database_id(&vault)?;
+    let id = base_id(&vault)?;
 
-    std::fs::remove_dir_all(vault.state.path().join("records"))?;
+    std::fs::remove_file(vault.database())?;
     drop(server(&vault)?);
-    assert_eq!(database_id(&vault)?, id);
+    assert_eq!(base_id(&vault)?, id);
     assert_copied(&vault, &[ONE, TWO])?;
 
     vault.put(
@@ -215,9 +220,37 @@ async fn a_lost_copy_is_built_again_and_one_whose_columns_changed_is_replaced() 
     )?;
     let server = server(&vault)?;
     ok(&server, "base_record_create", book("next")).await?;
-    let summary = database_summary(vault.state.path(), &id)?.ok_or("no database")?;
-    assert_eq!(summary.role, DatabaseRole::Secondary);
-    assert!(summary.holds_records);
+    let register = vault.register()?;
+    assert_eq!(register[0].role, BaseRole::Copy);
+    assert!(register[0].holds_records);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_promotion_after_a_copy_was_emptied_for_new_columns_never_gives_a_key_out_again() -> Result<(), BoxError> {
+    let vault = two_books()?;
+    let first = server(&vault)?;
+    for _ in 0..3 {
+        ok(&first, "base_record_create", book("next")).await?;
+    }
+    for number in 3..=5 {
+        let path = format!("memory/reading/book-00{number}.md");
+        ok(&first, "fs_delete_file", json!({"path": path, "hard": true})).await?;
+    }
+    assert_eq!(last_key(&vault)?, 5);
+    drop(first);
+
+    vault.put(
+        "templates/reading.md",
+        &TEMPLATE.replace("authors: {type: list}", "authors: {type: text}"),
+    )?;
+    drop(server(&vault)?);
+    promote(&vault, "none")?;
+    let promoted = server(&vault)?;
+    let created = ok(&promoted, "base_record_create", book("next")).await?;
+
+    assert_eq!(role(&vault)?, BaseRole::Primary);
+    assert_eq!(created["key"], json!("BOOK-006"));
     Ok(())
 }
 
@@ -228,8 +261,8 @@ async fn a_copy_that_cannot_be_kept_is_a_warning_on_a_write_that_stands() -> Res
 
     let vault = two_books()?;
     let server = server(&vault)?;
-    let records = vault.state.path().join("records");
-    let file = records.join(format!("{}.sqlite", database_id(&vault)?.as_ref()));
+    let records = vault.sqlite.path().to_path_buf();
+    let file = vault.database();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400))?;
     std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o500))?;
 
@@ -272,7 +305,7 @@ async fn a_copy_that_cannot_be_declared_leaves_the_notes_as_they_were() -> Resul
     let warnings = body["warnings"].to_string();
     assert!(warnings.contains("records/copy-failed"), "{warnings}");
     assert!(warnings.contains("format/series-template"), "{warnings}");
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     Ok(())
 }
 
@@ -294,7 +327,7 @@ async fn a_base_of_notes_without_a_secondary_has_no_database_and_an_untouched_si
     .await?;
 
     assert_eq!(created["key"], json!("BOOK-002"));
-    assert_eq!(vault.databases()?.len(), 0);
+    assert!(!vault.database().exists());
     assert!(!vault.file(SIDECAR)?.contains("database"));
     Ok(())
 }

@@ -1,12 +1,11 @@
-//! A base of records taken out of the vault. Removed by a tool once its records are gone, it leaves its folder free for
-//! another base. Removed by hand, what is left of it refuses a base over the same folder only while there could be
-//! something to lose, and says which files those are.
+//! A base of records taken out of the vault. Its row and counters stay in the database, so a base made again at its path
+//! continues its keys, and another base over the same folder is refused while there could be something to lose.
 
 mod support;
 
 use contextos_mcp::ContextOsServer;
 use serde_json::{Value, json};
-use support::record_lost::{FIRST, SECOND, books, findings, text};
+use support::record_lost::{FIRST, SECOND, books, text};
 use support::record_notes::{NOTES, WITHOUT_NOTES, server};
 use support::record_vault::{BoxError, RecordVault, SQLITE, book, note, ok, refused, sidecar};
 
@@ -14,10 +13,6 @@ const BASE: &str = "memory/reading.base";
 const SIDECAR: &str = "memory/reading.md";
 const FILMS: &str = "memory/films.base";
 const BOTH: [&str; 2] = [WITHOUT_NOTES, NOTES];
-
-fn database_of(vault: &RecordVault, id: &str) -> std::path::PathBuf {
-    vault.state.path().join("records").join(format!("{id}.sqlite"))
-}
 
 async fn remove(server: &ContextOsServer, path: &str) -> Result<(), BoxError> {
     ok(server, "fs_delete_file", json!({"path": path, "hard": true})).await?;
@@ -53,116 +48,65 @@ async fn refusal_of_another_base(vault: &RecordVault, code: &str) -> Result<(Str
 }
 
 #[tokio::test]
-async fn a_base_removed_by_tool_after_its_records_leaves_its_folder_to_another() -> Result<(), BoxError> {
+async fn a_base_made_again_where_a_removed_one_was_continues_its_keys() -> Result<(), BoxError> {
     for declaration in BOTH {
         let vault = books(declaration).await?;
-        let id = vault.database_id(SIDECAR)?;
+        let id = vault.base_id(SIDECAR)?;
+        let definition = vault.file(BASE)?;
         let server = server(&vault)?;
-        for path in [FIRST, SECOND, BASE] {
+        for path in [FIRST, SECOND, BASE, SIDECAR] {
             remove(&server, path).await?;
         }
-        assert_eq!(vault.markers()?, [] as [(String, String); 0], "{declaration}");
-        remove(&server, SIDECAR).await?;
 
-        assert!(database_of(&vault, &id).is_file(), "no tool deletes a database");
-        assert_serves_another_base(&vault).await?;
+        assert_eq!(vault.register()?[0].id, id, "the row stays: {declaration}");
+        vault.put(BASE, &definition)?;
+        vault.put(SIDECAR, &sidecar(0, declaration))?;
+        let created = ok(&server, "base_record_create", book("next")).await?;
+
+        assert_eq!(created["key"], json!("BOOK-003"), "{declaration}");
+        assert_eq!(vault.base_id(SIDECAR)?, id);
+        assert_eq!(vault.register()?.len(), 1);
     }
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn a_base_that_cannot_be_deleted_keeps_its_marker() -> Result<(), BoxError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let vault = books(WITHOUT_NOTES).await?;
-    let server = server(&vault)?;
-    for path in [FIRST, SECOND] {
-        remove(&server, path).await?;
-    }
-    let markers = vault.markers()?;
-    let folder = vault.path("memory");
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555))?;
-
-    let result = support::record_vault::call(&server, "fs_delete_file", json!({"path": BASE, "hard": true})).await;
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))?;
-
-    assert_eq!(result?.is_error, Some(true));
-    assert!(vault.path(BASE).is_file());
-    assert_eq!(vault.markers()?, markers);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_emptied_base_removed_by_hand_is_refused_for_by_the_names_of_its_files() -> Result<(), BoxError> {
-    for lost in [false, true] {
+async fn another_base_over_the_folder_of_a_removed_one_is_told_the_id_to_take_up() -> Result<(), BoxError> {
+    for by_tool in [false, true] {
         let vault = books(WITHOUT_NOTES).await?;
-        let id = vault.database_id(SIDECAR)?;
+        let id = vault.base_id(SIDECAR)?;
         {
             let server = server(&vault)?;
             for path in [FIRST, SECOND] {
                 remove(&server, path).await?;
             }
+            if by_tool {
+                remove(&server, BASE).await?;
+                remove(&server, SIDECAR).await?;
+            }
         }
-        std::fs::remove_file(vault.path(BASE))?;
-        std::fs::remove_file(vault.path(SIDECAR))?;
-        if lost {
-            std::fs::remove_file(database_of(&vault, &id))?;
+        if !by_tool {
+            std::fs::remove_file(vault.path(BASE))?;
+            std::fs::remove_file(vault.path(SIDECAR))?;
         }
         another_base(&vault)?;
-        let code = if lost {
-            "records/database-missing"
-        } else {
-            "records/database-unnamed"
-        };
 
         // Its keys were counted, so it is not passed over as holding nothing.
-        let (message, remediation) = refusal_of_another_base(&vault, code).await?;
+        let (message, remediation) = refusal_of_another_base(&vault, "records/base-unnamed").await?;
+        assert!(message.contains(BASE), "{message}");
+        assert!(remediation.contains(&format!("base_id: {id}")), "{remediation}");
 
-        for named in [BASE, &format!("records/{id}.sqlite"), &format!("records/{id}.primary")] {
-            assert!(message.contains(named), "{named}: {message}");
-        }
-        for step in ["back", "stop the server", "remove"] {
-            assert!(remediation.contains(step), "{step}: {remediation}");
-        }
-        let listed = findings(&server(&vault)?).await?;
-        assert!(
-            listed
-                .iter()
-                .any(|found| text(found, "message").contains(&id) && text(found, "message").contains(BASE)),
-            "{listed:?}"
-        );
-
-        std::fs::remove_file(vault.marker(&id))?;
-        if !lost {
-            std::fs::remove_file(database_of(&vault, &id))?;
-        }
+        let declared =
+            sidecar(0, &format!("base_id: {id}\n{SQLITE}")).replace("reading.base|reading", "films.base|films");
+        vault.put("memory/films.md", &declared)?;
         let created = ok(&server(&vault)?, "base_record_create", film()).await?;
-        assert_eq!(created["key"], json!("BOOK-001"));
+        assert_eq!(created["key"], json!("BOOK-003"));
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn doctor_lists_a_marker_left_with_neither_its_base_nor_its_database() -> Result<(), BoxError> {
-    let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
-    for file in [vault.path(BASE), vault.path(SIDECAR), database_of(&vault, &id)] {
-        std::fs::remove_file(file)?;
-    }
-
-    let listed = findings(&server(&vault)?).await?;
-
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    let message = text(&listed[0], "message");
-    for named in [BASE, &format!("records/{id}.primary"), "records/database-missing"] {
-        assert!(message.contains(named), "{named}: {message}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_database_that_never_held_a_key_does_not_outlive_its_base() -> Result<(), BoxError> {
+async fn a_base_that_never_held_a_key_leaves_its_folder_to_another() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;
     {
         let server = server(&vault)?;
@@ -190,7 +134,7 @@ async fn an_emptied_base_renamed_by_hand_that_lost_its_id_still_keeps_its_keys()
     let held = vault.file(SIDECAR)?;
     let kept: String = held
         .lines()
-        .filter(|line| !line.starts_with("database_id"))
+        .filter(|line| !line.starts_with("base_id"))
         .flat_map(|line| [line, "\n"])
         .collect();
     vault.put("memory/books.md", &kept)?;
@@ -201,38 +145,7 @@ async fn an_emptied_base_renamed_by_hand_that_lost_its_id_still_keeps_its_keys()
 
     assert_eq!(
         refused(&server(&vault)?, "base_record_create", request).await?,
-        "records/database-unnamed"
+        "records/base-unnamed"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_emptied_database_dropped_from_its_sidecar_still_guards_its_counted_keys() -> Result<(), BoxError> {
-    let vault = books(WITHOUT_NOTES).await?;
-    let id = vault.database_id(SIDECAR)?;
-    let server_now = server(&vault)?;
-    for path in [FIRST, SECOND] {
-        remove(&server_now, path).await?;
-    }
-    let patch = json!({"primary": null, "secondary": null, "database_id": null});
-    ok(
-        &server_now,
-        "frontmatter_update",
-        json!({"path": SIDECAR, "patch": patch}),
-    )
-    .await?;
-    let write = json!({"path": "memory/reading/new.md", "content": note("new", "a")});
-    ok(&server_now, "fs_write_file", write).await?;
-    drop(server_now);
-    assert_eq!(vault.markers()?, [(id.clone(), BASE.to_owned())]);
-
-    std::fs::remove_file(database_of(&vault, &id))?;
-    let read = json!({"path": "memory/reading/new.md"});
-    assert_eq!(
-        refused(&server(&vault)?, "fs_read_text_file", read.clone()).await?,
-        "records/database-missing"
-    );
-    std::fs::remove_file(vault.marker(&id))?;
-    ok(&server(&vault)?, "fs_read_text_file", read).await?;
     Ok(())
 }

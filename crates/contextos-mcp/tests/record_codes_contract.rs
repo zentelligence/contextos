@@ -3,7 +3,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::record_lost::{database_path, finding, noted, rebuild, text};
+use support::record_lost::{finding, noted, rebuild, text};
 use support::record_notes::{WITHOUT_NOTES, server};
 use support::record_vault::{BoxError, RecordVault, refused};
 
@@ -37,7 +37,7 @@ async fn a_database_left_part_way_through_a_write_that_cannot_be_finished_is_rep
     use std::os::unix::fs::PermissionsExt;
 
     let vault = noted().await?;
-    let database = database_path(&vault)?;
+    let database = vault.database();
     let mut journal = database.clone().into_os_string();
     journal.push("-journal");
     std::fs::write(&journal, [1_u8; 64])?;
