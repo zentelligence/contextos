@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use contextos_core::{MoveMutation, RecordStoreError, VaultRootId};
-use contextos_records::{BaseLocation, BaseSummary};
+use contextos_records::{BaseLocation, RegisteredBase};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -79,7 +79,7 @@ impl VaultRecords {
             .is_some_and(|stated| matches!(stated.storage, Storage::Primary(_)));
         let folder = catalogue.declared(to).and_then(|declared| declared.folder.clone());
         drop(catalogue);
-        let rows: &[BaseSummary] = match &register {
+        let rows: &[RegisteredBase] = match &register {
             Register::Rows(rows) => rows,
             Register::Unusable(why) if primary => return Err(why.refusing(to)),
             Register::Absent | Register::Unusable(_) => return Ok(()),
@@ -88,14 +88,14 @@ impl VaultRecords {
         let row = match &id {
             Some(id) => rows
                 .iter()
-                .find(|row| row.base.id == *id)
-                .filter(|row| row.base.location.path == from || !holds(vault, &row.base.location.path, id)),
-            None => rows.iter().find(|row| row.base.location.path == from),
+                .find(|row| row.id == *id)
+                .filter(|row| row.location.path == from || !holds(vault, &row.location.path, id)),
+            None => rows.iter().find(|row| row.location.path == from),
         };
         let Some(row) = row else {
             return Ok(());
         };
-        let held = &row.base.location;
+        let held = &row.location;
         let location = BaseLocation {
             path: to.to_owned(),
             folder: folder
@@ -103,7 +103,6 @@ impl VaultRecords {
                 .map_or_else(|| held.folder.clone(), |folder| folder.path.clone()),
             includes_subfolders: folder.map_or(held.includes_subfolders, |folder| folder.includes_subfolders),
         };
-        self.relocate(root, &row.base.id, &location)
-            .map_err(|issue| issue.about(to))
+        self.relocate(root, &row.id, &location).map_err(|issue| issue.about(to))
     }
 }

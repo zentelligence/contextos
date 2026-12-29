@@ -168,15 +168,15 @@ impl VaultRecords {
                 report.findings.extend(
                     rows.iter()
                         .filter(|row| {
-                            let id = row.base.id.as_ref().to_owned();
+                            let id = row.id.as_ref().to_owned();
                             !held.contains(&id)
                                 && !unnamed.contains(&id)
-                                && !vault.root.path().join(&row.base.location.path).is_file()
+                                && !vault.root.path().join(&row.location.path).is_file()
                         })
                         .map(|row| DatabaseFinding::Unused {
-                            base: row.base.location.path.clone(),
-                            id: row.base.id.as_ref().to_owned(),
-                            holds_records: row.base.role == BaseRole::Primary && row.holds_records,
+                            base: row.location.path.clone(),
+                            id: row.id.as_ref().to_owned(),
+                            holds_records: row.role == BaseRole::Primary && self.holds_records(root, &row.id),
                         }),
                 );
             }

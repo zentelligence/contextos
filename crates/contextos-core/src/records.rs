@@ -10,8 +10,8 @@ use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::{
-    ContentHash, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, VaultPath, VaultRootId, WriteMutation,
-    WriteOutcome,
+    ContentHash, DeleteMutation, DeleteOutcome, FolderQuery, FolderRecords, MoveMutation, MoveOutcome, VaultPath,
+    VaultRootId, WriteMutation, WriteOutcome,
 };
 
 /// Which store a path belongs to. Two paths of one vault root with equal scopes are held by the same store, so a
@@ -230,6 +230,16 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// them as the store now stands. A store that cannot tell says `true`, which is always correct.
     fn may_hold_files_in(&self, _folder: &VaultPath) -> bool {
         true
+    }
+
+    /// The records of one folder, for a reader of many of them, which asks once. A store with no faster way than
+    /// asking about each path leaves this as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the records of the folder cannot be read, never answering as though there were none.
+    fn read_folder(&self, _query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
+        Ok(FolderRecords::ReadSingly)
     }
 
     /// Every record of the vault root, in any order.

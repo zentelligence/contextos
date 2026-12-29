@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+
+use serde_json::{Map, Value};
+
 use crate::{
     AppendMutation, AppendOutcome, ContentHash, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome,
     PipelineResult, RestoreMutation, VaultPath, WriteMutation, WriteOutcome,
@@ -24,6 +28,12 @@ impl FolderWalk {
     #[must_use]
     pub const fn of_plain_files(folder: VaultPath) -> Self {
         Self { plain: Some(folder) }
+    }
+
+    /// Whether nothing but the files themselves is directly in the walked folder.
+    #[must_use]
+    pub const fn is_of_plain_files(&self) -> bool {
+        self.plain.is_some()
     }
 
     /// Whether the file at `path` is read as it is on disk, with nothing else asked: only ever a file directly in the
@@ -74,6 +84,13 @@ pub trait ReadsVault: Send + Sync {
     /// As [`ReadsVault::read_optional_text`].
     fn read_optional_text_in(&self, _walk: &FolderWalk, path: &VaultPath) -> Result<Option<VaultText>, Self::Error> {
         self.read_optional_text(path)
+    }
+
+    /// The frontmatter of each record directly in `folder`, by file name, for an adapter that holds records and can
+    /// hand them over together. A file that is not among them is read by itself, which is also how any failure is
+    /// told.
+    fn folder_fields(&self, _folder: &VaultPath) -> HashMap<String, Map<String, Value>> {
+        HashMap::new()
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod creation;
 mod entity;
+mod folder_records;
 mod limits;
 mod local_time;
 mod path;
@@ -27,6 +28,7 @@ pub use team::{
     TeamMemberRecord, TeamRoster, TeamRosterError, TeamRule,
 };
 
+pub use folder_records::{FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm};
 pub use path::{
     PathError, PortableRelativePath, RESERVED_VAULT_NAMES, SealedNames, VaultChildInput, VaultPath, VaultPathInput,
     VaultRoot, VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,

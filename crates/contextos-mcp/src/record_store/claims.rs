@@ -32,43 +32,7 @@ impl VaultRecords {
     /// its folder. A base whose folder another claims too cannot be served.
     pub(super) fn declared_bases(&self, root: VaultRootId) -> Result<Vec<DeclaredBase>, RecordIssue> {
         let (_, catalogue) = self.refreshed(root, Concern::Every)?;
-        Ok(catalogue
-            .bases()
-            .filter_map(|(_, declared)| {
-                let folder = declared.folder.clone();
-                let base = match &declared.declaration {
-                    Declaration::Notes | Declaration::Copied(_) => return None,
-                    Declaration::Unusable(issue) => {
-                        // A copy makes nothing unreadable where the original, or another base, holds the folder.
-                        let held_otherwise = declared.copy
-                            && folder.as_ref().is_some_and(|folder| {
-                                matches!(
-                                    deepest(&catalogue, |other| {
-                                        other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
-                                    }),
-                                    Some(Ok(Some(_)))
-                                )
-                            });
-                        if held_otherwise {
-                            return None;
-                        }
-                        Err(Arc::clone(issue))
-                    }
-                    Declaration::Sqlite(base) => {
-                        let holder = folder.as_ref().and_then(|folder| {
-                            deepest(&catalogue, |other| {
-                                other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
-                            })
-                        });
-                        match holder {
-                            Some(Err(issue)) => Err(Arc::new(issue)),
-                            _ => Ok(Arc::clone(base)),
-                        }
-                    }
-                };
-                Some((folder, base))
-            })
-            .collect())
+        Ok(declared_in(&catalogue))
     }
 
     /// Whether [`Self::governing`] could answer anything but `None` for a file directly in `folder`: whether a base
@@ -215,8 +179,50 @@ impl VaultRecords {
     }
 }
 
+/// Every base of the catalogue that keeps records in SQLite, or declares that it does and cannot be served, with its
+/// folder, as last refreshed. A base whose folder another claims too cannot be served.
+pub(super) fn declared_in(catalogue: &Catalogue) -> Vec<DeclaredBase> {
+    catalogue
+        .bases()
+        .filter_map(|(_, declared)| {
+            let folder = declared.folder.clone();
+            let base = match &declared.declaration {
+                Declaration::Notes | Declaration::Copied(_) => return None,
+                Declaration::Unusable(issue) => {
+                    // A copy makes nothing unreadable where the original, or another base, holds the folder.
+                    let held_otherwise = declared.copy
+                        && folder.as_ref().is_some_and(|folder| {
+                            matches!(
+                                deepest(catalogue, |other| {
+                                    other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
+                                }),
+                                Some(Ok(Some(_)))
+                            )
+                        });
+                    if held_otherwise {
+                        return None;
+                    }
+                    Err(Arc::clone(issue))
+                }
+                Declaration::Sqlite(base) => {
+                    let holder = folder.as_ref().and_then(|folder| {
+                        deepest(catalogue, |other| {
+                            other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
+                        })
+                    });
+                    match holder {
+                        Some(Err(issue)) => Err(Arc::new(issue)),
+                        _ => Ok(Arc::clone(base)),
+                    }
+                }
+            };
+            Some((folder, base))
+        })
+        .collect()
+}
+
 /// Whether the record at `path` in the database of `base` is the base's own to show.
-fn shown(catalogue: &Catalogue, base: &SqliteBase, path: &str) -> bool {
+pub(super) fn shown(catalogue: &Catalogue, base: &SqliteBase, path: &str) -> bool {
     record_name(path)
         && !catalogue.is_sidecar(path)
         && deepest(catalogue, |declared| {

@@ -9,7 +9,7 @@
 
 use contextos_core::WriteMutation;
 use contextos_obsidian::FrontmatterDocument;
-use contextos_records::{BaseId, BaseRole, BaseSummary};
+use contextos_records::{BaseId, BaseRole, RegisteredBase};
 use serde_json::Value;
 
 use super::VaultRecords;
@@ -73,8 +73,8 @@ impl VaultRecords {
             Register::Rows(rows) => Some(rows),
             Register::Absent | Register::Unusable(_) => None,
         };
-        let row = rows.and_then(|rows| rows.iter().find(|row| row.base.id == *id));
-        let primary = held.primary || row.is_some_and(|row| row.base.role == BaseRole::Primary);
+        let row = rows.and_then(|rows| rows.iter().find(|row| row.id == *id));
+        let primary = held.primary || row.is_some_and(|row| row.role == BaseRole::Primary);
         // A note that is no base's sidecar, and that no row knows of, is not guarded for naming something.
         if !primary || (!has_base && row.is_none()) {
             return Ok(());
@@ -87,42 +87,56 @@ impl VaultRecords {
                 Err(RecordIssue::PrimaryChanged { base })
             };
         }
-        let anothers = rows.is_some_and(|rows| is_anothers(vault, rows, &base, id));
+        let holds_records = |id: &BaseId| self.holds_records(root, id);
+        let claim = Claimed {
+            vault,
+            base: &base,
+            held: id,
+            holds_records: &holds_records,
+        };
+        let anothers = rows.is_some_and(|rows| claim.is_anothers(rows));
         let repairs = submitted.primary
             && anothers
             && submitted.id.valid().is_some_and(|new| {
-                rows.is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row.base.id == *new && row.base.location.path == base)
-                })
+                rows.is_some_and(|rows| rows.iter().any(|row| row.id == *new && row.location.path == base))
             });
         if repairs {
             return Ok(());
         }
-        let own = own_of(vault, &register, &base, id);
+        let own = claim.own(&register);
         Err(RecordIssue::BaseIdChanged { base, own })
     }
 }
 
-/// Whether the id `held` is plainly not that of the base at `base`: it is not registered, or it is recorded at another
-/// path where a base still holds it, or while another row at this path holds records.
-fn is_anothers(vault: DeclaringVault<'_>, rows: &[BaseSummary], base: &str, held: &BaseId) -> bool {
-    rows.iter().find(|row| row.base.id == *held).is_none_or(|row| {
-        row.base.location.path != base
-            && (holds(vault, &row.base.location.path, held)
-                || rows
-                    .iter()
-                    .any(|here| here.base.location.path == base && here.holds_records))
-    })
+/// The id a sidecar holds, weighed against the register.
+struct Claimed<'a> {
+    vault: DeclaringVault<'a>,
+    base: &'a str,
+    held: &'a BaseId,
+    holds_records: &'a dyn Fn(&BaseId) -> bool,
 }
 
-/// The id that is the base's own: that of the row recorded at its path when the one held is another base's.
-fn own_of(vault: DeclaringVault<'_>, register: &Register, base: &str, held: &BaseId) -> String {
-    let Register::Rows(rows) = register else {
-        return held.as_ref().to_owned();
-    };
-    let anothers = is_anothers(vault, rows, base, held);
-    rows.iter()
-        .find(|row| anothers && row.base.location.path == base)
-        .map_or_else(|| held.as_ref().to_owned(), |row| row.base.id.as_ref().to_owned())
+impl Claimed<'_> {
+    /// Whether the id held is plainly not that of the base: it is not registered, or it is recorded at another path
+    /// where a base still holds it, or while another row at this path holds records.
+    fn is_anothers(&self, rows: &[RegisteredBase]) -> bool {
+        rows.iter().find(|row| row.id == *self.held).is_none_or(|row| {
+            row.location.path != self.base
+                && (holds(self.vault, &row.location.path, self.held)
+                    || rows
+                        .iter()
+                        .any(|here| here.location.path == self.base && (self.holds_records)(&here.id)))
+        })
+    }
+
+    /// The id that is the base's own: that of the row recorded at its path when the one held is another base's.
+    fn own(&self, register: &Register) -> String {
+        let Register::Rows(rows) = register else {
+            return self.held.as_ref().to_owned();
+        };
+        let anothers = self.is_anothers(rows);
+        rows.iter()
+            .find(|row| anothers && row.location.path == self.base)
+            .map_or_else(|| self.held.as_ref().to_owned(), |row| row.id.as_ref().to_owned())
+    }
 }

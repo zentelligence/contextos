@@ -14,6 +14,17 @@ pub(crate) struct RecordsBelow {
     files: BTreeMap<String, RecordEntry>,
 }
 
+impl<'a> FromIterator<(&'a str, &'a RecordEntry)> for RecordsBelow {
+    fn from_iter<I: IntoIterator<Item = (&'a str, &'a RecordEntry)>>(records: I) -> Self {
+        Self {
+            files: records
+                .into_iter()
+                .map(|(path, entry)| (path.to_owned(), entry.clone()))
+                .collect(),
+        }
+    }
+}
+
 impl RecordsBelow {
     pub(crate) fn is_empty(&self) -> bool {
         self.files.is_empty()

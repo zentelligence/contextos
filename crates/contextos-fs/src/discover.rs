@@ -195,8 +195,18 @@ impl Filesystem {
     ///
     /// Returns a typed error for invalid patterns or inaccessible paths.
     pub fn search_files(&self, request: &SearchFilesRequest) -> Result<Vec<String>, FsError> {
-        let path = self.authorise(&request.path)?;
+        self.authorise(&request.path)?;
         let records = self.folder_records(&request.path)?;
+        self.search_among(request, &records)
+    }
+
+    /// The search of [`Filesystem::search_files`] over the disk and `records`, those below the folder searched.
+    pub(crate) fn search_among(
+        &self,
+        request: &SearchFilesRequest,
+        records: &RecordsBelow,
+    ) -> Result<Vec<String>, FsError> {
+        let path = self.authorise(&request.path)?;
         let matcher = GlobBuilder::new(&request.pattern)
             .case_insensitive(true)
             .build()
@@ -212,7 +222,7 @@ impl Filesystem {
         } else {
             Vec::new()
         };
-        add_record_matches(&mut found, &records, &matcher, &excludes);
+        add_record_matches(&mut found, records, &matcher, &excludes);
         found.sort_by_key(|value| value.to_lowercase());
         found.truncate(request.max_results);
         Ok(found)
@@ -259,22 +269,26 @@ impl Filesystem {
     /// Confirms `path`, already authorised, is a directory on disk or a folder records lie below, and returns the
     /// records below it.
     fn folder_records(&self, path: &VaultPath) -> Result<RecordsBelow, FsError> {
-        let absolute: &Path = path.into();
-        if self.record_entry(path)?.is_some() && !absolute.is_dir() {
-            return Err(FsError::NotDirectory {
-                path: absolute.to_path_buf(),
-            });
-        }
+        self.refuse_record_as_folder(path)?;
         if let Some(store) = &self.records {
             store
                 .check_folder(path)
                 .map_err(|error| FsError::from(RecordFailure { path, error }))?;
         }
         let records = self.records_below(path)?;
-        if records.is_empty() || !matches!(absolute.try_exists(), Ok(false)) {
-            ensure_directory(absolute)?;
-        }
+        confirm_folder(path, &records)?;
         Ok(records)
+    }
+
+    /// Refuses a record, which is a file, where a folder was asked for.
+    pub(crate) fn refuse_record_as_folder(&self, path: &VaultPath) -> Result<(), FsError> {
+        let absolute: &Path = path.into();
+        if self.record_entry(path)?.is_some() && !absolute.is_dir() {
+            return Err(FsError::NotDirectory {
+                path: absolute.to_path_buf(),
+            });
+        }
+        Ok(())
     }
 
     /// The direct children of the folder `path`, already authorised, on disk and in the record store.
@@ -445,6 +459,15 @@ fn directory_entries(path: &Path, include_sizes: bool) -> Result<Vec<DirectoryEn
     }
     entries.sort_by(listing_order);
     Ok(entries)
+}
+
+/// Confirms `path` is a directory on disk, unless `records` lie below it and nothing is on disk there.
+pub(crate) fn confirm_folder(path: &VaultPath, records: &RecordsBelow) -> Result<(), FsError> {
+    let absolute: &Path = path.into();
+    if records.is_empty() || !matches!(absolute.try_exists(), Ok(false)) {
+        ensure_directory(absolute)?;
+    }
+    Ok(())
 }
 
 /// Directories before files, each by name.

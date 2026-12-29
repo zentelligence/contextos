@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{Access, BaseId, BaseRole, BaseSummary};
+use contextos_records::{Access, BaseId, BaseRole, Holdings, RegisteredBase};
 
 use super::database::{Database, Seen};
 use super::declaration::{
@@ -131,7 +131,7 @@ pub(super) struct Catalogue {
     gone: BTreeSet<String>,
     bases: BTreeMap<String, Watched>,
     /// Sidecars left with no `.base` file beside them, by the path that file would have, with the row each names.
-    stranded: BTreeMap<String, BaseSummary>,
+    stranded: BTreeMap<String, RegisteredBase>,
     /// Each base as it stands at the last refresh.
     declared: BTreeMap<String, Declared>,
     /// How many times the bases have been asked about, for tests of what a walk of a folder costs.
@@ -154,7 +154,7 @@ impl Catalogue {
         let (register, seen) = read_register(sources);
         let gone: BTreeSet<String> = rows(&register)
             .iter()
-            .map(|row| &row.base.location.path)
+            .map(|row| &row.location.path)
             .filter(|path| !vault.root.path().join(path).is_file())
             .cloned()
             .collect();
@@ -204,7 +204,7 @@ impl Catalogue {
 
     /// Reads again every base whose claim to a row is in question, whatever the question concerns: one that holds an
     /// id another holds too, or one recorded at another path, with whatever is at that path.
-    fn read_contested(&mut self, vault: DeclaringVault<'_>, rows: &[BaseSummary]) {
+    fn read_contested(&mut self, vault: DeclaringVault<'_>, rows: &[RegisteredBase]) {
         let mut holders: BTreeMap<&BaseId, Vec<&String>> = BTreeMap::new();
         for (base, watched) in &self.bases {
             if let Some(id) = watched.stated.as_ref().and_then(|stated| stated.id.valid()) {
@@ -213,10 +213,7 @@ impl Catalogue {
         }
         let mut contested: BTreeSet<String> = BTreeSet::new();
         for (id, bases) in holders {
-            let recorded = rows
-                .iter()
-                .find(|row| row.base.id == *id)
-                .map(|row| &row.base.location.path);
+            let recorded = rows.iter().find(|row| row.id == *id).map(|row| &row.location.path);
             if bases.len() > 1 || recorded.is_some_and(|recorded| bases.first() != Some(&recorded)) {
                 contested.extend(bases.into_iter().cloned());
                 contested.extend(recorded.cloned());
@@ -242,10 +239,10 @@ impl Catalogue {
             .any(|watched| watched.stated.as_ref().and_then(|stated| stated.id.valid()) == Some(id))
     }
 
-    fn find_stranded(&mut self, vault: DeclaringVault<'_>, rows: &[BaseSummary]) {
-        let unheld: Vec<&BaseSummary> = rows
+    fn find_stranded(&mut self, vault: DeclaringVault<'_>, rows: &[RegisteredBase]) {
+        let unheld: Vec<&RegisteredBase> = rows
             .iter()
-            .filter(|row| row.base.role == BaseRole::Primary && !self.held(&row.base.id))
+            .filter(|row| row.role == BaseRole::Primary && !self.held(&row.id))
             .collect();
         if unheld.is_empty() {
             return;
@@ -257,7 +254,7 @@ impl Catalogue {
             let Some(facts) = vault.sidecar_facts(&sidecar) else {
                 continue;
             };
-            if let Some(row) = unheld.iter().find(|row| facts.id() == Some(&row.base.id)) {
+            if let Some(row) = unheld.iter().find(|row| facts.id() == Some(&row.id)) {
                 let base = format!("{}.base", sidecar.strip_suffix(".md").unwrap_or(&sidecar));
                 self.stranded.insert(base, (*row).clone());
             }
@@ -271,10 +268,10 @@ impl Catalogue {
             !vault.root.path().join(base).is_file()
                 && !bases
                     .values()
-                    .any(|watched| watched.stated.as_ref().and_then(|stated| stated.id.valid()) == Some(&row.base.id))
+                    .any(|watched| watched.stated.as_ref().and_then(|stated| stated.id.valid()) == Some(&row.id))
                 && vault
                     .sidecar_facts(&sidecar_of(base))
-                    .is_some_and(|facts| facts.id() == Some(&row.base.id))
+                    .is_some_and(|facts| facts.id() == Some(&row.id))
         });
     }
 
@@ -290,6 +287,22 @@ impl Catalogue {
                     None
                 })
         };
+        let holdings = |id: &BaseId| {
+            sources
+                .database
+                .with(sources.access, |database| {
+                    Ok(database.map(|(database, _)| database.holdings(id)).transpose()?)
+                })
+                .unwrap_or_else(|issue: RecordIssue| {
+                    tracing::warn!(code = issue.code(), "what a base holds could not be told");
+                    None
+                })
+                // Unable to tell, a base is taken to hold records, so that it is refused rather than taken for new.
+                .unwrap_or(Holdings {
+                    holds_records: true,
+                    counted_keys: true,
+                })
+        };
         let judge = Judge {
             vault: sources.vault,
             register,
@@ -299,7 +312,8 @@ impl Catalogue {
                 .filter_map(|(base, watched)| Some((base.as_str(), watched.stated.as_ref()?)))
                 .collect(),
             record_paths: &record_paths,
-            stranded: self.stranded.values().map(|row| &row.base.id).collect(),
+            holdings: &holdings,
+            stranded: self.stranded.values().map(|row| &row.id).collect(),
         };
         let mut declared = judge.judge();
         for (base, row) in &self.stranded {
@@ -308,9 +322,9 @@ impl Catalogue {
                 base.clone(),
                 Declared {
                     declaration: Declaration::Unusable(Arc::new(RecordIssue::SidecarStranded { sidecar })),
-                    folder: Some(Folder::from(&row.base.location)),
+                    folder: Some(Folder::from(&row.location)),
                     template: None,
-                    row: Some(row.base.clone()),
+                    row: Some(row.clone()),
                     copy: false,
                 },
             );
@@ -339,7 +353,7 @@ impl Catalogue {
     }
 }
 
-fn rows(register: &Register) -> &[BaseSummary] {
+fn rows(register: &Register) -> &[RegisteredBase] {
     match register {
         Register::Rows(rows) => rows,
         Register::Absent | Register::Unusable(_) => &[],
@@ -354,7 +368,7 @@ fn read_register(sources: Sources<'_>) -> (Register, Option<Seen>) {
     }
     let read = sources.database.with(sources.access, |database| {
         database
-            .map(|(database, seen)| Ok((database.bases()?, seen)))
+            .map(|(database, seen)| Ok((database.registered()?, seen)))
             .transpose()
     });
     match read {

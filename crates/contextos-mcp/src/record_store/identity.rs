@@ -8,7 +8,8 @@ use contextos_core::{Clock, Origin, VaultRootId, WriteMutation};
 use contextos_fs::ReadTextRequest;
 use contextos_obsidian::FrontmatterDocument;
 use contextos_records::{
-    BaseId, BaseLocation, BaseRecords, BaseRole, NewBase, NewBaseId, RecordsError, VaultDatabase, database_file,
+    BaseId, BaseLocation, BaseRecords, BaseRole, NewBase, NewBaseId, RecordsError, RegisteredBase, VaultDatabase,
+    database_file,
 };
 use serde_json::{Map, Value};
 
@@ -36,20 +37,9 @@ impl VaultRecords {
         base: &SqliteBase,
         operation: impl FnOnce(Option<&mut BaseRecords<'_>>) -> Result<T, RecordIssue>,
     ) -> Result<T, RecordIssue> {
-        let unpromoted = || RecordIssue::ImportIncomplete {
-            base: base.base.clone(),
-            unfit: Unfit::default(),
+        let Some(row) = self.registered_row(root, base)? else {
+            return operation(None);
         };
-        let Some(row) = &base.row else {
-            return if base.assigned || self.has_notes(root, base) {
-                Err(unpromoted())
-            } else {
-                operation(None)
-            };
-        };
-        if row.role == BaseRole::Copy {
-            return Err(unpromoted());
-        }
         self.database(root, &base.base)?
             .with(access(), |database| {
                 let Some((database, _)) = database else {
@@ -58,6 +48,49 @@ impl VaultRecords {
                 operation(Some(&mut database.records_of(&row.id, &base.columns)?))
             })
             .map_err(|issue| issue.about(&base.base))
+    }
+
+    /// Whether the row with `id` holds records, taken to when it cannot be told, so that nothing is removed or given
+    /// away on the strength of a failure.
+    pub(super) fn holds_records(&self, root: VaultRootId, id: &BaseId) -> bool {
+        self.database(root, id.as_ref())
+            .and_then(|database| {
+                database.with(access(), |database| {
+                    Ok(database.map(|(database, _)| database.holdings(id)).transpose()?)
+                })
+            })
+            .unwrap_or_else(|issue| {
+                tracing::warn!(code = issue.code(), "what a base holds could not be told");
+                None
+            })
+            .is_none_or(|held| held.holds_records)
+    }
+
+    /// The row the records of `base` are read from, or `None` for a base that has none yet and no note to take.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordIssue::ImportIncomplete`] while the base's records are still its notes.
+    pub(super) fn registered_row<'a>(
+        &self,
+        root: VaultRootId,
+        base: &'a SqliteBase,
+    ) -> Result<Option<&'a RegisteredBase>, RecordIssue> {
+        let unpromoted = || RecordIssue::ImportIncomplete {
+            base: base.base.clone(),
+            unfit: Unfit::default(),
+        };
+        let Some(row) = &base.row else {
+            return if base.assigned || self.has_notes(root, base) {
+                Err(unpromoted())
+            } else {
+                Ok(None)
+            };
+        };
+        if row.role == BaseRole::Copy {
+            return Err(unpromoted());
+        }
+        Ok(Some(row))
     }
 
     /// As [`Self::with_database`], for a change: the register first takes the base's present path, and the sidecar

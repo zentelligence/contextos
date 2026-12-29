@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use contextos_records::{BaseId, BaseRole, BaseSummary, RecordsError, RegisteredBase};
+use contextos_records::{BaseId, BaseRole, Holdings, RecordsError, RegisteredBase};
 
 use super::declaration::{BaseDefinition, Declaration, DeclaringVault, Folder, SqliteBase, Stated, Storage};
 use super::discovery::exists_exactly;
@@ -16,7 +16,7 @@ use super::error::RecordIssue;
 pub(super) enum Register {
     /// There is no database.
     Absent,
-    Rows(Arc<[BaseSummary]>),
+    Rows(Arc<[RegisteredBase]>),
     /// There is one, or ought to be somewhere, and it cannot be used.
     Unusable(Arc<Unusable>),
 }
@@ -66,6 +66,8 @@ pub(super) struct Judge<'a> {
     pub(super) bases: BTreeMap<&'a str, &'a Stated>,
     /// The paths of every record of a row, or `None` when they cannot be read.
     pub(super) record_paths: &'a dyn Fn(&BaseId) -> Option<Vec<String>>,
+    /// What a row holds, asked only where a refusal turns on it.
+    pub(super) holdings: &'a dyn Fn(&BaseId) -> Holdings,
     /// The ids held by a sidecar that has no `.base` file beside it.
     pub(super) stranded: BTreeSet<&'a BaseId>,
 }
@@ -86,26 +88,26 @@ impl Judge<'_> {
             .any(|stated| stated.is_primary() && stated.id != super::declaration::HeldId::Absent)
     }
 
-    fn rows(&self) -> &[BaseSummary] {
+    fn rows(&self) -> &[RegisteredBase] {
         match self.register {
             Register::Rows(rows) => rows,
             Register::Absent | Register::Unusable(_) => &[],
         }
     }
 
-    fn row_with_id(&self, id: &BaseId) -> Option<&BaseSummary> {
-        self.rows().iter().find(|row| row.base.id == *id)
+    fn row_with_id(&self, id: &BaseId) -> Option<&RegisteredBase> {
+        self.rows().iter().find(|row| row.id == *id)
     }
 
-    fn row_at(&self, base: &str) -> Option<&BaseSummary> {
-        self.rows().iter().find(|row| row.base.location.path == base)
+    fn row_at(&self, base: &str) -> Option<&RegisteredBase> {
+        self.rows().iter().find(|row| row.location.path == base)
     }
 
     /// The id of the row recorded at `base` that no base's sidecar holds.
     fn unheld_at(&self, base: &str) -> Option<String> {
         self.row_at(base)
-            .filter(|row| self.holders(&row.base.id).next().is_none())
-            .map(|row| row.base.id.as_ref().to_owned())
+            .filter(|row| self.holders(&row.id).next().is_none())
+            .map(|row| row.id.as_ref().to_owned())
     }
 
     /// The bases whose sidecar holds `id`.
@@ -125,16 +127,19 @@ impl Judge<'_> {
     }
 
     /// The rows that hold records or counted keys for a base that has gone from the folder of the base at `base`.
-    fn left_in(&self, folder: &Folder) -> Vec<&BaseSummary> {
+    fn left_in(&self, folder: &Folder) -> Vec<&RegisteredBase> {
         self.rows()
             .iter()
             .filter(|row| {
-                row.base.role == BaseRole::Primary
-                    && (row.holds_records || row.counted_keys)
-                    && Folder::from(&row.base.location) == *folder
-                    && !exists_exactly(self.vault.root.path(), &row.base.location.path)
-                    && self.holders(&row.base.id).next().is_none()
-                    && !self.stranded.contains(&row.base.id)
+                row.role == BaseRole::Primary
+                    && Folder::from(&row.location) == *folder
+                    && !exists_exactly(self.vault.root.path(), &row.location.path)
+                    && self.holders(&row.id).next().is_none()
+                    && !self.stranded.contains(&row.id)
+            })
+            .filter(|row| {
+                let held = (self.holdings)(&row.id);
+                held.holds_records || held.counted_keys
             })
             .collect()
     }
@@ -142,12 +147,10 @@ impl Judge<'_> {
     fn declared(&self, base: &str, stated: &Stated, lost: bool) -> Declared {
         let id = stated.id.valid();
         let by_id = id.and_then(|id| self.row_with_id(id));
-        let copy = by_id.is_some_and(|row| self.is_copy(base, &row.base));
+        let copy = by_id.is_some_and(|row| self.is_copy(base, row));
         // A sidecar with no id takes up what is registered at its path, unless a base renamed from there holds it.
         let by_path = match id {
-            None => self
-                .row_at(base)
-                .filter(|row| self.holders(&row.base.id).next().is_none()),
+            None => self.row_at(base).filter(|row| self.holders(&row.id).next().is_none()),
             Some(_) => None,
         };
         let own = by_id.filter(|_| !copy).or(by_path);
@@ -155,17 +158,17 @@ impl Judge<'_> {
             declaration: Declaration::Notes,
             folder: stated.folder.clone(),
             template: stated.template.clone(),
-            row: own.map(|row| row.base.clone()),
+            row: own.cloned(),
             copy,
         };
-        let primary_row = own.is_some_and(|row| row.base.role == BaseRole::Primary);
+        let primary_row = own.is_some_and(|row| row.role == BaseRole::Primary);
         // A primary row recorded at this path that the sidecar's id does not lead to, and no other base holds.
         let primary_here = self
             .row_at(base)
-            .filter(|row| row.base.role == BaseRole::Primary && self.holders(&row.base.id).next().is_none());
+            .filter(|row| row.role == BaseRole::Primary && self.holders(&row.id).next().is_none());
+        let holds_records = |row: &RegisteredBase| (self.holdings)(&row.id).holds_records;
         // The id leads to one row and the path to another that holds records: which is this base's cannot be told.
-        let two_answers = by_id.is_some_and(|row| row.base.location.path != base)
-            && primary_here.is_some_and(|row| row.holds_records);
+        let two_answers = by_id.is_some_and(|row| row.location.path != base) && primary_here.is_some_and(holds_records);
         let refused = |issue: RecordIssue| Declaration::Unusable(Arc::new(issue));
         let owned = || base.to_owned();
         let left = stated
@@ -177,18 +180,18 @@ impl Judge<'_> {
         declared.declaration = match &stated.storage {
             Storage::Refused(issue) => Declaration::Unusable(Arc::clone(issue)),
             _ if two_answers
-                || (copy && (stated.is_primary() || by_id.is_some_and(|row| row.base.role == BaseRole::Primary))) =>
+                || (copy && (stated.is_primary() || by_id.is_some_and(|row| row.role == BaseRole::Primary))) =>
             {
                 refused(RecordIssue::BaseCopied {
                     base: owned(),
-                    original: by_id.map(|row| row.base.location.path.clone()).unwrap_or_default(),
+                    original: by_id.map(|row| row.location.path.clone()).unwrap_or_default(),
                     own: self.unheld_at(base),
                 })
             }
             _ if !left.is_empty() => refused(RecordIssue::BaseUnnamed {
                 base: owned(),
-                ids: left.iter().map(|row| row.base.id.as_ref().to_owned()).collect(),
-                gone: left.iter().map(|row| row.base.location.path.clone()).collect(),
+                ids: left.iter().map(|row| row.id.as_ref().to_owned()).collect(),
+                gone: left.iter().map(|row| row.location.path.clone()).collect(),
             }),
             Storage::Unreadable { records } => {
                 if *records || primary_row {
@@ -200,7 +203,7 @@ impl Judge<'_> {
             // Records are never put back into notes by editing a sidecar. A row holding none, found only by its path,
             // is what is left once a person has deleted the records and taken the keys away.
             Storage::Notes => {
-                if (primary_row && by_id.is_some()) || primary_here.is_some_and(|row| row.holds_records) {
+                if (primary_row && by_id.is_some()) || primary_here.is_some_and(holds_records) {
                     refused(RecordIssue::PrimaryChanged { base: owned() })
                 } else {
                     Declaration::Notes
@@ -218,7 +221,7 @@ impl Judge<'_> {
         };
         // A base refused while its own files name no folder claims the one its records were registered in.
         if declared.folder.is_none() && matches!(declared.declaration, Declaration::Unusable(_)) {
-            declared.folder = own.map(|row| Folder::from(&row.base.location));
+            declared.folder = own.map(|row| Folder::from(&row.location));
         }
         declared
     }

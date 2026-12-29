@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use contextos_core::{
@@ -8,7 +9,9 @@ use contextos_core::{
 };
 
 use crate::document::{IndexDocument, IndexReconcileInput};
-use crate::entry::{IndexEntry, IndexEntryKind, IndexSummary, IndexSummaryInput, IndexTitle, IndexTitleInput};
+use crate::entry::{
+    EntryFields, IndexEntry, IndexEntryKind, IndexSummary, IndexSummaryInput, IndexTitle, IndexTitleInput,
+};
 use crate::error::{IndexError, IndexServiceError};
 use crate::folder_index::is_folder_index;
 use crate::frontmatter::{IndexFrontmatterInput, IndexRepairAction, UpdatedStamp, needs_creation_date};
@@ -322,11 +325,7 @@ where
             .map_err(IndexServiceError::Read)?;
         let existing_source = existing.as_ref().map(|text| text.content.as_str());
         let directory_path = directory.portable_relative();
-        let mut rows = Vec::with_capacity(entries.len());
-        let walk = self.reader.walk_folder(directory);
-        for entry in entries.iter().filter(|entry| entry.name != "index.md") {
-            rows.push(self.build_index_entry(directory, entry, &walk)?);
-        }
+        let rows = self.index_rows(directory, entries)?;
         let directory_name = directory
             .relative()
             .file_name()
@@ -412,6 +411,43 @@ where
         } else {
             IndexWrite::Updated
         })
+    }
+
+    /// The managed row of each entry of `directory`.
+    fn index_rows(
+        &self,
+        directory: &VaultPath,
+        entries: &[VaultEntry],
+    ) -> Result<Vec<IndexEntry>, IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
+        let walk = self.reader.walk_folder(directory);
+        // Records are read together, their fields as they are; every other entry is read and parsed by itself.
+        let records = if walk.is_of_plain_files() {
+            HashMap::new()
+        } else {
+            self.reader.folder_fields(directory)
+        };
+        entries
+            .iter()
+            .filter(|entry| entry.name != "index.md")
+            .map(|entry| {
+                let record = (entry.kind == VaultEntryKind::File)
+                    .then(|| records.get(&entry.name))
+                    .flatten();
+                match record {
+                    Some(fields) => Ok(IndexEntry {
+                        name: entry.name.clone(),
+                        kind: IndexEntryKind::File,
+                        title: <&str>::from(&IndexTitle::from(EntryFields {
+                            filename: &entry.name,
+                            frontmatter: Some(fields),
+                        }))
+                        .to_owned(),
+                        suggested_summary: <&str>::from(&IndexSummary::from(fields)).to_owned(),
+                    }),
+                    None => self.build_index_entry(directory, entry, &walk),
+                }
+            })
+            .collect()
     }
 
     /// Notes one write this rebuild made for routing, handing a full batch to the router as it fills.

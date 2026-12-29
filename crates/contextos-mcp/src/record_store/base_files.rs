@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use contextos_core::{DeleteMode, DeleteMutation, MoveMutation, RecordStoreError, VaultPath, VaultRootId};
-use contextos_records::{BaseRole, BaseSummary, RecordsError};
+use contextos_records::{BaseRole, RecordsError, RegisteredBase};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -176,8 +176,9 @@ impl VaultRecords {
                 .iter()
                 .any(|entry| entry.path.starts_with(&below)),
             // Where its records are cannot be told.
-            Some(Declaration::Unusable(_)) => row
-                .is_some_and(|row| summary_of(&register, row.id.as_ref()).is_some_and(|summary| summary.holds_records)),
+            Some(Declaration::Unusable(_)) => row.is_some_and(|row| {
+                row_of(&register, row.id.as_ref()).is_some_and(|row| self.holds_records(source.root, &row.id))
+            }),
             _ => false,
         };
         if holds_records_below {
@@ -225,8 +226,9 @@ impl VaultRecords {
                         None => Ok(()),
                     };
                 };
-                let holds_records = summary_of(&register, row.id.as_ref()).is_some_and(|summary| summary.holds_records);
-                if holds_records && row.role == BaseRole::Primary {
+                if row.role == BaseRole::Primary
+                    && row_of(&register, row.id.as_ref()).is_some_and(|row| self.holds_records(target.root, &row.id))
+                {
                     Err(RecordIssue::BaseHoldsRecords { base: base.to_owned() })
                 } else {
                     Ok(())
@@ -236,7 +238,7 @@ impl VaultRecords {
     }
 
     /// The row that the note at `note`, which has no `.base` beside it, is the stranded sidecar of.
-    fn stranded_row(&self, target: &Target<'_>, note: &str) -> Result<Option<BaseSummary>, RecordIssue> {
+    fn stranded_row(&self, target: &Target<'_>, note: &str) -> Result<Option<RegisteredBase>, RecordIssue> {
         let Some(id) = target.vault.sidecar_facts(note).and_then(|facts| facts.id().cloned()) else {
             return Ok(None);
         };
@@ -247,8 +249,8 @@ impl VaultRecords {
                     .stated(base)
                     .is_some_and(|stated| stated.id.valid() == Some(&id))
         });
-        Ok(summary_of(&register, id.as_ref())
-            .filter(|summary| !held && summary.base.role == BaseRole::Primary)
+        Ok(row_of(&register, id.as_ref())
+            .filter(|row| !held && row.role == BaseRole::Primary)
             .cloned())
     }
 
@@ -256,7 +258,7 @@ impl VaultRecords {
     fn check_stranded_removal(&self, target: &Target<'_>, note: &str) -> Result<(), RecordIssue> {
         if self
             .stranded_row(target, note)?
-            .is_some_and(|summary| summary.holds_records)
+            .is_some_and(|row| self.holds_records(target.root, &row.id))
         {
             return Err(RecordIssue::SidecarDeleteUnsupported { path: note.to_owned() });
         }
@@ -265,9 +267,9 @@ impl VaultRecords {
 }
 
 /// The register's row with the id `id`, when it can be read and has one.
-fn summary_of<'a>(register: &'a Register, id: &str) -> Option<&'a BaseSummary> {
+fn row_of<'a>(register: &'a Register, id: &str) -> Option<&'a RegisteredBase> {
     match register {
-        Register::Rows(rows) => rows.iter().find(|row| row.base.id.as_ref() == id),
+        Register::Rows(rows) => rows.iter().find(|row| row.id.as_ref() == id),
         Register::Absent | Register::Unusable(_) => None,
     }
 }

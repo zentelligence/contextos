@@ -21,6 +21,7 @@ mod database;
 mod declaration;
 mod discovery;
 mod error;
+mod folder;
 mod follow;
 mod guard;
 mod health;
@@ -39,9 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry,
-    RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText, UnreadableRecords,
-    VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderQuery, FolderRecords, MoveMutation, MoveOutcome,
+    NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError,
+    RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::Filesystem;
 use contextos_records::{Access, Record, RecordsError, StoredRecord};
@@ -472,6 +473,10 @@ impl RecordStore for VaultRecords {
         self.any_claim_in(folder)
     }
 
+    fn read_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
+        Ok(self.records_of_folder(query)?)
+    }
+
     fn check_folder(&self, folder: &VaultPath) -> Result<(), RecordStoreError> {
         let relative = folder.portable_relative();
         let root = folder.root_id();
@@ -690,6 +695,14 @@ impl RecordStore for DerivedReads {
     /// A refused base claims its folder, so this holds whether or not refused records are read as their files.
     fn may_hold_files_in(&self, folder: &VaultPath) -> bool {
         self.records.may_hold_files_in(folder)
+    }
+
+    /// A folder refused to a reader of files is left to it path by path, each of which then reads as its file.
+    fn read_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
+        match self.records.read_folder(query) {
+            Err(_) if self.files_where_refused => Ok(FolderRecords::ReadSingly),
+            read => read,
+        }
     }
 
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use serde_json::json;
 
 use super::*;
@@ -170,5 +173,30 @@ fn the_paths_of_a_base_are_told_whatever_its_columns_are() -> TestResult {
         readings.database.record_paths(&readings.id)?,
         [path_of("R-001"), path_of("R-002")]
     );
+    Ok(())
+}
+
+#[test]
+fn the_register_alone_is_read_without_looking_into_any_bases_records() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    let run = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&run);
+    readings.database.connection.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                kept.lock().unwrap_or_else(PoisonError::into_inner).push(sql.to_owned());
+            }
+        }),
+    )?;
+
+    let registered = readings.database.registered()?;
+
+    let statements = run.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(statements.len(), 1, "{statements:#?}");
+    let held = readings.database.holdings(&readings.id)?;
+    assert_eq!((held.holds_records, held.counted_keys), (true, true));
     Ok(())
 }

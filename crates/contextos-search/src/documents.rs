@@ -6,15 +6,15 @@
 //! [`RecordSnapshot`] first, so it asks the store what it holds once rather than once per document. A vault with no
 //! store pays nothing beyond the files themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use contextos_core::{
-    RecordEntry, RecordListing, RecordStore, RecordText, UnreadableRecords, VaultPath, VaultPathInput, VaultRootId,
-    VaultSet,
+    FolderQuery, FolderRecords, RecordContent, RecordEntry, RecordForm, RecordListing, RecordStore, RecordText,
+    UnreadableRecords, VaultPath, VaultPathInput, VaultRootId, VaultSet,
 };
 use contextos_fs::HiddenPaths;
 use time::OffsetDateTime;
@@ -77,6 +77,7 @@ impl From<&RecordEntry> for SourceStamp {
 }
 
 /// One document's text with the stamp it had when read.
+#[derive(Debug)]
 pub(crate) struct DocumentText {
     pub(crate) content: String,
     pub(crate) stamp: SourceStamp,
@@ -102,6 +103,18 @@ impl From<RecordText> for DocumentText {
 pub(crate) struct RecordSnapshot {
     records: BTreeMap<String, RecordEntry>,
     unreadable: Vec<UnreadableRecords>,
+    /// The folders a record has been read from through this snapshot.
+    folders: Mutex<HashMap<String, FolderTexts>>,
+}
+
+/// What has been read of one folder's records. Nothing outlives the snapshot, so the next pass sees what has been
+/// written since.
+#[derive(Debug)]
+enum FolderTexts {
+    /// One record was asked for, and read by itself.
+    One,
+    /// A second was, so the folder was read, each text being given up as it is taken.
+    All(HashMap<String, DocumentText>),
 }
 
 impl RecordSnapshot {
@@ -155,12 +168,14 @@ impl Documents {
             Ok(RecordListing { records, unreadable }) => RecordSnapshot {
                 records: records.into_iter().map(|entry| (entry.path.clone(), entry)).collect(),
                 unreadable,
+                folders: Mutex::default(),
             },
             Err(error) => {
                 tracing::warn!(error = %error, "the records of the vault could not be listed; the indexes keep them");
                 RecordSnapshot {
                     records: BTreeMap::new(),
                     unreadable: vec![UnreadableRecords::Anywhere],
+                    folders: Mutex::default(),
                 }
             }
         }
@@ -210,10 +225,69 @@ impl Documents {
         snapshot: &RecordSnapshot,
         relative: &str,
     ) -> Result<Option<DocumentText>, SearchError> {
-        if snapshot.record(relative).is_some() {
-            self.read(relative)
-        } else {
-            self.file(relative)
+        if snapshot.record(relative).is_none() {
+            return self.file(relative);
+        }
+        match self.read_with_folder(snapshot, relative) {
+            Some(record) => Ok(Some(record)),
+            None => self.read(relative),
+        }
+    }
+
+    /// The record at `relative` as read with its folder, or `None` when it is to be read by itself. A pass over many
+    /// records thereby asks the store for each folder once, while a pass that reads one record of a folder asks for
+    /// no more than that.
+    fn read_with_folder(&self, snapshot: &RecordSnapshot, relative: &str) -> Option<DocumentText> {
+        let folder = relative.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let mut folders = snapshot.folders.lock().unwrap_or_else(PoisonError::into_inner);
+        match folders.get_mut(folder) {
+            None => {
+                folders.insert(folder.to_owned(), FolderTexts::One);
+                None
+            }
+            Some(FolderTexts::All(texts)) => texts.remove(relative),
+            Some(one) => {
+                let mut texts = self.folder_texts(folder);
+                let record = texts.remove(relative);
+                *one = FolderTexts::All(texts);
+                record
+            }
+        }
+    }
+
+    /// The text of every record directly in `folder`, or nothing when the store cannot hand them over together: each
+    /// is then read by itself, which says why if it cannot be.
+    fn folder_texts(&self, folder: &str) -> HashMap<String, DocumentText> {
+        let Some((source, root_id)) = &self.records else {
+            return HashMap::new();
+        };
+        let Some(path) = vault_path(source, *root_id, folder) else {
+            return HashMap::new();
+        };
+        let query = FolderQuery {
+            folder: &path,
+            includes_subfolders: false,
+            form: RecordForm::Text,
+        };
+        match source.store.read_folder(&query) {
+            Ok(FolderRecords::Read(records)) => records
+                .into_iter()
+                .filter_map(|record| match record.content {
+                    RecordContent::Text(content) => Some((
+                        record.entry.path.clone(),
+                        DocumentText {
+                            stamp: SourceStamp::from(&record.entry),
+                            content,
+                        },
+                    )),
+                    RecordContent::Fields { .. } => None,
+                })
+                .collect(),
+            Ok(FolderRecords::ReadSingly) => HashMap::new(),
+            Err(error) => {
+                tracing::warn!(error = %error, "a folder's records could not be read together");
+                HashMap::new()
+            }
         }
     }
 
@@ -320,3 +394,7 @@ fn vault_path(source: &RecordSource, root_id: VaultRootId, relative: &str) -> Op
     })
     .ok()
 }
+
+#[cfg(test)]
+#[path = "documents_test.rs"]
+mod tests;

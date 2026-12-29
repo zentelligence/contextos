@@ -4,7 +4,7 @@ use std::error::Error;
 
 use time::OffsetDateTime;
 
-use crate::{VaultPathInput, VaultRoot, VaultRootInput, VaultSet};
+use crate::{RecordForm, VaultPathInput, VaultRoot, VaultRootInput, VaultSet};
 
 /// A store that can only list, so that every other answer is the port's own.
 #[derive(Debug)]
@@ -113,4 +113,27 @@ fn records_of_an_unknown_folder_may_be_any_note() {
     assert!(UnreadableRecords::Anywhere.may_hold("topics/plain.md"));
     assert!(!UnreadableRecords::Anywhere.may_hold("topics/index.md"));
     assert!(!UnreadableRecords::Anywhere.may_hold("memory/reading.base"));
+}
+
+#[test]
+fn a_store_with_no_faster_way_leaves_each_path_of_a_folder_to_be_asked_about_by_itself() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let roots = VaultSet::try_from(vec![VaultRoot::try_from(VaultRootInput {
+        path: directory.path().to_path_buf(),
+        managed: true,
+        name: Some("vault".to_owned()),
+    })?])?;
+    let folder = VaultPath::try_from(VaultPathInput {
+        roots: &roots,
+        raw: "memory",
+    })?;
+
+    let answer = Listing(&["memory/a.md"]).read_folder(&FolderQuery {
+        folder: &folder,
+        includes_subfolders: true,
+        form: RecordForm::Fields,
+    })?;
+
+    assert_eq!(answer, FolderRecords::ReadSingly);
+    Ok(())
 }

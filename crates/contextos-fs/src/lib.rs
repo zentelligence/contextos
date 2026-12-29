@@ -5,6 +5,7 @@ mod discover;
 mod error;
 mod file_lock;
 mod file_names;
+mod folder_read;
 pub mod host_file;
 mod host_lock;
 pub mod links;
@@ -32,6 +33,7 @@ pub use discover::{
 pub use error::{FsError, FsErrorInfo};
 pub use file_lock::{try_lock_exclusive, try_lock_shared};
 pub use file_names::FileNameIndex;
+pub use folder_read::{FolderNotes, FolderSearch};
 pub use host_lock::{DEFAULT_HOST_WAIT, HOST_WRITE_LOCK, HostLockGuard, lock_host, lock_vault_writes};
 pub use links::{EntryClass, EntryFlags, FILE_ATTRIBUTE_REPARSE_POINT, is_link_or_reparse_point};
 pub use mutate::{
@@ -73,6 +75,13 @@ impl contextos_core::ReadsVault for Filesystem {
 
     fn walk_folder(&self, folder: &contextos_core::VaultPath) -> contextos_core::FolderWalk {
         Self::walk_folder(self, folder)
+    }
+
+    fn folder_fields(
+        &self,
+        folder: &contextos_core::VaultPath,
+    ) -> std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>> {
+        self.record_fields(folder)
     }
 
     fn read_optional_text_in(

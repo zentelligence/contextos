@@ -67,6 +67,14 @@ pub struct BaseSummary {
     pub counted_keys: bool,
 }
 
+/// What would be lost along with a registered base.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Holdings {
+    pub holds_records: bool,
+    /// Whether any key number has been counted.
+    pub counted_keys: bool,
+}
+
 /// A base to be registered.
 #[derive(Clone, Copy, Debug)]
 pub struct NewBase<'a> {
@@ -217,6 +225,28 @@ impl VaultDatabase {
         Ok(listed)
     }
 
+    /// Returns every registered base, in path order, by one statement that looks into no base's records.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage failure.
+    pub fn registered(&self) -> Result<Vec<RegisteredBase>, RecordsError> {
+        Ok(rows(&self.connection)?.into_iter().map(|row| row.base).collect())
+    }
+
+    /// Returns what the base with `id` holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecordsError::BaseMissing`] for an unregistered id, or a storage failure.
+    pub fn holdings(&self, id: &BaseId) -> Result<Holdings, RecordsError> {
+        let found = summary(&self.connection, self.required_row(id)?)?;
+        Ok(Holdings {
+            holds_records: found.holds_records,
+            counted_keys: found.counted_keys,
+        })
+    }
+
     /// Returns the base with `id`, if one is registered.
     ///
     /// # Errors
@@ -344,7 +374,7 @@ impl VaultDatabase {
         Ok(row)
     }
 
-    fn required_row(&self, id: &BaseId) -> Result<Numbered, RecordsError> {
+    pub(crate) fn required_row(&self, id: &BaseId) -> Result<Numbered, RecordsError> {
         self.row_with_id(id)?
             .ok_or_else(|| RecordsError::BaseMissing { base_id: id.clone() })
     }
