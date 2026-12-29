@@ -5,20 +5,29 @@
 //! records: every `.md` path there except each folder's `index.md`, any base's sidecar, and the paths of a base of a
 //! narrower folder. A record reads as the note text rendered from its stored fields.
 //!
+//! A base of notes may keep a copy of them in SQLite, which changes nothing about how the base is served. SQLite
+//! becomes its primary store only once the database holds every note.
+//!
 //! A base's database has a permanent id, which the sidecar holds, so renaming the two files changes nothing but the
 //! path the database records as its owner, at the next write.
 
 mod base_files;
 mod catalogue;
+mod claims;
+mod copy;
 mod database;
 mod declaration;
 mod discovery;
 mod error;
+mod follow;
 mod identity;
 mod note;
 mod notes;
+mod promotion;
 mod router;
+mod scan;
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -31,8 +40,9 @@ use contextos_fs::Filesystem;
 use contextos_records::{Record, RecordsError, StoredRecord};
 
 use self::catalogue::{Catalogue, Concern};
+use self::claims::deepest;
 use self::database::Databases;
-use self::declaration::{Declaration, Declared, DeclaringVault, Folder, SqliteBase};
+use self::declaration::{Declaration, DeclaringVault, SqliteBase};
 pub(crate) use self::error::RecordIssue;
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
 pub(crate) use self::router::NoteRouter;
@@ -57,9 +67,14 @@ pub(crate) struct VaultRecords {
     vaults: Vec<(PathBuf, Mutex<Catalogue>)>,
     databases: Databases,
     unreported: Mutex<notes::Unreported>,
+    /// The notes last found unfit for the copy of each base, so that each is reported once unless a change names it.
+    reported: Mutex<Reported>,
     /// The write pipeline, which the sidecar stamp goes through. Weak, since the pipeline reads through this store.
     writer: OnceLock<Weak<RoutedMutationService>>,
 }
+
+/// By vault and base, the path and reason of each note that could not be copied.
+type Reported = HashMap<(VaultRootId, String), BTreeSet<(String, String)>>;
 
 /// A vault-relative path with its vault.
 #[derive(Clone, Copy)]
@@ -67,12 +82,6 @@ struct At<'a> {
     root: VaultRootId,
     path: &'a str,
 }
-
-/// A base that keeps records, or cannot be served, with the folder it names.
-type DeclaredBase = (Option<Folder>, Result<Arc<SqliteBase>, Arc<RecordIssue>>);
-
-/// The records below a folder, with the base they belong to.
-type RecordsOfBase = Option<(Arc<SqliteBase>, Vec<String>)>;
 
 /// The one SQLite base a path or folder belongs to.
 type Governing = Option<Arc<SqliteBase>>;
@@ -90,6 +99,7 @@ impl From<VaultRecordsConfig> for VaultRecords {
                 .collect(),
             databases: Databases::default(),
             unreported: Mutex::default(),
+            reported: Mutex::default(),
             writer: OnceLock::new(),
         }
     }
@@ -119,13 +129,15 @@ impl VaultRecords {
                 .find(|(path, _)| *path == relative)
                 .map(|(_, declared)| (declared.declaration.clone(), declared.copy))
         };
-        if let Some((_, true)) = declared {
-            return Err(RecordIssue::DatabaseShared { base: relative }.into());
-        }
-        match declared.map(|(declaration, _)| declaration) {
-            Some(Declaration::Unusable(issue)) => Err(issue.as_ref().into()),
-            Some(Declaration::Sqlite(sqlite)) => Ok(self.with_database(root, &sqlite, |_| Ok(()))?),
-            Some(Declaration::Notes) | None => Ok(()),
+        match declared {
+            None | Some((Declaration::Notes | Declaration::Copied(_), _)) => Ok(()),
+            Some((_, true)) => Err(RecordIssue::DatabaseShared { base: relative }.into()),
+            Some((Declaration::Unusable(issue), false)) => Err(issue.as_ref().into()),
+            Some((Declaration::Sqlite(sqlite), false)) => match self.with_database(root, &sqlite, |_| Ok(())) {
+                // Its notes can all be taken, so reading them as they are is reading the records.
+                Err(RecordIssue::ImportIncomplete { .. }) => Ok(self.assess(root, &sqlite)?),
+                checked => Ok(checked?),
+            },
         }
     }
 
@@ -157,7 +169,7 @@ impl VaultRecords {
                 .find(|(path, _)| *path == relative)
                 .and_then(|(_, declared)| match &declared.declaration {
                     Declaration::Sqlite(sqlite) => Some(Arc::clone(sqlite)),
-                    Declaration::Notes | Declaration::Unusable(_) => None,
+                    Declaration::Notes | Declaration::Copied(_) | Declaration::Unusable(_) => None,
                 })
         };
         let Some(sqlite) = sqlite else {
@@ -265,7 +277,12 @@ impl VaultRecords {
         let stored = self.with_database(root, base, |records| match records.map(|records| records.get(path)) {
             None | Some(Err(RecordsError::NotFound { .. })) => Ok(None),
             Some(result) => Ok(Some(result?)),
-        })?;
+        });
+        // A base not yet promoted holds its records in its notes, which the caller reads as the files they are.
+        let stored = match stored {
+            Err(RecordIssue::ImportIncomplete { .. }) => return Ok(None),
+            stored => stored?,
+        };
         // The database compares paths without regard to case; the vault does not.
         stored
             .filter(|stored| stored.record.path == path)
@@ -296,117 +313,6 @@ impl VaultRecords {
             .into()),
         }
     }
-
-    /// Every SQLite base of the vault root with the paths of its records, as the bases now stand.
-    fn every_base(&self, root: VaultRootId) -> Result<Vec<Arc<SqliteBase>>, RecordIssue> {
-        let (vault, mut catalogue) = self.catalogue(root)?;
-        catalogue.refresh(vault, Concern::Every);
-        Ok(catalogue
-            .bases()
-            .filter_map(|(_, declared)| match &declared.declaration {
-                Declaration::Sqlite(base) if !declared.copy => Some(Arc::clone(base)),
-                Declaration::Sqlite(_) | Declaration::Notes | Declaration::Unusable(_) => None,
-            })
-            .collect())
-    }
-
-    /// Every base of the vault root that keeps records in SQLite, or declares that it does and cannot be served, with
-    /// its folder. A base whose folder another claims too cannot be served.
-    fn declared_bases(&self, root: VaultRootId) -> Result<Vec<DeclaredBase>, RecordIssue> {
-        let (vault, mut catalogue) = self.catalogue(root)?;
-        catalogue.refresh(vault, Concern::Every);
-        Ok(catalogue
-            .bases()
-            .filter_map(|(path, declared)| {
-                let folder = declared.folder.clone();
-                let base = match &declared.declaration {
-                    Declaration::Notes => return None,
-                    // A copy makes nothing unreadable where the original, or another base, holds the folder.
-                    _ if declared.copy => {
-                        let held_otherwise = folder.as_ref().is_some_and(|folder| {
-                            matches!(
-                                deepest(&catalogue, |other| {
-                                    other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
-                                }),
-                                Some(Ok(Some(_)))
-                            )
-                        });
-                        if held_otherwise {
-                            return None;
-                        }
-                        Err(Arc::new(RecordIssue::DatabaseShared { base: path.to_owned() }))
-                    }
-                    Declaration::Unusable(issue) => Err(Arc::clone(issue)),
-                    Declaration::Sqlite(base) => {
-                        let holder = folder.as_ref().and_then(|folder| {
-                            deepest(&catalogue, |other| {
-                                other.folder.as_ref().is_some_and(|other| other.covers(&folder.path))
-                            })
-                        });
-                        match holder {
-                            Some(Err(issue)) => Err(Arc::new(issue)),
-                            _ => Ok(Arc::clone(base)),
-                        }
-                    }
-                };
-                Some((folder, base))
-            })
-            .collect())
-    }
-
-    /// The records of `base` that are its own to show: not an index, a sidecar, or a path a narrower base holds.
-    fn entries_of(&self, root: VaultRootId, base: &SqliteBase) -> Result<Vec<RecordEntry>, RecordIssue> {
-        let entries = self.with_database(root, base, |records| {
-            Ok(records
-                .map(|records| records.entries())
-                .transpose()?
-                .unwrap_or_default())
-        })?;
-        let (_, catalogue) = self.catalogue(root)?;
-        Ok(entries
-            .into_iter()
-            .filter(|entry| {
-                record_name(&entry.path)
-                    && !catalogue.is_sidecar(&entry.path)
-                    && deepest(&catalogue, |declared| {
-                        declared.folder.as_ref().is_some_and(|folder| folder.holds(&entry.path))
-                    })
-                    .is_some_and(|holder| matches!(holder, Ok(Some(holder)) if holder.base == base.base))
-            })
-            .map(|entry| RecordEntry {
-                path: entry.path,
-                size: entry.size,
-                created: entry.created,
-                modified: entry.modified,
-                revision: entry.revision,
-                content_hash: entry.content_hash,
-            })
-            .collect())
-    }
-
-    /// The records below the folder at `folder`, which must all belong to one base.
-    fn below(&self, folder: &VaultPath) -> Result<RecordsOfBase, RecordIssue> {
-        let root = folder.root_id();
-        let prefix = format!("{}/", folder.portable_relative());
-        let mut found = None;
-        for base in self.every_base(root)? {
-            let paths: Vec<String> = self
-                .entries_of(root, &base)?
-                .into_iter()
-                .map(|entry| entry.path)
-                .filter(|path| path.starts_with(&prefix))
-                .collect();
-            if paths.is_empty() {
-                continue;
-            }
-            if found.replace((base, paths)).is_some() {
-                return Err(RecordIssue::FolderSpansBases {
-                    folder: folder.portable_relative(),
-                });
-            }
-        }
-        Ok(found)
-    }
 }
 
 /// Whether a path is named as a record can be: a `.md` file that is not a folder's managed index.
@@ -417,75 +323,6 @@ fn record_name(path: &str) -> bool {
         && path
             .file_name()
             .is_some_and(|name| !name.eq_ignore_ascii_case("index.md"))
-}
-
-/// The base of the narrowest folder among those `applies` selects, when it is one that keeps records in SQLite or
-/// cannot be served. A base of notes claims nothing, so it narrows nothing. At one depth a stranded sidecar comes
-/// before a base, and a base before a copy of one.
-fn deepest(catalogue: &Catalogue, applies: impl Fn(&Declared) -> bool) -> Option<Result<Governing, RecordIssue>> {
-    let mut narrowest: Option<(Claim, &str, &Declared)> = None;
-    let mut shared = None;
-    for (base, declared) in catalogue.bases() {
-        if matches!(declared.declaration, Declaration::Notes) || !applies(declared) {
-            continue;
-        }
-        let Some(folder) = declared.folder.as_ref() else {
-            continue;
-        };
-        let claim = Claim {
-            depth: folder.path.len(),
-            standing: Standing::from(declared),
-        };
-        match narrowest {
-            Some((strongest, _, _)) if claim < strongest => {}
-            Some((strongest, other, _)) if claim == strongest => shared = Some((other, base)),
-            _ => {
-                narrowest = Some((claim, base, declared));
-                shared = None;
-            }
-        }
-    }
-    let (claim, base, declared) = narrowest?;
-    if claim.standing == Standing::Copy {
-        return Some(Err(RecordIssue::DatabaseShared { base: base.to_owned() }));
-    }
-    Some(match (shared, &declared.declaration) {
-        (Some((base, other)), _) => Err(RecordIssue::FolderShared {
-            base: base.to_owned(),
-            other: other.to_owned(),
-        }),
-        (None, Declaration::Unusable(issue)) => Err(RecordIssue::Held(Arc::clone(issue))),
-        (None, Declaration::Sqlite(sqlite)) => Ok(Some(Arc::clone(sqlite))),
-        (None, Declaration::Notes) => Ok(None),
-    })
-}
-
-/// How strong a base's claim to a folder is: the narrower folder first, then what kind of claimant it is.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Claim {
-    depth: usize,
-    standing: Standing,
-}
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Standing {
-    Copy,
-    Base,
-    Stranded,
-}
-
-impl From<&Declared> for Standing {
-    fn from(declared: &Declared) -> Self {
-        let stranded = matches!(&declared.declaration, Declaration::Unusable(issue)
-            if matches!(issue.as_ref(), RecordIssue::SidecarStranded { .. }));
-        if stranded {
-            Self::Stranded
-        } else if declared.copy {
-            Self::Copy
-        } else {
-            Self::Base
-        }
-    }
 }
 
 impl RecordStore for VaultRecords {
@@ -499,7 +336,8 @@ impl RecordStore for VaultRecords {
         let Some(base) = self.governing(at)? else {
             return Ok(None);
         };
-        self.with_database(at.root, &base, |_| Ok(()))?;
+        // Asked only of a change, under the vault's write lock.
+        self.settle(at.root, &base)?;
         Ok(Some(RecordScope::from(base.base.clone())))
     }
 
@@ -563,8 +401,6 @@ impl RecordStore for VaultRecords {
                         listing.records.extend(found);
                         continue;
                     }
-                    // Its records are still the notes they were, and there is no database to hold any other.
-                    Err(RecordIssue::ImportRequired { .. }) => continue,
                     Err(issue) => issue,
                 },
                 Err(issue) => RecordIssue::Held(issue),
@@ -581,26 +417,10 @@ impl RecordStore for VaultRecords {
         Ok(listing)
     }
 
-    fn read_held(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {
-        let relative = path.portable_relative();
-        let at = At {
-            root: path.root_id(),
-            path: &relative,
-        };
-        if let Some(base) = self.governing(at)?
-            && matches!(
-                self.with_database(at.root, &base, |_| Ok(())),
-                Err(RecordIssue::ImportRequired { .. })
-            )
-        {
-            return Ok(None);
-        }
-        self.read(path)
-    }
-
     fn write(&self, request: &WriteMutation) -> Result<WriteOutcome, RecordStoreError> {
         let (base, relative) = self.claimed(&request.path)?;
         let root = request.path.root_id();
+        self.settle(root, &base)?;
         let text = std::str::from_utf8(request.content.as_bytes())
             .map_err(|_| RecordIssue::Unrepresentable { path: relative.clone() })?;
         let CheckedRecord { record, note } = CheckedRecord::try_from(SubmittedNote {
@@ -652,10 +472,17 @@ impl RecordStore for VaultRecords {
     }
 
     fn check_move(&self, request: &MoveMutation) -> Result<Option<(VaultPath, VaultPath)>, RecordStoreError> {
+        self.settle_around(&request.source)?;
+        self.settle_around(&request.destination)?;
         self.companion_of(request)
     }
 
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        let on_disk: &Path = (&request.path).into();
+        // Only a recursive delete takes a folder's files with it; any other is refused for a folder holding any.
+        if request.mode == DeleteMode::HardRecursive || !on_disk.is_dir() {
+            self.settle_around(&request.path)?;
+        }
         self.check_removal(request)
     }
 

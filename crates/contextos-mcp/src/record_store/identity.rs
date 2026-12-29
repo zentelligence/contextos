@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use super::VaultRecords;
 use super::catalogue::Concern;
 use super::database::{DatabaseOf, NewRecords};
-use super::declaration::{DATABASE_ID, DeclaringVault, SqliteBase, sidecar_of};
+use super::declaration::{COPY_ROLE, DATABASE_ID, DATABASE_ROLE, DeclaringVault, SqliteBase, sidecar_of};
 use super::discovery::exists_exactly;
 use super::error::RecordIssue;
 
@@ -31,12 +31,14 @@ impl VaultRecords {
             None => self.adoptable(root, &base.base)?,
         };
         let held_by = |owner: &str| id.as_ref().is_some_and(|id| holds(vault, owner, id));
+        let has_notes = || self.has_notes(root, base);
         self.databases.with(
             DatabaseOf {
                 base,
                 state_directory: vault.state_directory,
                 id: id.as_ref(),
                 held_by: &held_by,
+                has_notes: &has_notes,
             },
             operation,
         )
@@ -114,12 +116,21 @@ impl VaultRecords {
         };
         self.changing(root, base, |_| Ok(()))?;
         match id {
-            Some(id) if base.id.is_none() => self.stamp(vault, base, &id),
+            Some(id) if base.id.is_none() => self.stamp(
+                vault,
+                Stamp {
+                    base,
+                    id: &id,
+                    copy: false,
+                },
+            ),
             _ => Ok(()),
         }
     }
 
-    fn stamp(&self, vault: DeclaringVault<'_>, base: &SqliteBase, id: &DatabaseId) -> Result<(), RecordIssue> {
+    /// Names the database in the base's sidecar, marked or not as a copy, writing nothing when it already says so.
+    pub(super) fn stamp(&self, vault: DeclaringVault<'_>, stamp: Stamp<'_>) -> Result<(), RecordIssue> {
+        let Stamp { base, id, copy } = stamp;
         let failed = || RecordIssue::Stamp {
             base: base.base.clone(),
         };
@@ -137,18 +148,27 @@ impl VaultRecords {
             })
             .map_err(|_| failed())?;
         let mut document = FrontmatterDocument::try_from(source.content.as_str())?;
-        if document.frontmatter().contains_key(DATABASE_ID) {
+        let id = Value::String(id.as_ref().to_owned());
+        let role = if copy {
+            Value::String(COPY_ROLE.to_owned())
+        } else {
+            Value::Null
+        };
+        let held = |key| document.frontmatter().get(key).unwrap_or(&Value::Null);
+        if held(DATABASE_ID) == &id && held(DATABASE_ROLE) == &role {
             return Ok(());
         }
-        let stamp = Value::String(id.as_ref().to_owned());
-        document.merge_frontmatter(Map::from_iter([(DATABASE_ID.to_owned(), stamp)]));
+        document.merge_frontmatter(Map::from_iter([
+            (DATABASE_ID.to_owned(), id),
+            (DATABASE_ROLE.to_owned(), role),
+        ]));
         let result = writer
             .write_file(&WriteMutation {
                 path,
                 content: String::try_from(&document)?.into(),
                 expected_hash: Some(source.content_hash),
                 force: false,
-                origin: Origin::Internal("record-database".to_owned()),
+                origin: Origin::Internal(SIDECAR_STAMP.to_owned()),
             })
             .map_err(|_| failed())?;
         for warning in result.warnings {
@@ -156,6 +176,18 @@ impl VaultRecords {
         }
         Ok(())
     }
+}
+
+/// The origin of the server's own writes to a sidecar, which set off no further work on the base.
+pub(super) const SIDECAR_STAMP: &str = "record-database";
+
+/// What a sidecar is to say of its base's database.
+#[derive(Clone, Copy)]
+pub(super) struct Stamp<'a> {
+    pub(super) base: &'a SqliteBase,
+    pub(super) id: &'a DatabaseId,
+    /// Whether the database only copies the base's notes.
+    pub(super) copy: bool,
 }
 
 /// Whether there is still a base at `base` whose sidecar names the database `id`. A sidecar that cannot be read may

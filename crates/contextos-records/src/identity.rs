@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -78,11 +79,45 @@ pub struct Owner {
     pub includes_subfolders: bool,
 }
 
+/// What a database is to its base.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatabaseRole {
+    /// The only full copy of the base's records.
+    Primary,
+    /// A copy of the base's notes, which hold the records.
+    Secondary,
+}
+
+/// The name each role is stored under.
+const ROLES: [(DatabaseRole, &str); 2] = [
+    (DatabaseRole::Primary, "primary"),
+    (DatabaseRole::Secondary, "secondary"),
+];
+
+impl ToSql for DatabaseRole {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        let name = if *self == Self::Primary { ROLES[0].1 } else { ROLES[1].1 };
+        Ok(ToSqlOutput::from(name))
+    }
+}
+
+impl FromSql for DatabaseRole {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let stored = value.as_str()?;
+        ROLES
+            .iter()
+            .find(|(_, name)| *name == stored)
+            .map(|(role, _)| *role)
+            .ok_or(FromSqlError::InvalidType)
+    }
+}
+
 /// What can be told of a database without opening it for its records.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DatabaseSummary {
     pub owner: Owner,
     pub holds_records: bool,
+    pub role: DatabaseRole,
 }
 
 /// Returns where the database with `id` is kept under `state_directory`, whether or not it exists.
@@ -141,7 +176,14 @@ pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Optio
     let holds_records = connection
         .query_row("SELECT EXISTS (SELECT 1 FROM records)", [], |row| row.get(0))
         .map_err(failed)?;
-    Ok(Some(DatabaseSummary { owner, holds_records }))
+    let role = connection
+        .query_row("SELECT role FROM owner", [], |row| row.get(0))
+        .map_err(failed)?;
+    Ok(Some(DatabaseSummary {
+        owner,
+        holds_records,
+        role,
+    }))
 }
 
 fn read_owner(connection: &Connection) -> rusqlite::Result<Option<Owner>> {

@@ -14,6 +14,9 @@ pub enum RecordsError {
     /// The file belongs to another base or was written by an incompatible server.
     #[error("the record database found for {base} is not one this server can use for it")]
     Incompatible { base: String },
+    /// Asked to replace a database that holds the only full copy of its records.
+    #[error("the record database of {base} is its primary store and is never replaced")]
+    Primary { base: String },
     #[error("the record database of {base} is damaged")]
     Damaged { base: String },
     #[error("the record database of {base} is in use by another process")]
@@ -56,6 +59,7 @@ impl RecordsError {
             Self::Missing { .. } => "records/database-missing",
             Self::Exists { .. } => "records/database-exists",
             Self::Incompatible { .. } => "records/database-incompatible",
+            Self::Primary { .. } => "records/database-primary",
             Self::Damaged { .. } => "records/database-damaged",
             Self::Busy { .. } => "records/database-busy",
             Self::ColumnChanged { .. } => "records/column-changed",
@@ -77,6 +81,7 @@ impl RecordsError {
             }
             Self::Exists { .. } => "Open the existing database, or move it away first if its records are not wanted.",
             Self::Incompatible { .. } => "Update every contextos on this host to the same version, and retry.",
+            Self::Primary { .. } => "Declare primary: sqlite again in the base's sidecar, and retry.",
             Self::Damaged { .. } => "Restore the database from a backup, and retry.",
             Self::Busy { .. } => "Retry once the other process has finished.",
             Self::ColumnChanged { .. } => "Put the column back in the template as it was, and retry.",

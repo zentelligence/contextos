@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use time::macros::datetime;
 
 use super::*;
+use crate::DatabaseRole;
 use crate::{DatabaseId, NewDatabase, Owner, Record, RecordColumns, RecordDatabase};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -44,6 +45,7 @@ fn database(state: &std::path::Path) -> Result<SqliteRecords, Box<dyn Error>> {
             includes_subfolders: true,
         },
         columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
+        role: DatabaseRole::Primary,
     })?)
 }
 

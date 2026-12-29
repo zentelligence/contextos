@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use contextos_core::{DeleteMode, DeleteMutation, MoveMutation, RecordStoreError, VaultPath, VaultRootId};
-use contextos_records::{DatabaseId, database_ids, database_summary};
+use contextos_records::{DatabaseId, DatabaseRole, database_ids, database_summary};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -224,7 +224,10 @@ impl VaultRecords {
         };
         let summary = database_summary(target.vault.state_directory, &id)?
             .ok_or_else(|| contextos_records::RecordsError::Missing { base: base.to_owned() })?;
-        if summary.holds_records && !self.is_copy(target, base, &id, &summary.owner.base)? {
+        if summary.holds_records
+            && summary.role == DatabaseRole::Primary
+            && !self.is_copy(target, base, &id, &summary.owner.base)?
+        {
             return Err(RecordIssue::BaseHoldsRecords { base: base.to_owned() });
         }
         Ok(())
@@ -245,7 +248,9 @@ impl VaultRecords {
         let Some(id) = target.vault.sidecar_facts(note).and_then(|facts| facts.id().cloned()) else {
             return Ok(None);
         };
-        if database_summary(target.vault.state_directory, &id)?.is_none() {
+        if database_summary(target.vault.state_directory, &id)?
+            .is_none_or(|summary| summary.role != DatabaseRole::Primary)
+        {
             return Ok(None);
         }
         let (vault, mut catalogue) = self.catalogue(target.root)?;

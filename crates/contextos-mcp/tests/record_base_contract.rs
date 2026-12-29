@@ -416,10 +416,11 @@ async fn a_vault_that_moved_looks_for_its_database_and_does_not_start_an_empty_o
 }
 
 #[tokio::test]
-async fn a_base_whose_records_are_still_notes_is_not_given_a_database() -> Result<(), BoxError> {
+async fn a_base_with_a_note_that_cannot_be_held_is_not_given_a_database() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;
     vault.put("memory/reading.md", &sidecar(1, SQLITE))?;
-    vault.put(FIRST, &note("BOOK-001", "next"))?;
+    let unfit = "---\ntitle: A book\n---\nNo id and no state.\n";
+    vault.put(FIRST, unfit)?;
     let server = vault.server()?;
 
     for (tool, arguments) in [
@@ -428,17 +429,17 @@ async fn a_base_whose_records_are_still_notes_is_not_given_a_database() -> Resul
             "fs_write_file",
             json!({"path": "memory/reading/new.md", "content": note("new", "a")}),
         ),
-        ("fs_read_text_file", json!({"path": FIRST})),
     ] {
         assert_eq!(
             refused(&server, tool, arguments).await?,
-            "records/import-required",
+            "records/import-incomplete",
             "{tool}"
         );
     }
+    ok(&server, "fs_read_text_file", json!({"path": FIRST})).await?;
 
     assert_eq!(vault.databases()?.len(), 0);
-    assert_eq!(vault.file(FIRST)?, note("BOOK-001", "next"));
+    assert_eq!(vault.file(FIRST)?, unfit);
     assert!(!vault.path("memory/reading/new.md").exists());
     Ok(())
 }

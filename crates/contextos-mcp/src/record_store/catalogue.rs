@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{DatabaseId, database_ids, database_summary};
+use contextos_records::{DatabaseId, DatabaseRole, database_ids, database_summary};
 
 use super::declaration::{BaseToRead, DATABASE_ID, Declaration, Declared, DeclaringVault, Folder, sidecar_of};
 use super::discovery::{discover, exists_exactly, unpaired_notes};
@@ -39,10 +39,12 @@ impl Watched {
         let template = self.declared.as_ref().and_then(|declared| declared.template.as_deref());
         let seen = versions(vault, base, template);
         // A base that cannot be served is read every time, since its remedy may be a file not watched.
-        let settled = self
-            .declared
-            .as_ref()
-            .is_some_and(|declared| !matches!(declared.declaration, Declaration::Unusable(_)));
+        let settled = self.declared.as_ref().is_some_and(|declared| {
+            !matches!(
+                declared.declaration,
+                Declaration::Unusable(_) | Declaration::Copied(Err(_))
+            )
+        });
         if settled && seen == self.seen {
             return false;
         }
@@ -63,11 +65,11 @@ impl Watched {
         sidecar_lost
     }
 
-    /// Whether the base, as last read, declares nothing but notes and names no database.
+    /// Whether the base, as last read, keeps its records in notes and names no database.
     fn passes_for_notes(&self) -> bool {
-        self.declared
-            .as_ref()
-            .is_some_and(|declared| declared.id.is_none() && matches!(declared.declaration, Declaration::Notes))
+        self.declared.as_ref().is_some_and(|declared| {
+            declared.id.is_none() && matches!(declared.declaration, Declaration::Notes | Declaration::Copied(_))
+        })
     }
 
     /// Notes that there is no such base, returning whether there was one of records.
@@ -205,8 +207,9 @@ impl Catalogue {
                 continue;
             };
             let summary = match database_summary(vault.state_directory, id) {
-                Ok(Some(summary)) => summary,
-                Ok(None) => continue,
+                // A copy left behind holds nothing its notes do not.
+                Ok(Some(summary)) if summary.role == DatabaseRole::Primary => summary,
+                Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(
                         code = error.code(),
@@ -248,7 +251,7 @@ impl Catalogue {
         held.extend(self.stranded.values().filter_map(|declared| declared.id.clone()));
         for id in self.databases.difference(&held) {
             let owner = match database_summary(vault.state_directory, id) {
-                Ok(Some(summary)) if summary.holds_records => summary.owner,
+                Ok(Some(summary)) if summary.holds_records && summary.role == DatabaseRole::Primary => summary.owner,
                 Ok(_) => continue,
                 Err(error) => {
                     tracing::warn!(code = error.code(), "a record database no base names could not be read");
@@ -285,7 +288,7 @@ impl Catalogue {
     pub(super) fn unnamed(&self, base: &str) -> Option<Arc<RecordIssue>> {
         match &self.unnamed.get(base)?.declaration {
             Declaration::Unusable(issue) => Some(Arc::clone(issue)),
-            Declaration::Notes | Declaration::Sqlite(_) => None,
+            Declaration::Notes | Declaration::Copied(_) | Declaration::Sqlite(_) => None,
         }
     }
 

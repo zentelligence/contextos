@@ -18,11 +18,11 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::columns::ID;
 use crate::exports;
-use crate::identity::{DatabaseId, FOLDER, Owner, database_file};
+use crate::identity::{DatabaseId, DatabaseRole, FOLDER, Owner, database_file};
 use crate::{ColumnType, RecordColumns, RecordColumnsError, RecordsError};
 
 /// The layout of the tables below, kept in `user_version`.
-const LAYOUT: i64 = 1;
+const LAYOUT: i64 = 2;
 /// How long a statement waits for another process's lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -78,6 +78,8 @@ pub struct RecordDatabase {
     /// The base's `.base` file and records folder, which a new database records as its owner.
     pub owner: Owner,
     pub columns: RecordColumns,
+    /// What a new database is made as. An existing one keeps the role it records.
+    pub role: DatabaseRole,
 }
 
 impl RecordDatabase {
@@ -114,6 +116,16 @@ impl SqliteRecords {
                 base: database.owner.base,
             });
         }
+        Self::build(database)
+    }
+
+    /// Builds an empty database beside its final name and renames it there.
+    pub(crate) fn build(database: RecordDatabase) -> Result<Self, RecordsError> {
+        let file = database.file();
+        let folder_failed = |source| RecordsError::Folder {
+            base: database.owner.base.clone(),
+            source,
+        };
         std::fs::create_dir_all(database.state_directory.join(FOLDER)).map_err(folder_failed)?;
         let unfinished = file.with_extension("new");
         match std::fs::remove_file(&unfinished) {
@@ -193,12 +205,21 @@ impl SqliteRecords {
     ///
     /// Refuses a record that does not fit the columns, or whose id or path is taken, storing nothing.
     pub fn insert(&mut self, record: &Record, now: OffsetDateTime) -> Result<(), RecordsError> {
+        self.insert_dated(record, now, now)
+    }
+
+    pub(crate) fn insert_dated(
+        &mut self,
+        record: &Record,
+        created: OffsetDateTime,
+        modified: OffsetDateTime,
+    ) -> Result<(), RecordsError> {
         self.columns.check(&record.frontmatter)?;
         record.require_id()?;
         let mut names = self.stored_names();
         names.push("_created".to_owned());
-        let mut values = self.stored_values(record, now);
-        values.push(SqlValue::Text(time_text(now)));
+        let mut values = self.stored_values(record, modified);
+        values.push(SqlValue::Text(time_text(created)));
         let slots = vec!["?"; names.len()].join(", ");
         let sql = format!("INSERT INTO records ({}) VALUES ({slots})", names.join(", "));
         self.write(record, &sql, values).map(|_| ())
@@ -518,7 +539,7 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
     connection.execute_batch(&format!(
         "BEGIN;
          CREATE TABLE owner (base TEXT NOT NULL, folder TEXT NOT NULL, subfolders INTEGER NOT NULL, \
-             revision INTEGER NOT NULL) STRICT;
+             revision INTEGER NOT NULL, role TEXT NOT NULL) STRICT;
          CREATE TABLE counters (prefix TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, last INTEGER NOT NULL) STRICT;
          CREATE TABLE declared (name TEXT NOT NULL PRIMARY KEY, type TEXT NOT NULL) STRICT;
          CREATE TABLE records (_path TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, {}, _body TEXT NOT NULL, \
@@ -529,11 +550,12 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
         exports::TABLE
     ))?;
     connection.execute(
-        "INSERT INTO owner (base, folder, subfolders, revision) VALUES (?, ?, ?, 0)",
+        "INSERT INTO owner (base, folder, subfolders, revision, role) VALUES (?, ?, ?, 0, ?)",
         params![
             database.owner.base,
             database.owner.folder,
-            database.owner.includes_subfolders
+            database.owner.includes_subfolders,
+            database.role
         ],
     )?;
     for column in database.columns.columns() {

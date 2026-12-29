@@ -5,7 +5,9 @@ use contextos_core::{
     VaultPathInput, VaultRoot, VaultSet,
 };
 use contextos_fs::{Filesystem, FilesystemConfig, FsLimits, default_hidden_patterns};
-use contextos_records::{DatabaseId, NewDatabase, Owner, Record, RecordColumns, RecordDatabase, SqliteRecords};
+use contextos_records::{
+    DatabaseId, DatabaseRole, NewDatabase, Owner, Record, RecordColumns, RecordDatabase, SqliteRecords,
+};
 use serde_json::json;
 use time::macros::datetime;
 
@@ -42,6 +44,7 @@ fn a_folder_holding_a_base_whose_database_holds_records_is_not_deleted_recursive
             includes_subfolders: true,
         },
         columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
+        role: DatabaseRole::Primary,
     })?;
     let roots = VaultSet::try_from(vec![VaultRoot::try_from(vault.path().to_path_buf())?])?;
     let files = Filesystem::try_from(FilesystemConfig {

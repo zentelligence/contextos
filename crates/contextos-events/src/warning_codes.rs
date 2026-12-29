@@ -79,10 +79,13 @@ pub(crate) const CLASSIFIED: &[(&str, WarningClass)] = &[
     ("projection/vault-in-target", Failure),
     ("projection/write-failed", Failure),
     // No service reports these recovering, so none may turn the vault amber.
+    ("records/copy-failed", Notice),
+    ("records/import-incomplete", Notice),
     ("records/note-edited", Notice),
     ("records/note-failed", Notice),
     ("records/note-kept", Notice),
     ("records/note-not-ours", Notice),
+    ("records/note-unfit", Notice),
     ("search/failed", Notice),
     ("search/malformed-response", Notice),
     ("vector/config", Failure),

@@ -9,6 +9,30 @@ use thiserror::Error;
 
 use crate::tools::base_record_template::TemplateProblem;
 
+/// How many notes a refusal names before it only counts them.
+pub(super) const NAMED_UNFIT: usize = 10;
+
+/// The notes that cannot be held as records, each by its path and why. Empty when the notes have not been looked at.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Unfit(pub(super) Vec<(String, String)>);
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return formatter.write_str("they are copied into the database at the next write to the base");
+        }
+        write!(formatter, "{} of its notes cannot be held as records: ", self.0.len())?;
+        for (index, (path, reason)) in self.0.iter().take(NAMED_UNFIT).enumerate() {
+            let separator = if index == 0 { "" } else { "; " };
+            write!(formatter, "{separator}{path} ({reason})")?;
+        }
+        match self.0.len().saturating_sub(NAMED_UNFIT) {
+            0 => Ok(()),
+            more => write!(formatter, "; and {more} more"),
+        }
+    }
+}
+
 /// Failures of the record store. No message carries a record's value.
 #[derive(Debug, Error)]
 pub(crate) enum RecordIssue {
@@ -42,8 +66,8 @@ pub(crate) enum RecordIssue {
     },
     #[error("{base} and {other} both keep records in sqlite in the same folder")]
     FolderShared { base: String, other: String },
-    #[error("{base} has earlier records as notes, which have not been imported into a database")]
-    ImportRequired { base: String },
+    #[error("{base} declares primary: sqlite, but its records are still its notes: {unfit}")]
+    ImportIncomplete { base: String, unfit: Unfit },
     #[error("{base} has had a record database, but its sidecar no longer declares sqlite as its primary store")]
     PrimaryChanged { base: String },
     #[error("a record of {base} cannot be placed at {path}, which is not among its records' paths")]
@@ -97,7 +121,7 @@ impl RecordIssue {
             Self::Template { .. } => "format/series-template",
             Self::TemplateColumns { source, .. } | Self::Columns(source) => source.code(),
             Self::FolderShared { .. } => "records/folder-shared",
-            Self::ImportRequired { .. } => "records/import-required",
+            Self::ImportIncomplete { .. } => "records/import-incomplete",
             Self::PrimaryChanged { .. } => "records/primary-changed",
             Self::OutsideScope { .. } => "records/outside-scope",
             Self::FolderSpansBases { .. } => "records/folder-spans-bases",
@@ -130,14 +154,14 @@ impl RecordIssue {
                 "Give the .base's own filters a folder with file.inFolder(\"...\") or file.folder == \"...\", or remove primary: sqlite from its sidecar, and retry."
             }
             Self::SecondaryUnsupported { .. } => {
-                "Set secondary to none, or to notes beside primary: sqlite, and retry."
+                "Set secondary to none, to sqlite beside primary: notes, or to notes beside primary: sqlite, and retry."
             }
             Self::EventsUnsupported { .. } => "Remove primary and secondary from the events base's sidecar, and retry.",
             Self::Template { .. } => "Correct the template the sidecar's template link names, and retry.",
             Self::TemplateColumns { source, .. } | Self::Columns(source) => source.remediation(),
             Self::FolderShared { .. } => "Give each sqlite base its own records folder, and retry.",
-            Self::ImportRequired { .. } => {
-                "Importing notes into a database is not supported yet: remove primary: sqlite from the sidecar to keep these records as notes, or declare the sqlite records under a new base with its own folder."
+            Self::ImportIncomplete { .. } => {
+                "Correct each note named, outside the server or with primary: notes restored so that the tools can write to them, then declare primary: sqlite and retry."
             }
             Self::PrimaryChanged { .. } => {
                 "Put primary: sqlite back in the sidecar. To keep notes instead, put it back, delete the records, and then remove both primary and database_id."

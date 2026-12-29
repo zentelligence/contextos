@@ -62,6 +62,7 @@ fn a_database_tells_its_owner_and_is_claimed_by_another() -> Result<(), Box<dyn 
         id: identifier.clone(),
         owner: owner("memory/a.base"),
         columns: RecordColumns::try_from(columns.as_object().ok_or("an object")?)?,
+        role: DatabaseRole::Primary,
     })?;
     let made = database_summary(state.path(), &identifier)?.ok_or("a database")?;
     assert_eq!(made.owner, owner("memory/a.base"));

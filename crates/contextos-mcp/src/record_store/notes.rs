@@ -6,20 +6,22 @@
 //! that has since been written into, by the hash of what was last written there, never by its times.
 //!
 //! All of this runs while the vault's write lock is held: after a change, by the call that made it, and once as a
-//! server starts, for which the lock is only taken if it is free.
+//! server starts.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
 
 use contextos_core::{
-    Clock, ContentHash, NoteCustody, OpKind, OperationEvent, OperationWarning, RecordStoreError, VaultPath, VaultRootId,
+    Clock, ContentHash, NoteCustody, OpKind, OperationEvent, OperationWarning, Origin, RecordStoreError, VaultPath,
+    VaultRootId,
 };
-use contextos_fs::{NoteFile, lock_host};
+use contextos_fs::NoteFile;
 use contextos_records::{Export, Exporting, SqliteRecords, StoredRecord};
 use sha2::{Digest, Sha256};
 
 use super::declaration::SqliteBase;
 use super::error::RecordIssue;
+use super::identity::SIDECAR_STAMP;
 use super::note::RenderedNote;
 use super::{At, VaultRecords};
 
@@ -43,7 +45,7 @@ pub(crate) struct NotesOutcome {
 }
 
 impl NotesOutcome {
-    fn warn(&mut self, code: &str, message: String) {
+    pub(super) fn warn(&mut self, code: &str, message: String) {
         let warning = OperationWarning {
             code: code.to_owned(),
             message,
@@ -55,10 +57,10 @@ impl NotesOutcome {
 }
 
 /// A base a change touched, with the paths the change named among its records.
-struct Touched {
-    root: VaultRootId,
-    base: Arc<SqliteBase>,
-    named: BTreeSet<String>,
+pub(super) struct Touched {
+    pub(super) root: VaultRootId,
+    pub(super) base: Arc<SqliteBase>,
+    pub(super) named: BTreeSet<String>,
 }
 
 /// One note to look at: its record's base and where it is.
@@ -90,6 +92,11 @@ impl VaultRecords {
     /// Brings the notes of every base the event touched into line with their records.
     pub(crate) fn notes_after(&self, event: &OperationEvent) -> NotesOutcome {
         let mut outcome = NotesOutcome::default();
+        // The server's own stamping of a sidecar is part of the work it would set off.
+        if matches!(&event.origin, Origin::Internal(origin) if origin.as_str() == SIDECAR_STAMP) {
+            return outcome;
+        }
+        let followed = self.follow(event, &mut outcome);
         let touched = self.touched(event);
         for touched in &touched {
             self.reconcile(touched, &mut outcome);
@@ -98,9 +105,10 @@ impl VaultRecords {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(root, base, warning)| {
-                let concerned = touched
-                    .iter()
-                    .any(|touched| touched.root == *root && touched.base.base == *base);
+                let concerned = followed.contains(&(*root, base.clone()))
+                    || touched
+                        .iter()
+                        .any(|touched| touched.root == *root && touched.base.base == *base);
                 if concerned && !outcome.warnings.contains(warning) {
                     outcome.warnings.push(warning.clone());
                 }
@@ -112,54 +120,6 @@ impl VaultRecords {
             }
         }
         outcome
-    }
-
-    /// Finishes the notes left to do in every base, as a server does once before it serves. A vault whose write lock
-    /// another process holds is passed over, so that nothing waits; its next write to the base does the work.
-    pub(crate) fn finish_notes(&self) -> Vec<VaultPath> {
-        let mut changed = Vec::new();
-        for (index, (state_directory, _)) in self.vaults.iter().enumerate() {
-            let Ok(root) = VaultRootId::try_from(index) else {
-                continue;
-            };
-            let bases = match self.every_base(root) {
-                Ok(bases) => bases,
-                Err(issue) => {
-                    tracing::warn!(code = issue.code(), "the bases of a vault could not be read");
-                    continue;
-                }
-            };
-            if bases.is_empty() {
-                continue;
-            }
-            let lock = state_directory.join(contextos_fs::HOST_WRITE_LOCK);
-            let _guard = match lock_host(&lock, std::time::Duration::ZERO) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    tracing::info!(error = %error, "generated notes are left for the next write to their bases");
-                    continue;
-                }
-            };
-            for base in bases {
-                let touched = Touched {
-                    root,
-                    base,
-                    named: BTreeSet::new(),
-                };
-                let mut outcome = NotesOutcome::default();
-                self.reconcile(&touched, &mut outcome);
-                changed.append(&mut outcome.changed);
-                let mut unreported = self.unreported.lock().unwrap_or_else(PoisonError::into_inner);
-                for warning in outcome.warnings {
-                    tracing::warn!(code = %warning.code, "a generated note needs attention");
-                    unreported.push((root, touched.base.base.clone(), warning));
-                }
-            }
-        }
-        // Looking for bases here must not stand for the search the first question makes: a base put in the vault
-        // between now and then is still to be found.
-        self.forget_catalogues();
-        changed
     }
 
     /// What becomes of a file at `path` when the record there is moved or deleted.
@@ -245,7 +205,7 @@ impl VaultRecords {
     }
 
     /// Deals with the notes a base has still to do, and with those the change named.
-    fn reconcile(&self, touched: &Touched, outcome: &mut NotesOutcome) {
+    pub(super) fn reconcile(&self, touched: &Touched, outcome: &mut NotesOutcome) {
         let base = &touched.base;
         let exporting = if base.notes {
             Exporting::Every
@@ -261,7 +221,7 @@ impl VaultRecords {
         let pending = match pending {
             Ok(pending) => pending,
             // Its records are still notes of their own.
-            Err(RecordIssue::ImportRequired { .. }) => return,
+            Err(RecordIssue::ImportIncomplete { .. }) => return,
             Err(issue) => {
                 outcome.warn(
                     FAILED,

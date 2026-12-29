@@ -737,6 +737,11 @@ pub(crate) fn create_record<W: WritesVault<Error = FsError>>(
     writes: &W,
     request: &RecordCreateRequest<'_>,
 ) -> Result<RecordCreateOutcome, ToolError> {
+    // Under the write lock: a base that has come to declare SQLite takes its notes before a key is assigned.
+    request
+        .records
+        .settle_base(&request.base_path)
+        .map_err(contextos_core::RecordStoreError::from)?;
     request.records.check_base(&request.base_path)?;
     let base_source = filesystem.read_text(&contextos_fs::ReadTextRequest {
         path: request.base_path.clone(),

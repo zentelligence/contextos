@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use contextos_fs::FileVersion;
 use contextos_records::{
-    DatabaseId, Owner, RecordColumns, RecordDatabase, RecordsError, SqliteRecords, database_file, database_summary,
+    DatabaseId, DatabaseRole, Owner, RecordColumns, RecordDatabase, RecordsError, SqliteRecords, database_file,
+    database_summary,
 };
 
 use super::declaration::SqliteBase;
-use super::error::RecordIssue;
+use super::error::{RecordIssue, Unfit};
 
 #[derive(Debug)]
 struct Open {
@@ -39,6 +40,8 @@ pub(super) struct DatabaseOf<'a> {
     pub(super) id: Option<&'a DatabaseId>,
     /// Whether the base at a path still holds the database, which makes any other base asking for it a copy.
     pub(super) held_by: &'a dyn Fn(&str) -> bool,
+    /// Whether the base's folder holds any note that would be one of its records.
+    pub(super) has_notes: &'a dyn Fn() -> bool,
 }
 
 /// A database to open or create for a base.
@@ -65,27 +68,33 @@ impl From<NewRecords<'_>> for RecordDatabase {
             id: value.id,
             owner: Owner::from(value.base),
             columns: value.base.columns.clone(),
+            role: DatabaseRole::Primary,
         }
     }
 }
 
 impl Databases {
-    /// Runs `operation` on the base's database, or on `None` for a base that is new and has none yet. Nothing is
-    /// created.
+    /// Runs `operation` on the base's primary database, or on `None` for a base that is new and has none yet. Nothing
+    /// is created.
     ///
     /// # Errors
     ///
-    /// Refuses a database that is missing though the sidecar names it, one another base still holds, and a base whose
-    /// earlier records are notes; otherwise the database's or the operation's failure.
+    /// Refuses a primary database that is missing though the sidecar names it, a database another base still holds,
+    /// and a base whose database is not yet primary because its records are still its notes; otherwise the database's
+    /// or the operation's failure.
     pub(super) fn with<T>(
         &self,
         of: DatabaseOf<'_>,
         operation: impl FnOnce(Option<&mut SqliteRecords>) -> Result<T, RecordIssue>,
     ) -> Result<T, RecordIssue> {
         let base = of.base.base.clone();
+        let unpromoted = || RecordIssue::ImportIncomplete {
+            base: base.clone(),
+            unfit: Unfit::default(),
+        };
         let Some(id) = of.id else {
-            return if of.base.assigned {
-                Err(RecordIssue::ImportRequired { base })
+            return if of.base.assigned || (of.has_notes)() {
+                Err(unpromoted())
             } else {
                 operation(None)
             };
@@ -104,7 +113,12 @@ impl Databases {
             Ok(metadata) => FileVersion::from(&metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 *open = None;
-                return Err(RecordsError::Missing { base }.into());
+                // A copy that is gone is built again from the notes; a primary is only ever restored.
+                return Err(if of.base.marked_copy {
+                    unpromoted()
+                } else {
+                    RecordsError::Missing { base }.into()
+                });
             }
             Err(source) => return Err(RecordsError::Folder { base, source }.into()),
         };
@@ -118,12 +132,15 @@ impl Databases {
             Some(held) if shared(&held.owner) => return Err(refused()),
             Some(held) => held,
             None => {
-                let owner = database_summary(of.state_directory, id)?
-                    .ok_or_else(|| RecordsError::Missing { base: base.clone() })?
-                    .owner
-                    .base;
+                let summary = database_summary(of.state_directory, id)?
+                    .ok_or_else(|| RecordsError::Missing { base: base.clone() })?;
+                let owner = summary.owner.base;
                 if shared(&owner) {
                     return Err(refused());
+                }
+                // Asked before the database is opened, so only a primary is ever held open, and it stays one.
+                if summary.role == DatabaseRole::Secondary {
+                    return Err(unpromoted());
                 }
                 Open {
                     records: SqliteRecords::open(RecordDatabase::from(NewRecords {

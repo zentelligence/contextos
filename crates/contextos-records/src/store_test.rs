@@ -29,6 +29,7 @@ fn database(state: &Path, base: &str, columns: &Value) -> Result<RecordDatabase,
             includes_subfolders: true,
         },
         columns: RecordColumns::try_from(&object(json!({"columns": columns})))?,
+        role: DatabaseRole::Primary,
     })
 }
 
