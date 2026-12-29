@@ -118,6 +118,13 @@ impl From<&FileState> for FileVersion {
         }
         #[cfg(not(unix))]
         digest.update(state.identity.created_nanos.to_le_bytes());
+        Self::from(digest)
+    }
+}
+
+/// Takes the token from a digest over what identifies a version.
+impl From<Sha256> for FileVersion {
+    fn from(digest: Sha256) -> Self {
         let token = digest
             .finalize()
             .iter()
@@ -134,6 +141,19 @@ impl From<&FileState> for FileVersion {
 impl From<&Metadata> for FileVersion {
     fn from(metadata: &Metadata) -> Self {
         Self::from(&FileState::from(metadata))
+    }
+}
+
+/// Derives the version of a record from its revision, size, and path. The leading marker keeps it from ever naming
+/// the same version as a file.
+impl From<&contextos_core::RecordEntry> for FileVersion {
+    fn from(record: &contextos_core::RecordEntry) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"record\0");
+        digest.update(record.revision.to_le_bytes());
+        digest.update(record.size.to_le_bytes());
+        digest.update(record.path.as_bytes());
+        Self::from(digest)
     }
 }
 

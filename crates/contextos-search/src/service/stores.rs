@@ -13,9 +13,9 @@ use contextos_core::{ContentHash, SystemClock, VaultRootId};
 use contextos_fs::HiddenPaths;
 use contextos_obsidian::BaseRecords;
 
-use super::scan::walk_files;
 use super::slot::{Held, Recovered, Slot, SlotConfig};
 use super::{RecoveryOutcome, VaultSearchService};
+use crate::documents::Documents;
 use crate::store::{DEFAULT_WRITE_WAIT, DerivedStore, StoreFailureKind, StoreHealth, StoreRecovery};
 use crate::{
     FileLister, LinkGraph, LinkGraphConfig, PathCommit, PathCommitOutcome, ReadsBaseFolders, SearchError,
@@ -76,6 +76,10 @@ impl StoresVectors for VectorSlot {
         self.with(|store| store.commit_path(commit))
     }
 
+    fn paths(&self) -> Result<Vec<String>, SearchError> {
+        self.with(StoresVectors::paths)
+    }
+
     fn stats(&self) -> Result<VectorStoreStats, SearchError> {
         self.with(StoresVectors::stats)
     }
@@ -84,12 +88,12 @@ impl StoresVectors for VectorSlot {
 /// Opens the text index kept in `state_directory/index` for the vault `root_id` at `root`.
 pub(super) fn text_slot(
     root_id: VaultRootId,
-    root: &Path,
+    documents: &Documents,
     excludes: &[String],
     state_directory: &Path,
 ) -> Result<Slot<TextStore>, SearchError> {
     let directory = state_directory.join("index");
-    let (root, excludes, opened) = (root.to_path_buf(), excludes.to_vec(), directory.clone());
+    let (documents, excludes, opened) = (documents.clone(), excludes.to_vec(), directory.clone());
     Slot::try_open(SlotConfig {
         store: DerivedStore::Text,
         state_directory: state_directory.to_path_buf(),
@@ -102,17 +106,18 @@ pub(super) fn text_slot(
             })?;
             Ok(TextSearchService::from(TextSyncConfig {
                 root_id,
-                root: root.clone(),
+                root: documents.root().to_path_buf(),
                 excludes: excludes.clone(),
                 index,
-            }))
+            })
+            .reading(documents.clone()))
         }),
     })
 }
 
 /// What the link graph needs of the vault it serves: where it is and what it hides.
 pub(super) struct GraphVault {
-    pub(super) root: PathBuf,
+    pub(super) documents: Documents,
     pub(super) hidden: Arc<HiddenPaths>,
 }
 
@@ -140,13 +145,13 @@ pub(super) fn graph_slot(
     vault: GraphVault,
     state_directory: &Path,
 ) -> Result<Slot<Mutex<LinkGraph>>, SearchError> {
-    let GraphVault { root, hidden } = vault;
+    let GraphVault { documents, hidden } = vault;
+    let root = documents.root().to_path_buf();
     let lister: FileLister = {
-        let (root, hidden) = (root.clone(), Arc::clone(&hidden));
+        let hidden = Arc::clone(&hidden);
         Arc::new(move || {
-            let mut files = Vec::new();
-            walk_files(&root, &root, &hidden, &mut files)?;
-            Ok(files)
+            let snapshot = documents.snapshot();
+            Ok(documents.files_below(&snapshot, &hidden, "")?.into_iter().collect())
         })
     };
     let bases: Arc<dyn ReadsBaseFolders> = Arc::new(DiskBases { root });
@@ -304,9 +309,7 @@ impl VaultSearchService {
                 let slot = semantic.store().slot();
                 let recovery = moved(slot.recover(&SystemClock)?, slot)?;
                 if repopulate == Repopulate::Yes {
-                    for (relative, _absolute) in self.collect_markdown_files()? {
-                        semantic.enqueue(relative);
-                    }
+                    self.enqueue_every_document(semantic)?;
                 }
                 Ok(recovery)
             }

@@ -1,10 +1,11 @@
 use std::fmt::{self, Display, Formatter};
 
 use contextos_core::{VaultRootId, VaultSet};
-use contextos_search::{RebuildTarget, SearchError, VaultSearchConfig, VaultSearchService};
+use contextos_search::{RebuildTarget, RecordedVaultSearch, SearchError, VaultSearchConfig, VaultSearchService};
 use thiserror::Error;
 
 use crate::server::semantic_config;
+use crate::server_compose::record_reader;
 use crate::{Config, ConfigError};
 
 /// A read-only-to-the-vault-config, write-to-derived-state report of one
@@ -29,6 +30,7 @@ impl TryFrom<&Config> for IndexReport {
     fn try_from(value: &Config) -> Result<Self, Self::Error> {
         let roots = VaultSet::try_from(value)?;
         let mut checks = Vec::with_capacity(value.vaults.len());
+        let records = record_reader(value, &roots)?;
 
         for (index, (vault, root)) in value.vaults.iter().zip(roots.iter()).enumerate() {
             let enabled = vault.search.text || vault.search.graph || vault.search.semantic;
@@ -59,7 +61,7 @@ impl TryFrom<&Config> for IndexReport {
                     }
                 };
             let service = semantic_config(vault, &state_directory).and_then(|semantic| {
-                VaultSearchService::try_from(VaultSearchConfig {
+                let search = VaultSearchConfig {
                     root_id,
                     root: root.path().to_path_buf(),
                     excludes: vault.search.exclude.clone(),
@@ -71,6 +73,10 @@ impl TryFrom<&Config> for IndexReport {
                     graph_enabled: vault.search.graph,
                     graph_backend: vault.search.graph_backend.into(),
                     semantic,
+                };
+                VaultSearchService::try_from(RecordedVaultSearch {
+                    config: search,
+                    records: records.clone(),
                 })
             });
             let service = match service {
@@ -185,4 +191,6 @@ pub enum IndexCliError {
     Path(#[from] contextos_core::PathError),
     #[error(transparent)]
     Search(#[from] SearchError),
+    #[error(transparent)]
+    Records(#[from] crate::ServerBuildError),
 }

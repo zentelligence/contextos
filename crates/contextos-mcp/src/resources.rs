@@ -193,12 +193,20 @@ pub(crate) fn list_vault_resources(
                     continue;
                 }
                 let uri = resource_uri(root.name(), std::path::Path::new(&relative));
+                let name = relative.replace(std::path::MAIN_SEPARATOR, "/");
                 let mime_type =
                     mime_type_for_extension(&absolute).unwrap_or_else(|| "application/octet-stream".to_owned());
-                let size = metadata
-                    .filter(std::fs::Metadata::is_file)
-                    .map(|metadata| metadata.len());
-                let name = relative.replace(std::path::MAIN_SEPARATOR, "/");
+                let record = VaultPath::try_from(VaultPathInput {
+                    roots,
+                    raw: &format!("{}://{name}", root.name()),
+                })
+                .ok()
+                .and_then(|path| filesystem.record_size(&path));
+                let size = record.or_else(|| {
+                    metadata
+                        .filter(std::fs::Metadata::is_file)
+                        .map(|metadata| metadata.len())
+                });
                 let mut resource = Resource::new(uri, name).with_mime_type(mime_type);
                 if let Some(size) = size {
                     resource = resource.with_size(size);

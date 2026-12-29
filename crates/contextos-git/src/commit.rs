@@ -222,16 +222,29 @@ where
         let repository = open_repository(self.root.path())?;
         let mut index = repository.index().map_err(GitError::Repository)?;
 
+        let mut staged = false;
         for path in &event.paths {
             let relative = self.relative_path(path)?;
+            // A path with no file that Git does not track, such as that of a record held in a database, leaves
+            // nothing to stage.
+            let absent = std::fs::symlink_metadata(<&Path>::from(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if absent && !index.iter().any(|entry| entry_is_within(&entry, relative)) {
+                continue;
+            }
+            staged = true;
             self.record_pending_path(relative)?;
-            let remove = event.kind == OpKind::Delete || (event.kind == OpKind::Move && !<&Path>::from(path).exists());
+            let remove =
+                absent || event.kind == OpKind::Delete || (event.kind == OpKind::Move && !<&Path>::from(path).exists());
             if remove {
                 index.remove_all([relative], None).map_err(GitError::Repository)?;
             } else {
                 Self::stage_present_path(&mut index, relative, <&Path>::from(path))?;
             }
             pending.paths.insert(relative.to_path_buf());
+        }
+        if !staged {
+            return Ok(());
         }
         index.write().map_err(GitError::Repository)?;
         pending.events.push(event.clone());

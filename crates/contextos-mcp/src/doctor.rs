@@ -42,7 +42,7 @@ impl TryFrom<&Config> for DoctorReport {
     type Error = DoctorError;
 
     fn try_from(value: &Config) -> Result<Self, Self::Error> {
-        Self::assess(value, None, None, LinkSources::Open)
+        Self::assess(value, None, None, LinkSources::Open(value))
     }
 }
 

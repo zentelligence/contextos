@@ -6,6 +6,7 @@ mod base_link_fields;
 mod base_query;
 mod base_series_templates;
 mod base_sidecar;
+mod base_storage;
 mod canvas;
 mod canvas_expansion;
 mod declared_base;
@@ -33,6 +34,7 @@ pub use base_query::{
 };
 pub use base_series_templates::{SeriesTemplates, TemplateLink};
 pub use base_sidecar::{BaseKeyScheme, BaseSidecar, BaseSidecarError, BaseSidecarInput, BaseSidecarPatch, KeySeries};
+pub use base_storage::{RecordStorage, RecordStore};
 pub use canvas::{CanvasCreateInput, CanvasDiagnostic, CanvasDocument, CanvasError, CanvasOperation};
 pub use canvas_expansion::{CanvasExpansionInput, ExpandedCanvas};
 pub use declared_base::{BaseRecords, DeclaredBase, NoDeclaredBase, NoRecordsFolder};

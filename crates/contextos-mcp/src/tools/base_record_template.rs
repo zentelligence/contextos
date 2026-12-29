@@ -152,6 +152,25 @@ impl TemplateReader<'_> {
     ///
     /// Returns why the template cannot be used. A template is never skipped or guessed.
     pub(crate) fn read(&self, spec: TemplateSpec<'_>) -> Result<ResolvedTemplate, TemplateProblem> {
+        let fixed_fields = spec.fixed_fields;
+        let (path, frontmatter) = self.note(spec)?;
+        let fixed = FixedFields::try_from(SeriesTemplateInput {
+            template: &frontmatter,
+            fixed_fields,
+        })
+        .map_err(|error| TemplateProblem::Unusable {
+            path: path.clone(),
+            error,
+        })?;
+        Ok(ResolvedTemplate { path, fixed })
+    }
+
+    /// Resolves the template `spec` names and reads its frontmatter, with its vault-relative path.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the note cannot be read as a template.
+    pub(crate) fn note(&self, spec: TemplateSpec<'_>) -> Result<(String, Map<String, Value>), TemplateProblem> {
         let target = LinkTarget::try_from(spec.link).map_err(|_| TemplateProblem::NotALink)?;
         let targets =
             VaultLinkTargets::over_fresh_index(self.vault.filesystem, self.vault.roots, self.vault.name, &self.names);
@@ -196,15 +215,7 @@ impl TemplateReader<'_> {
             })?;
         let document = FrontmatterDocument::try_from(source.content.as_str())
             .map_err(|_| TemplateProblem::MalformedFrontmatter { path: path.clone() })?;
-        let fixed = FixedFields::try_from(SeriesTemplateInput {
-            template: document.frontmatter(),
-            fixed_fields: spec.fixed_fields,
-        })
-        .map_err(|error| TemplateProblem::Unusable {
-            path: path.clone(),
-            error,
-        })?;
-        Ok(ResolvedTemplate { path, fixed })
+        Ok((path, document.frontmatter().clone()))
     }
 }
 

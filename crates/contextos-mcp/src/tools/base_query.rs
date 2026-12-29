@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use contextos_core::{VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet};
-use contextos_fs::{Filesystem, ReadTextRequest, SearchFilesRequest};
+use contextos_fs::{Filesystem, FsError, ReadTextRequest, SearchFilesRequest};
 use contextos_obsidian::{
     FileMetadata, FrontmatterDocument, LinkCollection, QueryDefinition, QueryFormat, RowContext, ScanRootHint, SortKey,
     compare_values, evaluate_filters, records_folder, render, resolve_property, resolve_row, scan_root_hint,
@@ -247,11 +247,15 @@ fn scan(
     // A hinted directory that does not exist, is not a directory, or is otherwise unusable falls back to the
     // unnarrowed vault root: `scan_root_hint` is documented as optimisation-only, so a failed narrowing attempt must
     // never surface as a `base_query` error, only as a slower scan.
-    let narrowed = narrowing.and_then(|(directory, narrowed_root)| {
-        search_candidates(filesystem, &narrowed_root)
-            .ok()
-            .map(|candidates| (format!("{directory}/"), narrowed_root, candidates))
-    });
+    let narrowed = match narrowing {
+        Some((directory, narrowed_root)) => match search_candidates(filesystem, &narrowed_root) {
+            Ok(candidates) => Some((format!("{directory}/"), narrowed_root, candidates)),
+            // A folder whose records cannot be served is never answered as though it held none.
+            Err(error @ ToolError::Filesystem(FsError::Record { .. })) => return Err(error),
+            Err(_) => None,
+        },
+        None => None,
+    };
     let (prefix, scan_root, candidates) = if let Some(narrowed) = narrowed {
         narrowed
     } else {
@@ -668,11 +672,13 @@ fn load_row(
     keep_body: bool,
     diagnostics: &mut Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
 ) -> Result<Option<MatchedRow>, ToolError> {
-    let Ok(source) = filesystem.read_text(&ReadTextRequest {
+    let source = match filesystem.read_text(&ReadTextRequest {
         path: path.clone(),
         limit: None,
-    }) else {
-        return Ok(None);
+    }) {
+        Ok(source) => source,
+        Err(error @ FsError::Record { .. }) => return Err(error.into()),
+        Err(_) => return Ok(None),
     };
     let (frontmatter, body) = match FrontmatterDocument::try_from(source.content.as_str()) {
         Ok(parsed) => (parsed.frontmatter().clone(), parsed.body().to_owned()),

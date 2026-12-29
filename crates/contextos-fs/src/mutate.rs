@@ -16,6 +16,7 @@ use similar::TextDiff;
 
 use crate::discover::hash_file;
 use crate::read::MAX_ATTACHMENT_BYTES;
+use crate::record_mutate::{append_record, create_record_folder, write_record};
 use crate::regular_file::{is_not_regular_file, open_regular_file};
 use crate::{Filesystem, FsError, ReadTextRequest};
 
@@ -308,8 +309,13 @@ impl AppliesMutations for Filesystem {
                 });
             }
         }
+        if let Some(store) = &self.records
+            && let Some(outcome) = write_record(store.as_ref(), request, &target)?
+        {
+            return Ok(outcome);
+        }
         let existed = target.exists();
-        validate_expected_hash(&target, existed, request)?;
+        validate_expected_hash(&target, existed.then_some(|| hash_file(&target)), request)?;
         let parent = target.parent().ok_or_else(|| FsError::CreateParent {
             path: target.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent directory"),
@@ -366,6 +372,11 @@ impl AppliesMutations for Filesystem {
     fn create_directory(&self, request: &CreateDirectoryMutation) -> Result<CreateDirectoryOutcome, Self::Error> {
         self.server_owned.check(&request.path, &request.origin)?;
         let target = self.revalidate(&request.path)?;
+        if let Some(store) = &self.records
+            && let Some(outcome) = create_record_folder(store.as_ref(), request, &target)?
+        {
+            return Ok(outcome);
+        }
         if target.exists() {
             if target.is_dir() {
                 return Ok(CreateDirectoryOutcome {
@@ -390,6 +401,12 @@ impl AppliesMutations for Filesystem {
         self.server_owned.check_subtree(&request.source, &request.origin)?;
         self.server_owned.check_subtree(&request.destination, &request.origin)?;
         let source = self.revalidate(&request.source)?;
+        if let Some(store) = &self.records {
+            let destination = self.revalidate(&request.destination)?;
+            if let Some(outcome) = self.move_records(store.as_ref(), request, &source, &destination)? {
+                return Ok(outcome);
+            }
+        }
         if !source.exists() {
             return Err(FsError::NotFound { path: source });
         }
@@ -397,20 +414,7 @@ impl AppliesMutations for Filesystem {
         if destination.exists() {
             return Err(FsError::DestinationExists { path: destination });
         }
-        let parent = destination.parent().ok_or_else(|| FsError::CreateParent {
-            path: destination.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination has no parent directory"),
-        })?;
-        fs::create_dir_all(parent).map_err(|source| FsError::CreateParent {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        self.revalidate(&request.destination)?;
-        fs::rename(&source, &destination).map_err(|error| FsError::MovePath {
-            source_path: source,
-            destination,
-            source: error,
-        })?;
+        self.rename_path(&request.destination, source, destination)?;
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
@@ -420,6 +424,11 @@ impl AppliesMutations for Filesystem {
     fn delete(&self, request: &DeleteMutation) -> Result<DeleteOutcome, Self::Error> {
         self.server_owned.check_subtree(&request.path, &request.origin)?;
         let target = self.revalidate(&request.path)?;
+        if let Some(store) = &self.records
+            && let Some(outcome) = self.delete_records(store.as_ref(), request, &target)?
+        {
+            return Ok(outcome);
+        }
         let metadata = target.metadata().map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 FsError::NotFound { path: target.clone() }
@@ -493,6 +502,11 @@ impl AppliesMutations for Filesystem {
     fn append(&self, request: &AppendMutation) -> Result<AppendOutcome, Self::Error> {
         self.server_owned.check(&request.path, &request.origin)?;
         let target = self.revalidate(&request.path)?;
+        if let Some(store) = &self.records
+            && let Some(outcome) = append_record(store.as_ref(), request, &target)?
+        {
+            return Ok(outcome);
+        }
         let existed = target.exists();
         let parent = target.parent().ok_or_else(|| FsError::CreateParent {
             path: target.clone(),
@@ -548,7 +562,7 @@ impl AppliesMutations for Filesystem {
 /// again. `NsFileManager` performs the same trash move directly, without
 /// invoking Finder.
 #[cfg(target_os = "macos")]
-fn trash_context() -> trash::TrashContext {
+pub(crate) fn trash_context() -> trash::TrashContext {
     use trash::macos::{DeleteMethod, TrashContextExtMacos};
     let mut context = trash::TrashContext::default();
     context.set_delete_method(DeleteMethod::NsFileManager);
@@ -556,11 +570,34 @@ fn trash_context() -> trash::TrashContext {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn trash_context() -> trash::TrashContext {
+pub(crate) fn trash_context() -> trash::TrashContext {
     trash::TrashContext::default()
 }
 
 impl Filesystem {
+    /// Renames `source` to `destination`, a validated path nothing occupies, creating the folders above it.
+    pub(crate) fn rename_path(
+        &self,
+        destination_path: &VaultPath,
+        source: PathBuf,
+        destination: PathBuf,
+    ) -> Result<(), FsError> {
+        let parent = destination.parent().ok_or_else(|| FsError::CreateParent {
+            path: destination.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "destination has no parent directory"),
+        })?;
+        fs::create_dir_all(parent).map_err(|source| FsError::CreateParent {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        self.revalidate(destination_path)?;
+        fs::rename(&source, &destination).map_err(|error| FsError::MovePath {
+            source_path: source,
+            destination,
+            source: error,
+        })
+    }
+
     fn revalidate(&self, path: &VaultPath) -> Result<PathBuf, FsError> {
         let standard_path: &Path = path.into();
         if !self.roots.authorises(path) {
@@ -587,18 +624,24 @@ impl Filesystem {
     }
 }
 
-fn validate_expected_hash(target: &Path, existed: bool, request: &WriteMutation) -> Result<(), FsError> {
+/// The conflict rules of a write, for a file or a record. `current` gives the hash of what is at `target` now, and is
+/// `None` when nothing is; it is only asked when the rules depend on it.
+pub(crate) fn validate_expected_hash(
+    target: &Path,
+    current: Option<impl FnOnce() -> Result<ContentHash, FsError>>,
+    request: &WriteMutation,
+) -> Result<(), FsError> {
     if request.force {
         return Ok(());
     }
-    match (existed, request.expected_hash.as_ref()) {
-        (false, None) => Ok(()),
-        (true, None) => Err(FsError::ExpectedHashRequired {
+    match (current, request.expected_hash.as_ref()) {
+        (None, None) => Ok(()),
+        (Some(current), None) => Err(FsError::ExpectedHashRequired {
             path: target.to_path_buf(),
-            current_hash: hash_file(target)?,
+            current_hash: current()?,
         }),
-        (true, Some(expected)) => {
-            let current = hash_file(target)?;
+        (Some(current), Some(expected)) => {
+            let current = current()?;
             if &current == expected {
                 Ok(())
             } else {
@@ -608,7 +651,7 @@ fn validate_expected_hash(target: &Path, existed: bool, request: &WriteMutation)
                 })
             }
         }
-        (false, Some(_)) => Err(FsError::Conflict {
+        (None, Some(_)) => Err(FsError::Conflict {
             path: target.to_path_buf(),
             current_hash: None,
         }),

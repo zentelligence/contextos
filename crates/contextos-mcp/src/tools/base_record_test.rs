@@ -255,6 +255,16 @@ impl Vault {
             roots: &self.roots,
             raw: self.path("requirements.base").to_str().unwrap_or_default(),
         })?;
+        // A vault of notes: the record store finds no base declaring a database.
+        let records = VaultRecords::from(crate::record_store::VaultRecordsConfig {
+            roots: self.roots.clone(),
+            files: self.filesystem.clone(),
+            state_directories: vec![self.path(".contextos")],
+            clock: crate::server::VaultClock::from(contextos_core::LocalClockInput {
+                clock: crate::server_clock::ServerClock::default(),
+                zone: contextos_core::OperatorTimeZone::from(None::<contextos_core::ConfiguredTimeZone>),
+            }),
+        });
         create_record(
             &self.filesystem,
             writes,
@@ -268,6 +278,7 @@ impl Vault {
                 prefix: None,
                 unique_fields: None,
                 timestamp: TIMESTAMP,
+                records: &records,
             },
         )
     }

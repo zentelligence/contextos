@@ -18,15 +18,17 @@
 //! filesystem walk helpers in [`scan`].
 
 mod blended;
+mod carried;
 mod integrity;
 mod maintenance;
 mod paged;
 mod reconcile;
 mod report;
-mod scan;
+pub(crate) mod scan;
 mod slot;
 mod stores;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -35,6 +37,7 @@ use contextos_fs::{HiddenPaths, HiddenPathsInput, default_hidden_patterns};
 use contextos_core::{OperationEvent, OperationWarning, SystemClock, UpdatesSearch, VaultRootId};
 
 use crate::chunk::Chunk;
+use crate::documents::{Documents, RecordSource};
 use crate::store::{DEFAULT_WRITE_WAIT, DerivedStore, StoreFailure};
 use crate::{
     EmbeddingWorker, EmbeddingWorkerConfig, EmbedsText, FilesystemChunkSource, FilesystemHitMetadata, FreshnessReport,
@@ -89,6 +92,13 @@ pub struct VaultSearchConfig {
     pub semantic: Option<SemanticConfig>,
 }
 
+/// Construction input for a search service over a vault that keeps some of its documents as records in a store: they
+/// are indexed, searched, and linked as the files are.
+pub struct RecordedVaultSearch {
+    pub config: VaultSearchConfig,
+    pub records: RecordSource,
+}
+
 /// Construction input for one vault's semantic search capability: an
 /// already-selected embedding provider (config-driven, see
 /// `crate::EmbeddingProviderConfig`) and where this vault's vector store
@@ -124,6 +134,7 @@ pub struct VaultSearchService {
     graph_store_directory: Option<PathBuf>,
     semantic: Option<SemanticWorker>,
     metadata: FilesystemHitMetadata,
+    documents: Documents,
 }
 
 impl std::fmt::Debug for VaultSearchService {
@@ -144,6 +155,34 @@ impl std::fmt::Debug for VaultSearchService {
 impl TryFrom<VaultSearchConfig> for VaultSearchService {
     type Error = SearchError;
 
+    /// Opens the service over a vault whose documents are all files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the embedding provider's error when semantic search is enabled and its dimension cannot be found, and
+    /// a storage error when the vault root cannot be resolved.
+    fn try_from(value: VaultSearchConfig) -> Result<Self, Self::Error> {
+        let documents = Documents::from(value.root.clone());
+        Self::open(value, documents)
+    }
+}
+
+impl TryFrom<RecordedVaultSearch> for VaultSearchService {
+    type Error = SearchError;
+
+    /// As for [`VaultSearchConfig`], with the vault's records among its documents.
+    ///
+    /// # Errors
+    ///
+    /// As for [`VaultSearchConfig`].
+    fn try_from(value: RecordedVaultSearch) -> Result<Self, Self::Error> {
+        let RecordedVaultSearch { config, records } = value;
+        let documents = Documents::with_records(config.root.clone(), records, config.root_id);
+        Self::open(config, documents)
+    }
+}
+
+impl VaultSearchService {
     /// Opens each enabled store. A store that cannot be opened leaves its capability reporting why rather than failing
     /// the whole service, and a store found damaged is moved aside and repopulated from the vault, provided no other
     /// instance holds it.
@@ -152,9 +191,9 @@ impl TryFrom<VaultSearchConfig> for VaultSearchService {
     ///
     /// Returns the embedding provider's error when semantic search is enabled and its dimension cannot be found, and
     /// a storage error when the vault root cannot be resolved.
-    fn try_from(value: VaultSearchConfig) -> Result<Self, Self::Error> {
+    fn open(value: VaultSearchConfig, documents: Documents) -> Result<Self, SearchError> {
         let (text, text_directory) = if value.text_enabled {
-            let slot = text_slot(value.root_id, &value.root, &value.excludes, &value.state_directory)?;
+            let slot = text_slot(value.root_id, &documents, &value.excludes, &value.state_directory)?;
             (Some(slot), Some(value.state_directory.join("index")))
         } else {
             (None, None)
@@ -179,7 +218,7 @@ impl TryFrom<VaultSearchConfig> for VaultSearchService {
                 write_wait: DEFAULT_WRITE_WAIT,
             };
             let vault = GraphVault {
-                root: value.root.clone(),
+                documents: documents.clone(),
                 hidden: Arc::clone(&hidden),
             };
             match graph_slot(config, vault, &value.state_directory) {
@@ -207,10 +246,10 @@ impl TryFrom<VaultSearchConfig> for VaultSearchService {
 
         let semantic = value
             .semantic
-            .map(|config| build_semantic_worker(&value.root, &value.state_directory, config))
+            .map(|config| build_semantic_worker(&documents, &value.state_directory, config))
             .transpose()?;
 
-        let metadata = FilesystemHitMetadata::from(value.root.clone());
+        let metadata = FilesystemHitMetadata::from(documents.clone());
         let service = Self {
             root_id: value.root_id,
             root: value.root,
@@ -225,6 +264,7 @@ impl TryFrom<VaultSearchConfig> for VaultSearchService {
             graph_store_directory,
             semantic,
             metadata,
+            documents,
         };
         for outcome in service.recover_damaged() {
             if let Err(error) = outcome.result {
@@ -292,7 +332,7 @@ impl TryFrom<SemanticConfig> for SemanticHealth {
 }
 
 fn build_semantic_worker(
-    root: &Path,
+    documents: &Documents,
     state_directory: &Path,
     config: SemanticConfig,
 ) -> Result<SemanticWorker, SearchError> {
@@ -310,10 +350,10 @@ fn build_semantic_worker(
         state_directory,
     )?;
     EmbeddingWorker::try_from(EmbeddingWorkerConfig {
-        root: root.to_path_buf(),
+        root: documents.root().to_path_buf(),
         store,
         embedder,
-        content: FilesystemChunkSource::new(root.to_path_buf()),
+        content: FilesystemChunkSource::from(documents.clone()),
         clock: SystemClock,
     })
 }
@@ -323,23 +363,25 @@ impl UpdatesSearch for VaultSearchService {
     /// enabled. Both are attempted regardless of whether the first fails;
     /// the first failure becomes the returned warning.
     fn update(&self, event: &OperationEvent) -> Result<(), OperationWarning> {
-        let text_result = self.update_text(std::slice::from_ref(event));
-        let graph_result = self.update_graph(event);
-        self.enqueue_semantic(event);
-        text_result.and(graph_result)
+        self.update_all(std::slice::from_ref(event))
     }
 
     /// Applies a batch in order. The text index commits once per run of consecutive documents; the link graph and
     /// the embedding queue are applied event by event, since neither commits per call. Every event is attempted and
     /// the first failure becomes the returned warning, as for [`Self::update`].
     fn update_all(&self, events: &[OperationEvent]) -> Result<(), OperationWarning> {
-        let text_result = self.update_text(events);
+        let carried = self.carried_documents(events);
+        let mut text_result = self.update_text(events);
         let mut graph_result = Ok(());
         for event in events {
             if let Err(warning) = self.update_graph(event) {
                 graph_result = graph_result.and(Err(warning));
             }
             self.enqueue_semantic(event);
+        }
+        match carried {
+            Ok(carried) => text_result = text_result.and(self.update_carried(&carried)),
+            Err(error) => text_result = text_result.and(Err(OperationWarning::from(&error))),
         }
         text_result.and(graph_result)
     }
@@ -355,6 +397,28 @@ impl VaultSearchService {
         };
         let text = slot.get().map_err(OperationWarning::from)?;
         text.apply_all(events).map_err(|error| {
+            slot.note(&error);
+            OperationWarning::from(error)
+        })
+    }
+
+    /// Brings the text index and the embedding queue up to date for the documents a folder carried.
+    fn update_carried(&self, carried: &BTreeSet<String>) -> Result<(), OperationWarning> {
+        if carried.is_empty() {
+            return Ok(());
+        }
+        if let Some(semantic) = &self.semantic {
+            for path in carried {
+                if self.in_scope(path) {
+                    semantic.enqueue(path.clone());
+                }
+            }
+        }
+        let Some(slot) = &self.text else {
+            return Ok(());
+        };
+        let text = slot.get().map_err(OperationWarning::from)?;
+        text.sync_documents(carried).map_err(|error| {
             slot.note(&error);
             OperationWarning::from(error)
         })

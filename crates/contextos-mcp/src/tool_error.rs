@@ -60,6 +60,9 @@ impl IntoCallToolResult for ToolFailure {
 pub(crate) enum ToolError {
     #[error(transparent)]
     Path(#[from] PathError),
+    /// A record store's refusal met by a tool before it writes.
+    #[error(transparent)]
+    Records(#[from] contextos_core::RecordStoreError),
     #[error(transparent)]
     Filesystem(FsError),
     #[error(transparent)]
@@ -297,6 +300,9 @@ fn classify_wrapped(value: &ToolError) -> Option<Classified<'_>> {
             error.path().map(std::path::Path::to_path_buf),
             error.remediation(),
         ),
+        ToolError::Records(contextos_core::RecordStoreError::Refused { code, remediation, .. }) => {
+            (code, None, remediation)
+        }
         ToolError::KeyReservedNoteNotWritten { source, .. } => (
             "io/key-reserved-note-not-written",
             source.path().map(std::path::Path::to_path_buf),
@@ -449,6 +455,8 @@ fn classify_server_worded(value: &ToolError) -> Classified<'_> {
         ),
         ToolError::Join(_)
         | ToolError::BatchAssembly
+        // A store refusal carries its own code; the rest of its failures reach callers as filesystem errors.
+        | ToolError::Records(_)
         | ToolError::RootLockMissing { .. }
         | ToolError::MermaidRenderNotUtf8
         | ToolError::MermaidDiagnosticSerialisation(_)

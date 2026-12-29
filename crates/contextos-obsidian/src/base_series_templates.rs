@@ -106,6 +106,7 @@ fn declared_prefixes(frontmatter: &Map<String, Value>) -> Option<Vec<&str>> {
     }
     Some(match frontmatter.get("key_prefixes") {
         Some(Value::Object(prefixes)) => prefixes.keys().map(String::as_str).collect(),
+        Some(Value::Array(prefixes)) => prefixes.iter().filter_map(Value::as_str).collect(),
         _ => frontmatter
             .get("key_prefix")
             .and_then(Value::as_str)

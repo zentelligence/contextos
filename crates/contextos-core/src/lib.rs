@@ -7,6 +7,7 @@ mod local_time;
 mod path;
 mod pipeline;
 mod projection;
+mod records;
 mod resolved;
 mod routing;
 mod tags;
@@ -38,6 +39,9 @@ pub use pipeline::{
     WriteOutcome, WritePipeline, frontmatter_timestamp,
 };
 pub use projection::{NotProjected, ProjectionScope, registry_layout};
+pub use records::{
+    RecordEntry, RecordListing, RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords,
+};
 pub use resolved::ResolvedPath;
 pub use routing::{
     EventsBatch, EventsOutcome, LogsOperations, MaintainsIndexes, NoEvents, NoProjection, NoSearchUpdates,

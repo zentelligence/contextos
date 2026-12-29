@@ -5,21 +5,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contextos_core::{
-    FirstReportedCreation, OperationRouter, OperationRouterConfig, VaultPath, VaultPathInput, VaultRootId, VaultSet,
+    FirstReportedCreation, LocalClockInput, OperationRouter, OperationRouterConfig, OperatorTimeZone, RecordStore,
+    VaultPath, VaultPathInput, VaultRootId, VaultSet,
 };
-use contextos_fs::{FileNameIndex, Filesystem, FilesystemConfig, FilesystemService, FsLimits};
+use contextos_fs::{
+    FileNameIndex, Filesystem, FilesystemConfig, FilesystemService, FsLimits, RoutedFilesystemServiceConfig,
+};
 use contextos_git::{Git2Vault, Git2VaultConfig};
 use contextos_index::{IndexService, IndexServiceConfig};
 use contextos_oplog::{OperationLog, OperationLogConfig};
-use contextos_search::VaultSearchService;
+use contextos_search::{RecordSource, VaultSearchService};
 
 use crate::commit_schedule::{TokioScheduler, VersionCollection};
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
+use crate::record_store::{DerivedReads, VaultRecords, VaultRecordsConfig};
 use crate::server::{
     IndexCollection, MAX_INDEXED_FILES, ManagedGit, ManagedIndexService, ManagedOperationLog, OperationLogCollection,
-    Purpose, SearchCollection, SearchUnavailable, SubstrateRouter, VaultClock, open_vault_search,
+    Purpose, RoutedMutationService, SearchCollection, SearchUnavailable, SubstrateRouter, VaultClock,
+    open_vault_search,
 };
+use crate::server_clock::ServerClock;
 use crate::vault_events::{VaultEvents, VaultEventsConfig, VaultEventsSetting};
 use crate::write_coordinator::{WriteCoordinator, WriteCoordinatorConfig};
 use crate::{Config, ServerBuildError};
@@ -46,6 +52,83 @@ pub(crate) fn filesystem(config: &Config, roots: &VaultSet) -> Result<Filesystem
         hidden: config.vaults.iter().map(|vault| vault.hidden.clone()).collect(),
         atomic_write_guard: None,
     })?)
+}
+
+/// The filesystem over every vault, serving the records of SQLite bases at their paths.
+pub(crate) struct RecordFilesystems {
+    pub(crate) records: Arc<VaultRecords>,
+    /// What tools read and write through: a base that cannot be served refuses its folder.
+    pub(crate) tools: Filesystem,
+    /// What the server's own walks read through, which such a base does not stop.
+    pub(crate) derived: Filesystem,
+}
+
+/// Attaches the record store to the plain filesystem.
+pub(crate) fn with_records(
+    plain: Filesystem,
+    roots: &VaultSet,
+    state_directories: &[PathBuf],
+    clock: &VaultClock,
+) -> RecordFilesystems {
+    let records = Arc::new(VaultRecords::from(VaultRecordsConfig {
+        roots: roots.clone(),
+        files: plain.clone(),
+        state_directories: state_directories.to_vec(),
+        clock: clock.clone(),
+    }));
+    RecordFilesystems {
+        tools: plain
+            .clone()
+            .with_record_store(Arc::clone(&records) as Arc<dyn RecordStore>),
+        derived: plain.with_record_store(Arc::new(DerivedReads(Arc::clone(&records)))),
+        records,
+    }
+}
+
+/// The records of every vault, as search reads them.
+pub(crate) fn record_source(records: &Arc<VaultRecords>, roots: &VaultSet) -> RecordSource {
+    RecordSource {
+        store: Arc::clone(records) as Arc<dyn RecordStore>,
+        roots: roots.clone(),
+    }
+}
+
+/// The records of every vault for a command that runs without a server, which only reads them.
+pub(crate) fn record_reader(config: &Config, roots: &VaultSet) -> Result<RecordSource, ServerBuildError> {
+    let clock = VaultClock::from(LocalClockInput {
+        clock: ServerClock::default(),
+        zone: OperatorTimeZone::try_from(&config.server)?,
+    });
+    // A vault whose state directory cannot be found is reported and left out by the caller, so it is never asked.
+    let state_directories: Vec<PathBuf> = config
+        .vaults
+        .iter()
+        .zip(roots.iter())
+        .map(|(vault, root)| {
+            crate::state_dir::resolve_state_directory(vault.state_directory.as_deref(), root.path()).unwrap_or_default()
+        })
+        .collect();
+    let filesystem = filesystem(config, roots)?;
+    let records = with_records(filesystem, roots, &state_directories, &clock).records;
+    Ok(record_source(&records, roots))
+}
+
+/// The write pipeline tools mutate through, which the record store is given for its own sidecar writes.
+pub(crate) fn record_mutations(
+    records: &VaultRecords,
+    tools: &Filesystem,
+    clock: &VaultClock,
+    router: &SubstrateRouter,
+) -> Arc<RoutedMutationService> {
+    let mutations = Arc::new(RoutedMutationService::from(RoutedFilesystemServiceConfig {
+        filesystem: tools
+            .clone()
+            .with_server_owned_folders(crate::server_owned_folders::server_owned_folders()),
+        clock: clock.clone(),
+        services: router.clone(),
+    }));
+    records.write_through(&mutations);
+    mutations
 }
 
 /// Settings the server keeps per vault, in configuration order, for tools to consult.
@@ -207,6 +290,7 @@ pub(crate) type SearchServices = Vec<Option<Arc<VaultSearchService>>>;
 pub(crate) fn search_services(
     config: &Config,
     roots: &VaultSet,
+    records: &RecordSource,
     purpose: Purpose,
 ) -> Result<(SearchServices, Vec<SearchUnavailable>), ServerBuildError> {
     let mut unavailable = Vec::new();
@@ -221,7 +305,7 @@ pub(crate) fn search_services(
                 return Ok(None);
             }
             let root_id = VaultRootId::try_from(index)?;
-            match (open_vault_search(vault, root, root_id, purpose), purpose) {
+            match (open_vault_search(vault, root, root_id, records, purpose), purpose) {
                 (Ok(service), _) => Ok(Some(Arc::new(service))),
                 (Err(error), Purpose::Serve) => Err(error),
                 (Err(error), Purpose::Resolve) => {

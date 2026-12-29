@@ -58,6 +58,20 @@ pub enum FsError {
         code: &'static str,
         remediation: &'static str,
     },
+    #[error("{message}: {path}")]
+    Record {
+        path: PathBuf,
+        /// The record store's own stable code.
+        code: &'static str,
+        message: String,
+        remediation: &'static str,
+    },
+    #[error("records and files cannot be moved across the edge of a record store: {path}")]
+    RecordMoveUnsupported { path: PathBuf },
+    #[error("a record holds text, so binary content cannot be written to it: {path}")]
+    RecordBinaryContent { path: PathBuf },
+    #[error("a file with no record is at a path the record store holds: {path}")]
+    UnrecordedFile { path: PathBuf },
     #[error("path changed or no longer passes vault validation: {path}")]
     PathValidation {
         path: PathBuf,
@@ -287,6 +301,10 @@ impl FsError {
             | Self::HostLockBusy { lock: path, .. }
             | Self::HostLock { lock: path, .. }
             | Self::PathValidation { path, .. }
+            | Self::Record { path, .. }
+            | Self::RecordMoveUnsupported { path }
+            | Self::RecordBinaryContent { path }
+            | Self::UnrecordedFile { path }
             | Self::NotFound { path }
             | Self::NotFile { path }
             | Self::TooLarge { path, .. }
@@ -338,6 +356,10 @@ impl FsError {
             Self::OutsideRoot { .. }
             | Self::NotDirectory { .. }
             | Self::ServerOwned { .. }
+            | Self::Record { .. }
+            | Self::RecordMoveUnsupported { .. }
+            | Self::RecordBinaryContent { .. }
+            | Self::UnrecordedFile { .. }
             | Self::HostLockBusy { .. }
             | Self::HostLock { .. }
             | Self::PathValidation { .. }
@@ -393,7 +415,10 @@ impl FsError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::OutsideRoot { .. } => "path/outside-root",
-            Self::ServerOwned { code, .. } => code,
+            Self::ServerOwned { code, .. } | Self::Record { code, .. } => code,
+            Self::RecordMoveUnsupported { .. } => "records/move-unsupported",
+            Self::RecordBinaryContent { .. } => "records/binary-content",
+            Self::UnrecordedFile { .. } => "records/unrecorded-file",
             Self::PathValidation { source, .. } => source.code(),
             Self::NotFound { .. } => "path/not-found",
             Self::NotDirectory { .. } => "path/not-a-directory",
@@ -449,9 +474,16 @@ impl FsError {
     pub const fn remediation(&self) -> &'static str {
         match self {
             Self::OutsideRoot { .. } => "Use a path from an allowed vault root.",
+            Self::RecordMoveUnsupported { .. } => {
+                "Move records only within their own base, and move other files separately. To take a record elsewhere, read it, write the text to the new path, and delete the record."
+            }
+            Self::RecordBinaryContent { .. } => "Write the record as text, with content rather than content_base64.",
+            Self::UnrecordedFile { .. } => {
+                "Read the file, then delete it or move it out of the base's record folder, and write the record again."
+            }
             Self::PathValidation { source, .. } => source.remediation(),
             Self::NotFound { .. } => "Check the path and list its parent directory.",
-            Self::ServerOwned { remediation, .. } => remediation,
+            Self::ServerOwned { remediation, .. } | Self::Record { remediation, .. } => remediation,
             Self::Conflict { .. } => {
                 "The file changed since it was last read. Read the current content and retry the write with its hash."
             }

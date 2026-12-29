@@ -9,13 +9,14 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use contextos_core::{VaultRoot, VaultRootId};
+use contextos_core::{VaultRoot, VaultRootId, VaultSet};
 use contextos_search::{UnresolvedKind, UnresolvedLink, VaultSearchService};
 
 use super::DoctorCheck;
-use crate::VaultConfig;
 use crate::doctor_kind::DoctorKind;
 use crate::server::{Purpose, open_vault_search};
+use crate::server_compose::record_reader;
+use crate::{Config, VaultConfig};
 
 /// How many broken links the message lists before it counts the rest.
 const MAX_REPORTED: usize = 10;
@@ -25,10 +26,23 @@ const MAX_REPORTED: usize = 10;
 pub(crate) enum LinkSources<'a> {
     /// The services a running server already holds, one slot per configured vault.
     Live(&'a [Option<Arc<VaultSearchService>>]),
-    /// A service opened for this assessment from the vault's own configuration, for a caller with none.
-    Open,
+    /// A service opened for this assessment from the configuration, for a caller with none.
+    Open(&'a Config),
     /// The check is not made, for a caller that must write nothing, derived state included.
     Skip,
+}
+
+/// The search service of the vault at `index`, with its records, or `None` when it cannot be opened.
+fn open_for_assessment(
+    config: &Config,
+    vault: &VaultConfig,
+    root: &VaultRoot,
+    index: usize,
+) -> Option<VaultSearchService> {
+    let roots = VaultSet::try_from(config).ok()?;
+    let records = record_reader(config, &roots).ok()?;
+    let id = VaultRootId::try_from(index).ok()?;
+    open_vault_search(vault, root, id, &records, Purpose::Resolve).ok()
 }
 
 /// The check for the vault at `index`.
@@ -50,10 +64,8 @@ pub(crate) fn link_integrity_check(
     }
     let service = match sources {
         LinkSources::Live(services) => services.get(index).cloned().flatten(),
-        LinkSources::Open | LinkSources::Skip => VaultRootId::try_from(index)
-            .ok()
-            .and_then(|id| open_vault_search(vault, root, id, Purpose::Resolve).ok())
-            .map(Arc::new),
+        LinkSources::Open(config) => open_for_assessment(config, vault, root, index).map(Arc::new),
+        LinkSources::Skip => None,
     };
     let Some(service) = service else {
         return DoctorCheck::pass(kind, "not checked: the vault's search state could not be opened");

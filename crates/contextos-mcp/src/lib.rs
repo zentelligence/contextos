@@ -29,6 +29,7 @@ mod projection_config;
 mod projection_lock;
 mod projection_setup;
 mod projection_wiring;
+mod record_store;
 mod resource_support;
 mod resources;
 mod semantic_drain;

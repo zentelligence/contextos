@@ -9,6 +9,7 @@
 mod chunk;
 mod controls;
 mod document;
+mod documents;
 mod embedding;
 mod embedding_worker;
 mod error;
@@ -28,6 +29,7 @@ mod vector_store;
 pub use chunk::{Chunk, ChunkSource, chunk_document, estimate_tokens};
 pub use controls::{CANDIDATE_WINDOW, MAX_PAGE_LIMIT, MinRelevance, ResultControls, SortKey, SortOrder, SortSpec};
 pub use document::{DocumentSource, IndexedDocument};
+pub use documents::RecordSource;
 pub use embedding::{EmbeddingProviderConfig, EmbedsText};
 pub use embedding_worker::{
     EmbeddingWorker, EmbeddingWorkerConfig, EmbeddingWorkerStatus, FilesystemChunkSource, PathEmbeddingOutcome,
@@ -48,9 +50,10 @@ pub use openai_embedder::{ApiKeySource, OpenAiCompatible, OpenAiCompatibleConfig
 pub use service::{
     BlendedHit, BlendedQuery, BlendedResults, DescribedSemanticHit, DescribedTextHit, GraphIndexStatus,
     GraphRebuildReport, GraphReconcileReport, IncomingLink, IndexStatusReport, LinkIntegrity, MatchMode,
-    RebuildProgress, RebuildReport, RebuildTarget, RecoveryOutcome, ScanFailure, SearchMode, SemanticConfig,
-    SemanticHealth, SemanticHit, SemanticIndexStatus, SemanticQuery, SemanticRebuildReport, SemanticResults,
-    TextIndexStatus, TextResults, UnlinkedNote, UnresolvedKind, UnresolvedLink, VaultSearchConfig, VaultSearchService,
+    RebuildProgress, RebuildReport, RebuildTarget, RecordedVaultSearch, RecoveryOutcome, ScanFailure, SearchMode,
+    SemanticConfig, SemanticHealth, SemanticHit, SemanticIndexStatus, SemanticQuery, SemanticRebuildReport,
+    SemanticResults, TextIndexStatus, TextResults, UnlinkedNote, UnresolvedKind, UnresolvedLink, VaultSearchConfig,
+    VaultSearchService,
 };
 pub use store::{
     DEFAULT_WRITE_WAIT, DerivedStore, HolderCensus, HolderRegistry, StoreFailure, StoreFailureKind, StoreHealth,

@@ -7,15 +7,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use contextos_core::{OpKind, OperationEvent, OperationWarning, VaultPath, VaultPathInput, VaultSet};
+use contextos_core::{
+    OpKind, OperationEvent, OperationWarning, UnreadableRecords, VaultPath, VaultPathInput, VaultSet,
+};
 use contextos_obsidian::{DeclaredBase, LinkCollection};
 use time::OffsetDateTime;
 
 use crate::Chunk;
-use crate::sync::SourceStamp;
+use crate::StoresVectors;
+use crate::documents::{DocumentText, RecordSnapshot, SourceStamp};
 use crate::text::IndexEntry;
 use crate::{
     ChunkSource, DocumentSource, FileEntry, FreshnessReport, IndexedDocument, LinkGraph, NoteEntry, NoteLinks,
@@ -23,7 +25,7 @@ use crate::{
 };
 
 use super::report::{GraphRebuildReport, RebuildProgress, SemanticRebuildReport};
-use super::scan::{is_excluded, is_markdown, resolve_single_root_set, walk_files, walk_markdown};
+use super::scan::{is_excluded, is_markdown, resolve_single_root_set, walk_files};
 use super::{SemanticWorker, VaultSearchService};
 
 impl VaultSearchService {
@@ -105,22 +107,13 @@ impl VaultSearchService {
         if self.hides(&relative) {
             return Ok(());
         }
-        let absolute = self.root.join(&relative);
-        let Ok(metadata) = fs::metadata(&absolute) else {
+        let files = self
+            .graph_files_at(&relative)
+            .map_err(|error| self.graph_warning(&error))?;
+        if files.is_empty() && !self.root.join(&relative).is_dir() {
             return Self::locked(graph)
                 .file_removed(&relative)
                 .map_err(|error| self.graph_warning(&error));
-        };
-        if !metadata.is_dir() && !metadata.is_file() {
-            return Self::locked(graph)
-                .file_removed(&relative)
-                .map_err(|error| self.graph_warning(&error));
-        }
-        let mut files = Vec::new();
-        if metadata.is_dir() {
-            walk_files(&self.root, &absolute, &self.hidden, &mut files).map_err(|error| self.graph_warning(&error))?;
-        } else {
-            files.push(relative);
         }
         let roots = resolve_single_root_set(&self.root).map_err(|error| self.graph_warning(&error))?;
         let mut entries = Vec::with_capacity(files.len());
@@ -151,7 +144,32 @@ impl VaultSearchService {
         if !self.in_scope(relative) {
             return Ok(Some(FileEntry::File(relative.to_owned())));
         }
-        Self::reread_note(roots, relative, &self.root.join(relative))
+        self.reread_note(roots, relative)
+    }
+
+    /// Every file and record at `relative`, itself or below it when it is a folder.
+    fn graph_files_at(&self, relative: &str) -> Result<Vec<String>, SearchError> {
+        if self.documents.record(relative)?.is_some() {
+            return Ok(vec![relative.to_owned()]);
+        }
+        let absolute = self.root.join(relative);
+        let metadata = fs::metadata(&absolute).ok();
+        if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
+            return Ok(vec![relative.to_owned()]);
+        }
+        // A folder is one on disk, or one only because records lie below it; a missing note is neither.
+        if metadata.is_none() && is_markdown(relative) {
+            return Ok(Vec::new());
+        }
+        if metadata.is_some_and(|metadata| !metadata.is_dir()) {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.documents.snapshot();
+        Ok(self
+            .documents
+            .files_below(&snapshot, &self.hidden, relative)?
+            .into_iter()
+            .collect())
     }
 
     pub(super) fn in_scope(&self, relative: &str) -> bool {
@@ -219,7 +237,11 @@ impl VaultSearchService {
         path: &str,
         ordinal: usize,
     ) -> Result<Option<String>, SearchError> {
-        Ok(self.rechunk(semantic, path)?.and_then(|chunks| {
+        let chunks = match self.rechunk(semantic, path) {
+            Err(SearchError::Record { .. }) => None,
+            chunks => chunks?,
+        };
+        Ok(chunks.and_then(|chunks| {
             chunks
                 .into_iter()
                 .find(|chunk| chunk.ordinal() == ordinal)
@@ -228,28 +250,29 @@ impl VaultSearchService {
     }
 
     pub(super) fn text_stale_estimate(&self, entries: &[IndexEntry]) -> Result<usize, SearchError> {
-        let stored: BTreeMap<&str, OffsetDateTime> = entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry.modified))
-            .collect();
+        let stored: BTreeMap<&str, &IndexEntry> = entries.iter().map(|entry| (entry.path.as_str(), entry)).collect();
+        let snapshot = self.documents.snapshot();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut stale = 0_usize;
 
-        for (relative, absolute) in self.collect_markdown_files()? {
+        for relative in self.documents.markdown(&snapshot, &self.excludes)? {
             seen.insert(relative.clone());
-            let Ok(metadata) = fs::metadata(&absolute) else {
+            let Some(stamp) = self.documents.stamp(&snapshot, &relative) else {
                 continue;
             };
-            let Ok(modified) = metadata.modified().map(OffsetDateTime::from) else {
-                continue;
-            };
-            match stored.get(relative.as_str()) {
-                Some(stored_modified) if *stored_modified == modified => {}
-                _ => stale = stale.saturating_add(1),
+            let modified = OffsetDateTime::from(stamp.modified);
+            let current = stored.get(relative.as_str()).is_some_and(|entry| {
+                entry.modified == modified
+                    && snapshot
+                        .record(&relative)
+                        .is_none_or(|record| entry.content_hash == <&str>::from(&record.content_hash))
+            });
+            if !current {
+                stale = stale.saturating_add(1);
             }
         }
         for path in stored.keys() {
-            if !seen.contains(*path) {
+            if !seen.contains(*path) && !snapshot.retains(path) {
                 stale = stale.saturating_add(1);
             }
         }
@@ -286,27 +309,43 @@ impl VaultSearchService {
     pub(super) fn scan_graph_notes(&self, graph: &Mutex<LinkGraph>) -> Result<ScannedNotes, SearchError> {
         let generation = Self::locked(graph).store_generation();
         let roots = resolve_single_root_set(&self.root)?;
+        let snapshot = self.documents.snapshot();
         let mut notes = BTreeMap::new();
-        for (relative, absolute) in self.collect_markdown_files()? {
+        let mut unreadable = snapshot.unreadable().to_vec();
+        for relative in self.documents.markdown(&snapshot, &self.excludes)? {
             if self.hides(&relative) {
                 continue;
             }
-            match read_graph_note(&roots, &relative, &absolute) {
-                Ok(note) => {
+            match self.listed_note(&roots, &snapshot, &relative) {
+                Ok(Some(note)) => {
                     notes.insert(relative, note);
                 }
                 // Removed between the walk and the read: it is no longer in the vault.
-                Err(_) if SourceStamp::of(&absolute).is_none() => {}
+                Ok(None) => {}
+                Err(SearchError::Record { .. }) => unreadable.push(unread(&relative)),
                 Err(error) => return Err(error),
             }
         }
-        let mut files = Vec::new();
-        walk_files(&self.root, &self.root, &self.hidden, &mut files)?;
+        let files = self.documents.files_below(&snapshot, &self.hidden, "")?;
         Ok(ScannedNotes {
             generation,
             notes,
-            files: files.into_iter().collect(),
+            files,
+            unreadable,
         })
+    }
+
+    /// The note at `relative` as the graph takes it, or `None` when there is nothing there.
+    fn listed_note(
+        &self,
+        roots: &VaultSet,
+        snapshot: &RecordSnapshot,
+        relative: &str,
+    ) -> Result<Option<ScannedNote>, SearchError> {
+        self.documents
+            .read_listed(snapshot, relative)?
+            .map(|source| read_graph_note(roots, relative, &source))
+            .transpose()
     }
 
     /// Replaces the graph with the vault's notes in one write, re-checking `scanned` while holding the store's write
@@ -325,6 +364,7 @@ impl VaultSearchService {
             generation,
             notes,
             files,
+            unreadable,
         } = scanned;
         let mut scanned = Some((notes, files));
         let mut notes_scanned = 0;
@@ -336,6 +376,8 @@ impl VaultSearchService {
                 None => self.recheck_all(&roots, scanned)?,
             };
             notes_scanned = scan.notes.len().saturating_add(scan.unreadable.len());
+            let mut scan = scan;
+            scan.unread_records.extend(unreadable.iter().cloned());
             Ok(scan)
         })?;
         let view = locked.full_view()?;
@@ -360,6 +402,7 @@ impl VaultSearchService {
         mut files: BTreeSet<String>,
         changed: &BTreeSet<String>,
     ) -> Result<VaultScan, SearchError> {
+        let snapshot = self.documents.snapshot();
         let mut pending: Vec<String> = changed.iter().cloned().collect();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         while let Some(relative) = pending.pop() {
@@ -377,33 +420,46 @@ impl VaultSearchService {
                 continue;
             }
             let absolute = self.root.join(&relative);
-            if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
-                let mut inside = Vec::new();
-                walk_files(&self.root, &absolute, &self.hidden, &mut inside)?;
-                pending.extend(inside);
-                continue;
-            }
-            if SourceStamp::of(&absolute).is_none() {
-                continue;
+            if snapshot.record(&relative).is_none() {
+                if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+                    let mut inside = Vec::new();
+                    walk_files(&self.root, &absolute, &self.hidden, &mut inside)?;
+                    pending.extend(inside);
+                    pending.extend(
+                        snapshot
+                            .paths()
+                            .filter(|path| path.starts_with(&folder))
+                            .map(str::to_owned),
+                    );
+                    continue;
+                }
+                if SourceStamp::of(&absolute).is_none() {
+                    // Nothing on disk, so what is there now is whatever records lie below.
+                    pending.extend(
+                        snapshot
+                            .paths()
+                            .filter(|path| path.starts_with(&folder))
+                            .map(str::to_owned),
+                    );
+                    continue;
+                }
             }
             files.insert(relative.clone());
-            if !self.in_scope(&relative) {
+            if !self.in_scope(&relative) || snapshot.withholds(&relative) {
                 continue;
             }
-            match read_graph_note(roots, &relative, &absolute) {
-                Ok(note) => {
+            match self.listed_note(roots, &snapshot, &relative)? {
+                Some(note) => {
                     scanned.insert(relative.clone(), note);
                 }
-                Err(_) if SourceStamp::of(&absolute).is_none() => {
+                None => {
                     files.remove(&relative);
                 }
-                Err(error) => return Err(error),
             }
         }
-        Ok(ScannedNote::into_scan(
-            scanned.into_values(),
-            files.into_iter().collect(),
-        ))
+        let mut scan = ScannedNote::into_scan(scanned.into_values(), files.into_iter().collect());
+        scan.unread_records = snapshot.unreadable().to_vec();
+        Ok(scan)
     }
 
     /// The vault walked again: a note whose file is unchanged since the scan keeps what the scan read, and one
@@ -413,27 +469,28 @@ impl VaultSearchService {
         roots: &VaultSet,
         mut scanned: BTreeMap<String, ScannedNote>,
     ) -> Result<VaultScan, SearchError> {
+        let snapshot = self.documents.snapshot();
         let mut notes = Vec::new();
-        for (relative, absolute) in self.collect_markdown_files()? {
+        for relative in self.documents.markdown(&snapshot, &self.excludes)? {
             if self.hides(&relative) {
                 continue;
             }
             let earlier = scanned.remove(&relative);
-            let current = SourceStamp::of(&absolute);
+            let current = self.documents.stamp(&snapshot, &relative);
             let note = match earlier {
                 Some(earlier) if current == Some(earlier.stamp) => earlier,
-                _ => match read_graph_note(roots, &relative, &absolute) {
-                    Ok(note) => note,
+                _ => match self.listed_note(roots, &snapshot, &relative)? {
+                    Some(note) => note,
                     // Removed between the walk and the read: it is no longer in the vault.
-                    Err(_) if SourceStamp::of(&absolute).is_none() => continue,
-                    Err(error) => return Err(error),
+                    None => continue,
                 },
             };
             notes.push(note);
         }
-        let mut files = Vec::new();
-        walk_files(&self.root, &self.root, &self.hidden, &mut files)?;
-        Ok(ScannedNote::into_scan(notes, files))
+        let files = self.documents.files_below(&snapshot, &self.hidden, "")?;
+        let mut scan = ScannedNote::into_scan(notes, files.into_iter().collect());
+        scan.unread_records = snapshot.unreadable().to_vec();
+        Ok(scan)
     }
 
     pub(super) fn rebuild_graph_reporting(
@@ -474,9 +531,7 @@ impl VaultSearchService {
     ) -> Result<SemanticRebuildReport, SearchError> {
         let semantic = self.semantic.as_ref().ok_or(SearchError::SemanticUnavailable)?;
         if semantic.status().pending == 0 {
-            for (relative, _absolute) in self.collect_markdown_files()? {
-                semantic.enqueue(relative);
-            }
+            self.enqueue_every_document(semantic)?;
         }
         self.drain_semantic_outcomes(budget, on_progress)
     }
@@ -543,11 +598,32 @@ impl VaultSearchService {
         Ok(report)
     }
 
-    pub(super) fn collect_markdown_files(&self) -> Result<Vec<(String, PathBuf)>, SearchError> {
-        let mut files = Vec::new();
-        walk_markdown(&self.root, &self.root, &self.excludes, &mut files)?;
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(files)
+    /// Queues every document for embedding, and every path the vector store holds that is no longer one, so that its
+    /// vectors are removed. A path an unread record may be at keeps its vectors.
+    pub(super) fn enqueue_every_document(&self, semantic: &SemanticWorker) -> Result<(), SearchError> {
+        let snapshot = self.documents.snapshot();
+        let documents: BTreeSet<String> = self
+            .documents
+            .markdown(&snapshot, &self.excludes)?
+            .into_iter()
+            .collect();
+        for path in semantic.store().paths()? {
+            if !documents.contains(&path) && !snapshot.retains(&path) && !snapshot.withholds(&path) {
+                semantic.enqueue(path);
+            }
+        }
+        for relative in documents {
+            semantic.enqueue(relative);
+        }
+        Ok(())
+    }
+}
+
+/// The one record at `relative`, which could not be read.
+fn unread(relative: &str) -> UnreadableRecords {
+    UnreadableRecords::Folder {
+        path: relative.rsplit_once('/').map_or("", |(folder, _)| folder).to_owned(),
+        includes_subfolders: false,
     }
 }
 
@@ -558,6 +634,7 @@ pub(super) struct ScannedNotes {
     generation: Option<u64>,
     notes: BTreeMap<String, ScannedNote>,
     files: BTreeSet<String>,
+    unreadable: Vec<UnreadableRecords>,
 }
 
 /// One note as a graph rebuild read it: the stamp its file had when read, then what was read.
@@ -641,17 +718,15 @@ fn graph_links(relative: &str, content: &str) -> Result<Vec<contextos_obsidian::
         .map_err(|error| error.to_string())
 }
 
-/// Reads the note at `absolute` for the link graph: its title and outgoing links, with the file's stamp taken before
-/// it was read, so a write that lands during the read leaves the stamp behind the content and is caught at commit. A
-/// note whose links cannot be parsed is read as unreadable, with the reason, and is never left out.
-pub(super) fn read_graph_note(roots: &VaultSet, relative: &str, absolute: &Path) -> Result<ScannedNote, SearchError> {
-    let read_failed = |source| SearchError::DocumentRead {
-        path: relative.to_owned(),
-        source,
-    };
-    let stamp =
-        SourceStamp::of(absolute).ok_or_else(|| read_failed(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
-    let content = contextos_fs::read_regular_text(absolute).map_err(read_failed)?;
+/// Takes the note at `relative` for the link graph from `source`, as it was read: its title, outgoing links, and the
+/// stamp it had. A note whose links cannot be parsed is taken as unreadable, with the reason, and is never left out.
+pub(super) fn read_graph_note(
+    roots: &VaultSet,
+    relative: &str,
+    source: &DocumentText,
+) -> Result<ScannedNote, SearchError> {
+    let stamp = source.stamp;
+    let content = &source.content;
     let path = VaultPath::try_from(VaultPathInput { roots, raw: relative }).map_err(|source| {
         SearchError::GraphPathInvalid {
             path: relative.to_owned(),
@@ -660,12 +735,12 @@ pub(super) fn read_graph_note(roots: &VaultSet, relative: &str, absolute: &Path)
     })?;
     let title = IndexedDocument::from(DocumentSource {
         path: &path,
-        content: &content,
+        content,
         modified: OffsetDateTime::from(stamp.modified),
     })
     .title()
     .to_owned();
-    let read = match graph_links(relative, &content) {
+    let read = match graph_links(relative, content) {
         Ok(links) => NoteRead::Links((relative.to_owned(), title, links)),
         Err(reason) => NoteRead::Unreadable(UnreadableNote {
             path: relative.to_owned(),

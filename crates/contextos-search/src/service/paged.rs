@@ -267,7 +267,7 @@ fn modified_of(entry: &SemanticEntry) -> OffsetDateTime {
 fn is_unreadable(error: &SearchError) -> bool {
     matches!(
         error,
-        SearchError::DocumentRead { .. } | SearchError::EmbeddingPathInvalid { .. }
+        SearchError::DocumentRead { .. } | SearchError::Record { .. } | SearchError::EmbeddingPathInvalid { .. }
     )
 }
 
