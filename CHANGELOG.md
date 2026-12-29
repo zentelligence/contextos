@@ -8,6 +8,13 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-28
+
+### Fixed
+
+- The Linux `contextos` starts on x86-64 CPUs without AVX, such as the Intel Celeron N5105, where it stopped with an illegal instruction (`SIGILL`) and `contextos-launcher install` failed. The bundled ONNX Runtime ran AVX code while the program loaded, even with semantic search off. The Linux release now carries Microsoft's ONNX Runtime 1.31.0, the same version, as a shared library in `lib/`. It chooses its code for the CPU at run time, so AVX2 and AVX-512 are still used where they exist.
+- The release build starts every Linux program on an emulated CPU without AVX, and fails if one does not run.
+
 ## [0.25.1] - 2026-12-28
 
 ### Fixed

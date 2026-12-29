@@ -41,6 +41,13 @@ name: Release
 # `verify-install` runs on that same oldest glibc, and `verify-install-debian`
 # on Debian 13, because the build image alone cannot show it.
 #
+# The Linux release links Microsoft's own ONNX Runtime as a shared library in
+# `lib/`, not the static one `ort` downloads. That one is compiled for AVX2
+# throughout and runs AVX code while the program loads, so `contextos` died
+# with an illegal instruction on a CPU without AVX, whether or not semantic
+# search was on. Microsoft's selects its kernels for the CPU at run time, so it
+# starts without AVX and still uses AVX2 and AVX-512 where they exist.
+#
 # `workflow_dispatch` allows a manual dry run of the build and packaging
 # matrix (e.g. from main, with no tag) without publishing a GitHub Release:
 # the jobs after `build` only run for an actual tag push.
@@ -57,6 +64,9 @@ permissions:
 env:
   MINIMUM_LAUNCHER_VERSION: "0.23.7"
   LINUX_GLIBC: "2.39"
+  # Must be the version the locked `ort-sys` is built for; the build checks that it is.
+  ONNX_RUNTIME_VERSION: "1.31.0"
+  ONNX_RUNTIME_LINUX_X64_SHA256: "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57"
 
 jobs:
   build:
@@ -95,22 +105,45 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Fetch Microsoft's ONNX Runtime
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          ort_sys="$(cargo metadata --locked --format-version 1 \
+            | jq -r '.packages[] | select(.name == "ort-sys") | .manifest_path | rtrimstr("/Cargo.toml")')"
+          if ! grep -qF "ms@${ONNX_RUNTIME_VERSION}/${{ matrix.target }}" "${ort_sys}/build/download/dist.tsv"; then
+            echo "::error::ONNX_RUNTIME_VERSION ${ONNX_RUNTIME_VERSION} is not the version the locked ort-sys is built for"
+            exit 1
+          fi
+          name="onnxruntime-linux-x64-${ONNX_RUNTIME_VERSION}"
+          curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/onnxruntime.tgz" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_RUNTIME_VERSION}/${name}.tgz"
+          echo "${ONNX_RUNTIME_LINUX_X64_SHA256}  ${RUNNER_TEMP}/onnxruntime.tgz" | sha256sum --check
+          tar -xzf "${RUNNER_TEMP}/onnxruntime.tgz" -C "${RUNNER_TEMP}"
+          {
+            echo "ONNX_RUNTIME_DIR=${RUNNER_TEMP}/${name}"
+            echo "ORT_LIB_PATH=${RUNNER_TEMP}/${name}/lib"
+            echo "ORT_PREFER_DYNAMIC_LINK=1"
+          } >> "${GITHUB_ENV}"
+
       - uses: Swatinem/rust-cache@v2
         with:
           # The image is part of the key because cached native objects are tied to the glibc they were compiled against.
           key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build contextos, contextos-web, and contextos-launcher (release)
+        shell: bash
         run: |
-          cargo build --release --locked -p contextos-mcp --bin contextos --target ${{ matrix.target }}
+          set -euo pipefail
+          linker_args=()
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            # Find the shared ONNX Runtime beside the program, wherever the release set is installed.
+            linker_args=(-- -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib')
+          fi
+          cargo rustc --release --locked -p contextos-mcp --bin contextos --target ${{ matrix.target }} \
+            ${linker_args[@]+"${linker_args[@]}"}
           cargo build --release --locked -p contextos-web --bin contextos-web --target ${{ matrix.target }}
           cargo build --release --locked -p contextos-launcher --bin contextos-launcher --target ${{ matrix.target }}
-
-      - name: Check the glibc the Linux binaries need
-        if: runner.os == 'Linux'
-        run: |
-          bash .claude/scripts/check-glibc-floor.sh "${LINUX_GLIBC}" \
-            target/${{ matrix.target }}/release/{contextos,contextos-web,contextos-launcher}
 
       - name: Assemble the release set and generate release.json
         shell: bash
@@ -132,6 +165,12 @@ jobs:
             contextos_path="bin/contextos"
             contextos_web_path="bin/contextos-web"
           fi
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            mkdir -p "${staging}/lib"
+            cp -L "${ONNX_RUNTIME_DIR}/lib/libonnxruntime.so.1" "${staging}/lib/"
+            cp "${ONNX_RUNTIME_DIR}/LICENSE" "${staging}/lib/onnxruntime-LICENSE"
+            cp "${ONNX_RUNTIME_DIR}/ThirdPartyNotices.txt" "${staging}/lib/onnxruntime-ThirdPartyNotices.txt"
+          fi
           # The README for people running these programs, not the repository's own.
           cp packaging/README.md "${staging}/README.md"
           # The product's own licence and notice, and the attribution every bundled third-party crate's licence
@@ -152,6 +191,28 @@ jobs:
             ]
           }
           EOF
+
+      - name: Check the glibc the Linux release set needs
+        if: runner.os == 'Linux'
+        run: |
+          staging="contextos-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          bash .claude/scripts/check-glibc-floor.sh "${LINUX_GLIBC}" "${staging}"/bin/* "${staging}"/lib/*.so*
+
+      # Nehalem has SSE4.2 and no AVX, like the Celeron and Pentium models still sold without it. In a Debian 13
+      # container because the QEMU in Ubuntu 24.04 crashes on `contextos` itself, whatever the CPU.
+      - name: Check the Linux programs start on a CPU without AVX
+        if: runner.os == 'Linux'
+        run: |
+          staging="contextos-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          docker run --rm --volume "${PWD}/${staging}:/release:ro" debian:13 bash -euc '
+            apt-get update -qq
+            apt-get install -qq --yes --no-install-recommends qemu-user libssl3t64 libstdc++6 zlib1g >/dev/null
+            for program in contextos contextos-web contextos-launcher; do
+              if ! qemu-x86_64 -cpu Nehalem "/release/bin/${program}" --version; then
+                echo "::error::${program} does not start on a CPU without AVX"
+                exit 1
+              fi
+            done'
 
       - name: Package (tar.gz)
         if: matrix.archive == 'tar.gz'
