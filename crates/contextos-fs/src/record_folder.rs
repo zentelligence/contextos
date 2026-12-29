@@ -59,6 +59,15 @@ impl SetAside {
         back
     }
 
+    /// The failure of a folder that stays where it was set aside, naming that place.
+    fn left(&self, folder: &Path, cause: String) -> FsError {
+        FsError::LeftMoved {
+            path: folder.to_path_buf(),
+            at: self.moved.clone(),
+            cause,
+        }
+    }
+
     /// Removes the temporary folder, which stays while it still holds anything.
     fn discard_holder(&self) {
         let _ = fs::remove_dir(&self.holder);
@@ -108,16 +117,15 @@ impl Filesystem {
             })
         {
             if !moved.put_back() {
-                return Err(FsError::DeletePath {
-                    path: target.to_path_buf(),
-                    source: std::io::ErrorKind::Other.into(),
-                });
+                return Err(moved.left(target, "its records cannot be told with it set aside".to_owned()));
             }
             aside = None;
         }
         if let Err(error) = store.delete_folder(request) {
-            if let Some(aside) = &aside {
-                aside.put_back();
+            if let Some(aside) = &aside
+                && !aside.put_back()
+            {
+                return Err(aside.left(target, error.to_string()));
             }
             return Err(failed(error));
         }

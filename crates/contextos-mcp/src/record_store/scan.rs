@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use super::catalogue::{Catalogue, Concern};
-use super::declaration::{Declaration, SqliteBase};
+use super::declaration::{Declaration, Folder, SqliteBase};
 use super::error::{RecordIssue, Unfit};
 use super::note::{CheckedRecord, SubmittedNote};
 use super::{VaultRecords, record_name};
@@ -37,6 +37,22 @@ pub(super) struct FitNote {
 pub(super) struct Scanned {
     pub(super) fit: Vec<FitNote>,
     pub(super) unfit: Unfit,
+}
+
+/// A base, by its `.base` file, and the folder its notes are in.
+#[derive(Clone, Copy)]
+pub(super) struct Place<'a> {
+    pub(super) base: &'a str,
+    pub(super) folder: &'a Folder,
+}
+
+impl<'a> From<&'a SqliteBase> for Place<'a> {
+    fn from(value: &'a SqliteBase) -> Self {
+        Self {
+            base: &value.base,
+            folder: &value.folder,
+        }
+    }
 }
 
 /// Something found in a base's folder that bears on its records.
@@ -154,15 +170,20 @@ impl VaultRecords {
     ) -> Result<ControlFlow<()>, RecordIssue> {
         let (vault, mut catalogue) = self.catalogue(root)?;
         catalogue.refresh(vault, Concern::Every);
-        Ok(walk(&catalogue, vault.root.path(), base, visit))
+        Ok(walk(&catalogue, vault.root.path(), Place::from(base), visit))
     }
+}
+
+/// Whether the base's folder holds anything that would have to be one of its records, as the bases are known.
+pub(super) fn holds_notes(catalogue: &Catalogue, root: &Path, place: Place<'_>) -> bool {
+    walk(catalogue, root, place, &mut |_| ControlFlow::Break(())).is_break()
 }
 
 /// Walks the base's folder below `root`, which holds no link the walk follows.
 fn walk(
     catalogue: &Catalogue,
     root: &Path,
-    base: &SqliteBase,
+    base: Place<'_>,
     visit: &mut dyn FnMut(Found) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
     let folder = &base.folder.path;
@@ -217,7 +238,7 @@ fn walk(
 }
 
 /// Whether the `.md` path is the base's own: not a base's sidecar, and not among the records of a narrower base.
-fn belongs(catalogue: &Catalogue, root: &Path, base: &SqliteBase, path: &str) -> bool {
+fn belongs(catalogue: &Catalogue, root: &Path, base: Place<'_>, path: &str) -> bool {
     !catalogue.is_sidecar(path)
         && !root.join(path).with_extension("base").is_file()
         && !catalogue.bases().any(|(name, declared)| {

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use contextos_core::{Clock, PortableRelativePath};
 use git2::{DiffFormat, DiffOptions, Sort, Status, StatusOptions};
 
-use crate::{DIFF_TRUNCATION_NOTICE, Git2Vault, GitError, open_repository};
+use crate::{DIFF_TRUNCATION_NOTICE, Git2Vault, GitError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GitStatusResult {
@@ -70,7 +70,7 @@ where
     ///
     /// Returns a typed repository or pending-state error.
     pub fn status(&self) -> Result<GitStatusResult, GitError> {
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let branch = repository
             .head()
             .map_err(GitError::Repository)?
@@ -133,7 +133,7 @@ where
         if request.limit == 0 {
             return Err(GitError::InvalidLogLimit);
         }
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let mut walk = repository.revwalk().map_err(GitError::Repository)?;
         walk.set_sorting(Sort::TIME).map_err(GitError::Repository)?;
         walk.push_head().map_err(GitError::Repository)?;
@@ -185,7 +185,7 @@ where
         if request.max_bytes == 0 {
             return Err(GitError::InvalidDiffLimit);
         }
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let from = request.from.as_deref().unwrap_or("HEAD");
         let from_tree = repository
             .revparse_single(from)

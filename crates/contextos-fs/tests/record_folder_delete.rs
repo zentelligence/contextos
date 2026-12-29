@@ -75,6 +75,32 @@ fn a_store_that_refuses_leaves_the_folder_where_it_was() -> TestResult {
 }
 
 #[test]
+fn a_folder_that_cannot_be_put_back_after_a_refusal_is_named_where_it_now_is() -> TestResult {
+    let vault = vault()?;
+    vault.records.refuse_folder_delete();
+    // Something made at the folder's path while it was set aside is never renamed over.
+    let taken = vault.disk(FOLDER);
+    vault.records.before_folder_delete(move || {
+        let _ = std::fs::create_dir(&taken);
+    });
+
+    let Err(refused) = delete(&vault).map(|_| ()) else {
+        return Err("the deletion was not refused".into());
+    };
+
+    let parent = vault.disk("memory/readings");
+    let aside = names(&parent)?
+        .into_iter()
+        .find(|name| name.starts_with(".tmp"))
+        .ok_or("no folder is set aside")?;
+    let now = parent.join(aside).join("2026");
+    assert!(refused.to_string().contains(&now.display().to_string()), "{refused}");
+    assert_eq!(names(&now)?, ["scan.pdf"]);
+    assert_eq!(vault.records.paths(), [RECORD]);
+    Ok(())
+}
+
+#[test]
 fn records_that_cannot_be_told_with_the_folder_aside_are_removed_with_it_in_place() -> TestResult {
     let vault = vault()?;
     vault.records.needs(vault.disk(FOLDER));

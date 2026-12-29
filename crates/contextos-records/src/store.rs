@@ -71,6 +71,16 @@ pub struct RecordEntry {
     pub revision: i64,
 }
 
+/// Whether a database is opened to be changed or only to be looked at.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Access {
+    /// Read and write, playing back whatever a process that died left unfinished.
+    #[default]
+    Change,
+    /// Read only, leaving every byte of the database and beside it as it was.
+    Look,
+}
+
 /// Which database to open: the state directory it lives under, its id, the base asking for it, and the declared
 /// columns. Whether the database is that base's to use is for the caller to settle from its [`Owner`].
 #[derive(Clone, Debug)]
@@ -170,6 +180,16 @@ impl SqliteRecords {
     /// Returns [`RecordsError::Missing`] when there is none, [`RecordsError::ColumnChanged`] when the template no
     /// longer declares a stored column as it was, and otherwise why the file cannot be used.
     pub fn open(database: RecordDatabase) -> Result<Self, RecordsError> {
+        Self::open_as(Access::Change, database)
+    }
+
+    /// As [`Self::open`], on a connection that can write only when `access` asks for one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`], and [`RecordsError::Interrupted`] for a connection that only looks at a database whose
+    /// journal is still to be played back.
+    pub fn open_as(access: Access, database: RecordDatabase) -> Result<Self, RecordsError> {
         let file = database.file();
         let RecordDatabase { owner, columns, .. } = database;
         let base = owner.base;
@@ -178,7 +198,7 @@ impl SqliteRecords {
             Ok(false) => return Err(RecordsError::Missing { base }),
             Err(source) => return Err(RecordsError::Folder { base, source }),
         }
-        let connection = connect_existing(&file, &base)?;
+        let connection = connect_as(access, &file, &base)?;
         held_columns(&connection, &base, &columns)?;
         Ok(Self {
             connection,
@@ -560,13 +580,36 @@ fn connect(file: &Path, extra: OpenFlags) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Connects without the means to write, so that nothing is played back, converted, or created.
+fn connect_to_look(file: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(file, flags)?;
+    connection.busy_timeout(patience::wait_for(file))?;
+    Ok(connection)
+}
+
 /// Connects to a database that is there, refusing one laid out in a way this server does not know.
 pub(crate) fn connect_existing(file: &Path, base: &str) -> Result<Connection, RecordsError> {
-    let failed = |source| storage_error(base, source);
+    connect_as(Access::Change, file, base)
+}
+
+/// As [`connect_existing`], on a connection that can write only when `access` asks for one.
+pub(crate) fn connect_as(access: Access, file: &Path, base: &str) -> Result<Connection, RecordsError> {
+    let failed = |source| match source {
+        // A connection that cannot write is refused a database whose journal is still to be played back.
+        rusqlite::Error::SqliteFailure(error, _) if access == Access::Look && error.code == ErrorCode::ReadOnly => {
+            RecordsError::Interrupted { base: base.to_owned() }
+        }
+        source => storage_error(base, source),
+    };
     if is_no_database(file) {
         return Err(RecordsError::Damaged { base: base.to_owned() });
     }
-    let opened = connect(file, OpenFlags::empty()).and_then(|connection| {
+    let connected = match access {
+        Access::Change => connect(file, OpenFlags::empty()),
+        Access::Look => connect_to_look(file),
+    };
+    let opened = connected.and_then(|connection| {
         let layout: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         Ok((connection, layout))
     });

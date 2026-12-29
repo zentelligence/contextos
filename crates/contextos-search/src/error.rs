@@ -174,7 +174,7 @@ impl SearchError {
 
     /// Returns an actionable remediation hint for the operator.
     #[must_use]
-    pub const fn remediation(&self) -> &'static str {
+    pub fn remediation(&self) -> &str {
         match self {
             Self::Record { source, .. } => record_remediation(source),
             Self::IndexStorage { .. }
@@ -279,7 +279,7 @@ impl SearchError {
 }
 
 /// The store's own remedy for a refusal, or the general one.
-const fn record_remediation(source: &contextos_core::RecordStoreError) -> &'static str {
+fn record_remediation(source: &contextos_core::RecordStoreError) -> &str {
     match source {
         contextos_core::RecordStoreError::Refused { remediation, .. } => remediation,
         _ => "Retry once the record store can be read; run doctor if it cannot.",

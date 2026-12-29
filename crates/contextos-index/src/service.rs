@@ -564,7 +564,8 @@ where
     }
 
     fn includes(&self, directory: &VaultPath, entry: &VaultEntry) -> bool {
-        if entry.name.starts_with('.') || is_folder_index(&entry.name) {
+        let on_disk: &Path = directory.into();
+        if entry.name.starts_with('.') || is_folder_index(&entry.name) || self.roots.seals(&on_disk.join(&entry.name)) {
             return false;
         }
         let relative = directory.relative().join(&entry.name);
@@ -576,6 +577,10 @@ where
 
     fn is_config_excluded(&self, directory: &VaultPath, entry: &VaultEntry) -> bool {
         let relative = directory.relative().join(&entry.name);
+        let on_disk: &Path = directory.into();
+        if self.roots.seals(&on_disk.join(&entry.name)) {
+            return true;
+        }
         self.excluded.iter().any(|excluded| {
             let excluded = Path::new(excluded);
             relative == excluded || relative.starts_with(excluded)

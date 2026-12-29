@@ -7,7 +7,7 @@ use contextos_core::{Clock, ContentHash, OpKind, OperationEvent, Origin};
 use git2::{IndexAddOption, IndexEntry};
 use sha2::{Digest, Sha256};
 
-use crate::{Git2Vault, GitCommitFailure, GitError, PENDING_DIRECTORY, PendingBatch, open_repository};
+use crate::{Git2Vault, GitCommitFailure, GitError, PENDING_DIRECTORY, PendingBatch};
 
 /// One explicit or debounced commit outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,7 +42,7 @@ where
                 message: None,
             });
         }
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let mut index = repository.index().map_err(GitError::Repository)?;
         for path in &recorded {
             let absolute = self.root.path().join(path);
@@ -170,7 +170,7 @@ where
             });
         }
 
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let parent = repository
             .head()
             .and_then(|head| head.peel_to_commit())
@@ -219,7 +219,7 @@ where
 
     pub(crate) fn stage_event(&self, event: &OperationEvent) -> Result<(), GitError> {
         let mut pending = self.pending.lock().map_err(|_| GitError::PendingStateUnavailable)?;
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let mut index = repository.index().map_err(GitError::Repository)?;
 
         let mut staged = false;
@@ -375,7 +375,7 @@ where
     }
 
     fn pending_directory(&self) -> Result<PathBuf, GitError> {
-        Ok(open_repository(self.root.path())?.path().join(PENDING_DIRECTORY))
+        Ok(self.repository()?.path().join(PENDING_DIRECTORY))
     }
 
     pub(crate) fn stage_present_path(

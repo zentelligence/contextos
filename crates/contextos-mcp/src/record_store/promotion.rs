@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use contextos_core::{ContentHash, VaultPath, VaultRootId};
-use contextos_records::{DatabaseId, SqliteRecords, database_summary, mark_primary};
+use contextos_records::{DatabaseId, Owner, SqliteRecords, database_summary, mark_primary};
 
 use super::declaration::{Folder, SqliteBase};
 use super::discovery::unpaired_notes;
@@ -140,7 +140,7 @@ impl VaultRecords {
             base: base.base.clone(),
         })?;
         // Before the sidecar and the switch: whatever is later lost of either, the database is known to be this base's.
-        mark_primary(vault.state_directory, &id, &base.base)?;
+        mark_primary(vault.state_directory, &id, &Owner::from(base))?;
         // Before the switch: a database gone after it must never be taken for a copy that may be built again.
         self.stamp(
             vault,

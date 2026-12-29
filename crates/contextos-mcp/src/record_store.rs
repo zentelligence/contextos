@@ -12,6 +12,7 @@
 //! path the database records as its owner, at the next write.
 
 mod base_files;
+mod carried;
 mod catalogue;
 mod claims;
 mod copy;
@@ -30,6 +31,7 @@ mod recovery;
 mod router;
 mod scan;
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -40,7 +42,7 @@ use contextos_core::{
     VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::Filesystem;
-use contextos_records::{Record, RecordsError, StoredRecord};
+use contextos_records::{Access, Record, RecordsError, StoredRecord};
 
 use self::catalogue::{Catalogue, Concern};
 use self::claims::deepest;
@@ -225,6 +227,7 @@ impl VaultRecords {
                 roots: &self.roots,
                 root: self.roots.root(root)?,
                 state_directory,
+                access: access(),
             },
             catalogue,
         ))
@@ -318,6 +321,30 @@ impl VaultRecords {
             .into()),
         }
     }
+}
+
+thread_local! {
+    /// Set while this thread assesses the vaults, which must leave every database as it found it.
+    static LOOKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `operation` with every record database this thread opens held read-only: nothing a process that died left
+/// unfinished is played back, so that it can still be reported. It covers the server's own record stores too, which
+/// the link check reads through.
+pub(crate) fn only_looking<T>(operation: impl FnOnce() -> T) -> T {
+    /// Restores on the way out, however that is, since the thread goes on to serve other requests.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOOKING.set(self.0);
+        }
+    }
+    let _restore = Restore(LOOKING.replace(true));
+    operation()
+}
+
+fn access() -> Access {
+    if LOOKING.get() { Access::Look } else { Access::Change }
 }
 
 /// Whether a path is named as a record can be: a `.md` file that is not a folder's managed index.
@@ -495,6 +522,14 @@ impl RecordStore for VaultRecords {
         self.companion_of(request)
     }
 
+    fn moved(&self, request: &MoveMutation) -> Result<(), RecordStoreError> {
+        self.follow_move(request)
+    }
+
+    fn deleted(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        Ok(self.retire_markers(request)?)
+    }
+
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
         let on_disk: &Path = (&request.path).into();
         // Only a recursive delete takes a folder's files with it; any other is refused for a folder holding any.
@@ -633,8 +668,16 @@ impl RecordStore for DerivedReads {
         self.records.check_move(request)
     }
 
+    fn moved(&self, request: &MoveMutation) -> Result<(), RecordStoreError> {
+        self.records.moved(request)
+    }
+
     fn check_delete(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
         self.records.check_delete(request)
+    }
+
+    fn deleted(&self, request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        self.records.deleted(request)
     }
 }
 

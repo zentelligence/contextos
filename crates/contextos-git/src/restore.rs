@@ -9,7 +9,7 @@ use git2::Repository;
 use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
-use crate::{Git2Vault, GitError, GitWriteError, open_repository};
+use crate::{Git2Vault, GitError, GitWriteError};
 
 /// Validated inputs for one forward-only historical restoration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,7 +121,7 @@ where
         if self.is_restore_protected(relative) {
             return Err(GitError::ProtectedRestorePath);
         }
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let object = repository
             .revparse_single(&request.reference)
             .map_err(GitError::Repository)?;

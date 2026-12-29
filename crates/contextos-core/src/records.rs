@@ -4,6 +4,8 @@
 //! adapter can serve it to every tool that works on a path. Stores are handed only paths the adapter has already
 //! confined to a vault root, and name records by vault-relative path with `/` separators.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -135,7 +137,7 @@ pub enum RecordStoreError {
     Refused {
         code: &'static str,
         message: String,
-        remediation: &'static str,
+        remediation: Cow<'static, str>,
     },
 }
 
@@ -153,7 +155,7 @@ impl RecordStoreError {
 
     /// Returns an actionable correction for this failure.
     #[must_use]
-    pub const fn remediation(&self) -> &'static str {
+    pub fn remediation(&self) -> &str {
         match self {
             Self::NotFound { .. } => "Check the path, and retry.",
             Self::AlreadyExists { .. } => "Choose a path that does not exist.",
@@ -309,6 +311,15 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Called once a delete is done, for what the store keeps about files that are now gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the store could not take the delete in. The delete stands.
+    fn deleted(&self, _request: &DeleteMutation) -> Result<(), RecordStoreError> {
+        Ok(())
+    }
+
     /// Removes one record. The delete mode is the caller's concern: the store only removes.
     ///
     /// # Errors
@@ -336,6 +347,16 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     ///
     /// Returns the store's failure, having moved nothing.
     fn move_folder(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError>;
+
+    /// Called once the files of a move are at their destination, for what the store keeps about where they are. A
+    /// failure has them moved back, and this is then called for the move back.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the store could not take the move in.
+    fn moved(&self, _request: &MoveMutation) -> Result<(), RecordStoreError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

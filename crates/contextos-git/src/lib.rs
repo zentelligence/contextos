@@ -129,6 +129,35 @@ impl<C> Git2Vault<C>
 where
     C: Clock,
 {
+    /// The vault's repository, taking up nothing in a sealed folder.
+    pub(crate) fn repository(&self) -> Result<Repository, GitError> {
+        let repository = open_repository(self.root.path())?;
+        self.ignore_sealed(&repository)?;
+        Ok(repository)
+    }
+
+    /// Has `repository`, for as long as it is open, ignore what lies in a sealed folder of this vault, so that nothing
+    /// there is read or committed.
+    pub(crate) fn ignore_sealed(&self, repository: &Repository) -> Result<(), GitError> {
+        for folder in self.roots.sealed() {
+            let Some(below) = folder.strip_prefix(self.root.path()).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            let rule: String = below
+                .replace('\\', "/")
+                .chars()
+                .flat_map(|character| {
+                    let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#').then_some('\\');
+                    escape.into_iter().chain([character])
+                })
+                .collect();
+            repository
+                .add_ignore_rule(&format!("/{rule}/"))
+                .map_err(GitError::Repository)?;
+        }
+        Ok(())
+    }
+
     /// Reports whether this vault currently contains a Git repository.
     #[must_use]
     pub fn is_repository(&self) -> bool {
@@ -142,7 +171,7 @@ where
     ///
     /// Returns a typed repository error when the vault has no readable repository.
     pub fn has_commits(&self) -> Result<bool, GitError> {
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         match repository.head() {
             Ok(_) => Ok(true),
             Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(false),

@@ -94,10 +94,12 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
                 sidecar: sidecar.clone(),
             },
         ),
-        DatabaseFinding::Unnamed { base } => refused(
-            DoctorKind::RecordDatabaseUnnamed,
-            &RecordIssue::DatabaseUnnamed { base: base.clone() },
-        ),
+        DatabaseFinding::Unnamed { issue } => refused(DoctorKind::RecordDatabaseUnnamed, issue),
+        DatabaseFinding::Orphaned {
+            database,
+            gone,
+            condition,
+        } => orphaned_check(database.as_ref(), gone, condition),
         DatabaseFinding::Ambiguous { base } => refused(
             DoctorKind::RecordDatabaseAmbiguous,
             &RecordIssue::DatabaseAmbiguous { base: base.clone() },
@@ -145,6 +147,32 @@ fn marked_check(base: &str, issue: &RecordIssue) -> DoctorCheck {
         format!(
             "{declare}{} doctor_resolve does not act on this as it stands.",
             issue.remediation()
+        ),
+    )
+}
+
+/// A marker left with its base gone, and the database it names, if that is still there.
+fn orphaned_check(database: &str, gone: &str, condition: &DatabaseCondition) -> DoctorCheck {
+    let state = not_lost(condition).map_or_else(
+        || {
+            if *condition == DatabaseCondition::Missing {
+                "the database is missing (records/database-missing)".to_owned()
+            } else {
+                "the database is damaged (records/database-damaged)".to_owned()
+            }
+        },
+        |(why, code)| format!("{why} ({code})"),
+    );
+    DoctorCheck::fail(
+        DoctorKind::RecordDatabaseUnused,
+        format!(
+            "{gone} is no longer in the vault, and the marker records/{database}.primary in the state directory says \
+             records/{database}.sqlite holds its records: {state}"
+        ),
+        format!(
+            "Put {gone} and its .md sidecar back. If its records are not wanted, stop the server and remove \
+             records/{database}.sqlite, with any journal beside it, and records/{database}.primary from the state \
+             directory. doctor_resolve does not act on this."
         ),
     )
 }

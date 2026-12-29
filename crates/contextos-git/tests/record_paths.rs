@@ -32,7 +32,7 @@ fn missing() -> RecordStoreError {
     RecordStoreError::Refused {
         code: "records/database-missing",
         message: "the record database is missing".to_owned(),
-        remediation: "Restore the database from a backup.",
+        remediation: "Restore the database from a backup.".into(),
     }
 }
 

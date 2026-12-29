@@ -21,6 +21,8 @@ pub enum RecordsError {
     Damaged { base: String },
     #[error("the record database of {base} is in use by another process")]
     Busy { base: String },
+    #[error("a change to the record database of {base} was interrupted and is still to be finished")]
+    Interrupted { base: String },
     #[error("column {name:?} was removed from the template or given another type, but the database of {base} holds it")]
     ColumnChanged { base: String, name: String },
     #[error("{base} has no record at {path}")]
@@ -78,6 +80,7 @@ impl RecordsError {
             Self::Primary { .. } => "records/database-primary",
             Self::Damaged { .. } => "records/database-damaged",
             Self::Busy { .. } => "records/database-busy",
+            Self::Interrupted { .. } => "records/database-interrupted",
             Self::ColumnChanged { .. } => "records/column-changed",
             Self::NotFound { .. } => "records/not-found",
             Self::DuplicateId { .. } => "records/duplicate-id",
@@ -101,6 +104,7 @@ impl RecordsError {
             Self::Primary { .. } => "Declare primary: sqlite again in the base's sidecar, and retry.",
             Self::Damaged { .. } => "Restore the database from a backup, and retry.",
             Self::Busy { .. } => "Retry once the other process has finished.",
+            Self::Interrupted { .. } => "Read or change one of the base's records, which finishes the change.",
             Self::ColumnChanged { .. } => "Put the column back in the template as it was, and retry.",
             Self::NotFound { .. } => "Check the path, and retry.",
             Self::DuplicateId { .. } => "Use another id, or update the existing record.",
@@ -108,7 +112,7 @@ impl RecordsError {
             Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
             Self::Columns(error) => error.remediation(),
             Self::InvalidMarker { .. } => {
-                "Make the marker in the state directory's records folder hold the vault path of the base's .base file."
+                "Make the marker in the state directory's records folder hold its three lines (base:, folder:, and subfolders:), or delete it if the database is not wanted."
             }
             Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } | Self::Marker { .. } => {
                 "Check that the vault's state directory is writable and has free space, and retry."

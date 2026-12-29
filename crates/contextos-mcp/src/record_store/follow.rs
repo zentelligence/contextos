@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError};
 
 use contextos_core::{OperationEvent, VaultPath, VaultRootId};
 use contextos_fs::lock_host;
+use contextos_records::{DatabaseId, DatabaseRole, unmark};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -19,11 +20,15 @@ use super::notes::{NotesOutcome, Touched};
 enum Work {
     Copy(CopyBase),
     Promote(Arc<SqliteBase>),
+    /// Only to see that the database a base of notes names is still no more than a copy.
+    Confirm,
 }
 
 /// A base with such work, and the files a change to which may bear on it.
 struct Stored {
     base: String,
+    /// The database that the sidecar of a base of notes names.
+    named: Option<DatabaseId>,
     folder: Option<Folder>,
     template: Option<String>,
     shared: bool,
@@ -125,6 +130,20 @@ impl VaultRecords {
         }
     }
 
+    /// Removes the marker of the database `id` once it is seen to be no more than a copy.
+    fn unmark_copy(&self, root: VaultRootId, id: &DatabaseId) -> Result<(), RecordIssue> {
+        let Some((vault, _)) = self.vault(root) else {
+            return Ok(());
+        };
+        if vault
+            .summary(id)?
+            .is_some_and(|summary| summary.role == DatabaseRole::Secondary)
+        {
+            unmark(vault.state_directory, id)?;
+        }
+        Ok(())
+    }
+
     fn stored_bases(&self, root: VaultRootId) -> Vec<Stored> {
         let Ok((vault, mut catalogue)) = self.catalogue(root) else {
             return Vec::new();
@@ -136,10 +155,12 @@ impl VaultRecords {
                 let work = match &declared.declaration {
                     Declaration::Copied(copy) => Work::Copy(copy.clone()),
                     Declaration::Sqlite(base) if !declared.copy => Work::Promote(Arc::clone(base)),
+                    Declaration::Notes if declared.id.is_some() => Work::Confirm,
                     Declaration::Sqlite(_) | Declaration::Notes | Declaration::Unusable(_) => return None,
                 };
                 Some(Stored {
                     base: path.to_owned(),
+                    named: declared.id.clone().filter(|_| matches!(work, Work::Confirm)),
                     folder: declared.folder.clone(),
                     template: declared.template.clone(),
                     shared: declared.copy,
@@ -151,6 +172,13 @@ impl VaultRecords {
 
     fn work(&self, root: VaultRootId, stored: &Stored, named: &BTreeSet<String>, outcome: &mut NotesOutcome) {
         match &stored.work {
+            Work::Confirm => {
+                if let Some(id) = &stored.named
+                    && let Err(issue) = self.unmark_copy(root, id)
+                {
+                    tracing::warn!(code = issue.code(), "the marker of a copy could not be removed");
+                }
+            }
             Work::Copy(copy) => self.keep_copy(
                 root,
                 &Copying {

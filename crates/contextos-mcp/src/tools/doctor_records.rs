@@ -17,7 +17,7 @@ use crate::doctor::record_databases::{LOSSES, STALE_NOTES, inspector};
 use crate::doctor::{DoctorCheck, DoctorError, DoctorReport, LinkSources};
 use crate::doctor_kind::DoctorKind;
 use crate::projection_wiring::Projection;
-use crate::record_store::{Loss, RebuildRefusal, Rebuilt, VaultRecords};
+use crate::record_store::{Loss, RebuildRefusal, Rebuilt, VaultRecords, only_looking};
 use crate::server_clock::ServerClock;
 
 /// The `.base` file a `path` argument names.
@@ -89,7 +89,8 @@ pub(super) fn preview(
     let records = inspector(config, roots, &filesystem)?;
     let root = base.0.root_id();
     let relative = base.0.portable_relative();
-    let planned = match records.rebuildable(root, &relative) {
+    // Judging the database opens it, which must leave a journal to be played back where it is.
+    let planned = match only_looking(|| records.rebuildable(root, &relative)) {
         Ok(plan) => {
             let stale = if plan.writes_notes {
                 String::new()

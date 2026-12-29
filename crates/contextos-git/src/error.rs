@@ -88,7 +88,7 @@ impl GitError {
     /// The remedy of a failure that comes from elsewhere with its own, or `None` when only the caller's general
     /// advice applies.
     #[must_use]
-    pub const fn remediation(&self) -> Option<&'static str> {
+    pub fn remediation(&self) -> Option<&str> {
         match self {
             Self::ReadRecord(error) => Some(error.remediation()),
             _ => None,
@@ -154,7 +154,7 @@ where
 {
     /// As [`GitError::remediation`].
     #[must_use]
-    pub const fn remediation(&self) -> Option<&'static str> {
+    pub fn remediation(&self) -> Option<&str> {
         match self {
             Self::Git(error) => error.remediation(),
             Self::Write(_) => None,

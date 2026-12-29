@@ -3,10 +3,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::host_file::{match_existing_permissions, new_shareable_temporary, replace_with_temporary, sync_directory};
+use crate::record_mutate::{Carried, MovedRecords};
 use contextos_core::{
     AppendMutation, AppendOutcome, AppendsVault, AppliesMutations, Clock, ContentHash, CreateDirectoryMutation,
     CreateDirectoryOutcome, DeleteMode, DeleteMutation, DeleteOutcome, LineEndingsConverted, MoveMutation, MoveOutcome,
-    MovesVault, NoSubstrateServices, OperationEvent, OperationWarning, PipelineResult, RestoreMutation,
+    MovesVault, NoSubstrateServices, OperationEvent, OperationWarning, PathError, PipelineResult, RestoreMutation,
     RoutedPipelineConfig, RoutedWritePipeline, RoutesOperations, UnixText, VaultPath, VaultPathInput, WriteContent,
     WriteMutation, WriteOutcome, WritesVault,
 };
@@ -293,6 +294,38 @@ fn apply_exact_edit(content: &mut String, edit: &TextEdit, path: &VaultPath) -> 
     Ok(())
 }
 
+impl Filesystem {
+    /// Refuses to move or remove a folder that would take a sealed one with it.
+    fn leave_sealed_where_it_is(&self, target: &Path) -> Result<(), FsError> {
+        if self.roots.holds_sealed(target) {
+            return Err(FsError::PathValidation {
+                path: target.to_path_buf(),
+                source: PathError::Sealed {
+                    path: target.to_path_buf(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// Moves files as they are, where the record store has no part in it.
+    fn move_files(&self, request: &MoveMutation, source: PathBuf) -> Result<MoveOutcome, FsError> {
+        if !source.exists() {
+            return Err(FsError::NotFound { path: source });
+        }
+        let destination = self.revalidate(&request.destination)?;
+        if destination.exists() {
+            return Err(FsError::DestinationExists { path: destination });
+        }
+        self.rename_path(&request.destination, source, destination)?;
+        Ok(MoveOutcome {
+            source: request.source.clone(),
+            destination: request.destination.clone(),
+            companion: None,
+        })
+    }
+}
+
 impl AppliesMutations for Filesystem {
     type Error = FsError;
 
@@ -401,30 +434,47 @@ impl AppliesMutations for Filesystem {
         self.server_owned.check_subtree(&request.source, &request.origin)?;
         self.server_owned.check_subtree(&request.destination, &request.origin)?;
         let source = self.revalidate(&request.source)?;
-        if let Some(store) = &self.records {
-            let destination = self.revalidate(&request.destination)?;
-            if let Some(outcome) = self.move_records(store.as_ref(), request, &source, &destination)? {
-                return Ok(outcome);
-            }
-        }
-        if !source.exists() {
-            return Err(FsError::NotFound { path: source });
-        }
+        self.leave_sealed_where_it_is(&source)?;
+        let Some(store) = &self.records else {
+            return self.move_files(request, source);
+        };
         let destination = self.revalidate(&request.destination)?;
-        if destination.exists() {
-            return Err(FsError::DestinationExists { path: destination });
-        }
-        self.rename_path(&request.destination, source, destination)?;
-        Ok(MoveOutcome {
-            source: request.source.clone(),
-            destination: request.destination.clone(),
-            companion: None,
-        })
+        let carried = match self.move_records(store.as_ref(), request, &source, &destination)? {
+            Some(carried) => carried,
+            None => Carried {
+                outcome: self.move_files(request, source)?,
+                files: true,
+                records: MovedRecords::None,
+            },
+        };
+        Self::take_move_in(store.as_ref(), request, &carried)?;
+        Ok(carried.outcome)
     }
 
     fn delete(&self, request: &DeleteMutation) -> Result<DeleteOutcome, Self::Error> {
+        let mut outcome = self.remove(request)?;
+        if let Some(store) = &self.records
+            && let Err(error) = store.deleted(request)
+        {
+            outcome.warnings.push(OperationWarning {
+                code: error.code().to_owned(),
+                message: error.to_string(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn append(&self, request: &AppendMutation) -> Result<AppendOutcome, Self::Error> {
+        self.append_text(request)
+    }
+}
+
+impl Filesystem {
+    /// Removes what the request names, records before anything else.
+    fn remove(&self, request: &DeleteMutation) -> Result<DeleteOutcome, FsError> {
         self.server_owned.check_subtree(&request.path, &request.origin)?;
         let target = self.revalidate(&request.path)?;
+        self.leave_sealed_where_it_is(&target)?;
         if let Some(store) = &self.records
             && let Some(outcome) = self.delete_records(store.as_ref(), request, &target)?
         {
@@ -501,7 +551,7 @@ impl AppliesMutations for Filesystem {
         })
     }
 
-    fn append(&self, request: &AppendMutation) -> Result<AppendOutcome, Self::Error> {
+    fn append_text(&self, request: &AppendMutation) -> Result<AppendOutcome, FsError> {
         self.server_owned.check(&request.path, &request.origin)?;
         let target = self.revalidate(&request.path)?;
         if let Some(store) = &self.records

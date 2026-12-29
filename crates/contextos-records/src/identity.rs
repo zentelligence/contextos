@@ -11,8 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-use crate::store::{connect_existing, storage_error, time_text};
-use crate::{RecordsError, SqliteRecords};
+use crate::store::{connect_as, connect_existing, storage_error, time_text};
+use crate::{Access, RecordsError, SqliteRecords};
 
 /// The folder under the state directory that holds every record database.
 pub(crate) const FOLDER: &str = "records";
@@ -117,6 +117,8 @@ impl FromSql for DatabaseRole {
 pub struct DatabaseSummary {
     pub owner: Owner,
     pub holds_records: bool,
+    /// Whether any key number has been counted, so that numbers would be assigned again were the database lost.
+    pub counted_keys: bool,
     pub role: DatabaseRole,
 }
 
@@ -161,6 +163,19 @@ pub fn database_ids(state_directory: &Path) -> std::io::Result<BTreeSet<Database
 ///
 /// Returns why the file cannot be read as a record database.
 pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Option<DatabaseSummary>, RecordsError> {
+    database_summary_as(Access::Change, state_directory, id)
+}
+
+/// As [`database_summary`], on a connection that can write only when `access` asks for one.
+///
+/// # Errors
+///
+/// Returns why the file cannot be read as a record database.
+pub fn database_summary_as(
+    access: Access,
+    state_directory: &Path,
+    id: &DatabaseId,
+) -> Result<Option<DatabaseSummary>, RecordsError> {
     let file = database_file(state_directory, id);
     let name = || id.as_ref().to_owned();
     match file.try_exists() {
@@ -169,7 +184,7 @@ pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Optio
         Err(source) => return Err(RecordsError::Folder { base: name(), source }),
     }
     let failed = |source| storage_error(&name(), source);
-    let connection = connect_existing(&file, &name())?;
+    let connection = connect_as(access, &file, &name())?;
     read_summary(&connection)
         .map_err(failed)?
         .map(Some)
@@ -182,10 +197,19 @@ pub fn database_summary(state_directory: &Path, id: &DatabaseId) -> Result<Optio
 ///
 /// Returns why the file cannot be read as a record database.
 pub fn record_paths(state_directory: &Path, id: &DatabaseId) -> Result<Vec<String>, RecordsError> {
-    if database_summary(state_directory, id)?.is_none() {
+    record_paths_as(Access::Change, state_directory, id)
+}
+
+/// As [`record_paths`], on a connection that can write only when `access` asks for one.
+///
+/// # Errors
+///
+/// Returns why the file cannot be read as a record database.
+pub fn record_paths_as(access: Access, state_directory: &Path, id: &DatabaseId) -> Result<Vec<String>, RecordsError> {
+    if database_summary_as(access, state_directory, id)?.is_none() {
         return Ok(Vec::new());
     }
-    let connection = connect_existing(&database_file(state_directory, id), id.as_ref())?;
+    let connection = connect_as(access, &database_file(state_directory, id), id.as_ref())?;
     let read = || {
         connection
             .prepare("SELECT _path FROM records")?
@@ -201,10 +225,14 @@ pub(crate) fn read_summary(connection: &Connection) -> rusqlite::Result<Option<D
         return Ok(None);
     };
     let holds_records = connection.query_row("SELECT EXISTS (SELECT 1 FROM records)", [], |row| row.get(0))?;
+    let counted_keys = connection.query_row("SELECT EXISTS (SELECT 1 FROM counters WHERE last > 0)", [], |row| {
+        row.get(0)
+    })?;
     let role = connection.query_row("SELECT role FROM owner", [], |row| row.get(0))?;
     Ok(Some(DatabaseSummary {
         owner,
         holds_records,
+        counted_keys,
         role,
     }))
 }
@@ -221,6 +249,24 @@ fn read_owner(connection: &Connection) -> rusqlite::Result<Option<Owner>> {
         .optional()
 }
 
+/// Records `owner` as the base that owns the database `id`, writing nothing when it already does.
+///
+/// # Errors
+///
+/// Returns [`RecordsError::Missing`] when there is no such database, and otherwise why it cannot be used.
+pub fn claim_database(state_directory: &Path, id: &DatabaseId, owner: &Owner) -> Result<(), RecordsError> {
+    let Some(summary) = database_summary(state_directory, id)? else {
+        return Err(RecordsError::Missing {
+            base: owner.base.clone(),
+        });
+    };
+    if summary.owner == *owner {
+        return Ok(());
+    }
+    let file = database_file(state_directory, id);
+    update_owner(&connect_existing(&file, &owner.base)?, owner).map_err(|source| storage_error(&owner.base, source))
+}
+
 impl SqliteRecords {
     /// Records `owner` as the base this database belongs to, writing nothing when it already is.
     ///
@@ -228,15 +274,18 @@ impl SqliteRecords {
     ///
     /// Returns a storage failure.
     pub fn claim(&mut self, owner: &Owner) -> Result<(), RecordsError> {
-        self.connection
-            .execute(
-                "UPDATE owner SET base = ?1, folder = ?2, subfolders = ?3 \
-                 WHERE base IS NOT ?1 OR folder IS NOT ?2 OR subfolders IS NOT ?3",
-                params![owner.base, owner.folder, owner.includes_subfolders],
-            )
-            .map(|_| ())
-            .map_err(|source| storage_error(&self.base, source))
+        update_owner(&self.connection, owner).map_err(|source| storage_error(&self.base, source))
     }
+}
+
+fn update_owner(connection: &Connection, owner: &Owner) -> rusqlite::Result<()> {
+    connection
+        .execute(
+            "UPDATE owner SET base = ?1, folder = ?2, subfolders = ?3 \
+             WHERE base IS NOT ?1 OR folder IS NOT ?2 OR subfolders IS NOT ?3",
+            params![owner.base, owner.folder, owner.includes_subfolders],
+        )
+        .map(|_| ())
 }
 
 #[cfg(test)]

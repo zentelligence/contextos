@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use contextos_core::{
-    ConfiguredTimeZone, OperatorTimeZone, PathError, TimeZoneError, VaultRoot, VaultRootInput, VaultSet,
-};
+use contextos_core::{ConfiguredTimeZone, OperatorTimeZone, PathError, TimeZoneError};
 use contextos_fs::default_hidden_patterns;
 use contextos_search::GraphBackend;
 use serde::Deserialize;
@@ -152,29 +150,6 @@ fn is_portable_relative_path(path: &std::path::Path) -> bool {
             matches!(component, std::path::Component::Normal(_))
                 && !component.as_os_str().to_string_lossy().contains(['\\', ':'])
         })
-}
-
-impl TryFrom<&Config> for VaultSet {
-    type Error = ConfigError;
-
-    fn try_from(value: &Config) -> Result<Self, Self::Error> {
-        let roots = value
-            .vaults
-            .iter()
-            .map(|vault| {
-                VaultRoot::try_from(VaultRootInput {
-                    path: vault.path.clone(),
-                    managed: vault.managed,
-                    name: vault.name.clone(),
-                })
-                .map_err(|source| ConfigError::VaultPath {
-                    path: vault.path.clone(),
-                    source,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        VaultSet::try_from(roots).map_err(|source| ConfigError::VaultSet { source })
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]

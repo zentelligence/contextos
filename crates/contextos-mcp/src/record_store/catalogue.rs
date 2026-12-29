@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{DatabaseId, DatabaseRole, database_ids, database_summary};
+use contextos_records::{DatabaseId, DatabaseRole, database_ids};
 
-use super::declaration::{BaseToRead, DATABASE_ID, Declaration, Declared, DeclaringVault, Folder, sidecar_of};
+use super::declaration::{Asked, BaseToRead, DATABASE_ID, Declaration, Declared, DeclaringVault, Folder, sidecar_of};
 use super::discovery::{discover, exists_exactly, unpaired_notes};
 use super::error::RecordIssue;
 
@@ -47,12 +47,14 @@ impl Watched {
         let template = self.declared.as_ref().and_then(|declared| declared.template.as_deref());
         let seen = versions(vault, base, template);
         // A base that cannot be served is read every time, since its remedy may be a file not watched.
-        let settled = self.declared.as_ref().is_some_and(|declared| {
-            !matches!(
-                declared.declaration,
-                Declaration::Unusable(_) | Declaration::Copied(Err(_))
-            )
-        });
+        let settled = self
+            .declared
+            .as_ref()
+            .is_some_and(|declared| match &declared.declaration {
+                Declaration::Unusable(_) | Declaration::Copied(Err(_)) => false,
+                Declaration::Sqlite(sqlite) => sqlite.folder_check == Asked::Answered,
+                Declaration::Notes | Declaration::Copied(Ok(_)) => true,
+            });
         if settled && seen == self.seen {
             return false;
         }
@@ -252,7 +254,7 @@ impl Catalogue {
         else {
             return;
         };
-        let summary = match database_summary(vault.state_directory, id) {
+        let summary = match vault.summary(id) {
             // A copy left behind holds nothing its notes do not.
             Ok(Some(summary)) if summary.role == DatabaseRole::Primary => summary,
             Ok(_) => return,
@@ -316,7 +318,7 @@ impl Catalogue {
 
     /// Refuses the base that the database `id` records as its owner, when the base would pass for one of notes.
     fn name_owner(&mut self, vault: DeclaringVault<'_>, id: DatabaseId) {
-        let owner = match database_summary(vault.state_directory, &id) {
+        let owner = match vault.summary(&id) {
             Ok(Some(summary)) if summary.holds_records && summary.role == DatabaseRole::Primary => summary.owner,
             Ok(_) => return,
             Err(error) => {
@@ -334,6 +336,7 @@ impl Catalogue {
         }
         let issue = RecordIssue::DatabaseUnnamed {
             base: owner.base.clone(),
+            database: id.as_ref().to_owned(),
         };
         self.unnamed.insert(
             owner.base,
@@ -401,10 +404,7 @@ impl Catalogue {
             if bases.len() < 2 {
                 continue;
             }
-            let owner = database_summary(vault.state_directory, &id)
-                .ok()
-                .flatten()
-                .map(|summary| summary.owner.base);
+            let owner = vault.summary(&id).ok().flatten().map(|summary| summary.owner.base);
             let original = owner.filter(|owner| bases.contains(owner));
             for base in bases.iter().filter(|base| Some(*base) != original.as_ref()) {
                 if let Some(declared) = self.bases.get_mut(base).and_then(|watched| watched.declared.as_mut()) {

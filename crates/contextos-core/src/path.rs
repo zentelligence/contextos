@@ -153,6 +153,8 @@ fn is_valid_scheme_token(name: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultSet {
     roots: Vec<VaultRoot>,
+    /// Folders that no path of this set may name.
+    sealed: Vec<PathBuf>,
 }
 
 impl TryFrom<Vec<VaultRoot>> for VaultSet {
@@ -178,11 +180,44 @@ impl TryFrom<Vec<VaultRoot>> for VaultSet {
             }
         }
 
-        Ok(Self { roots: value })
+        Ok(Self {
+            roots: value,
+            sealed: Vec::new(),
+        })
     }
 }
 
 impl VaultSet {
+    /// This set with `folder` sealed: no path at or below it resolves, though the folders around it stay as they are.
+    /// The folder need not exist yet, and one outside every root changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the folder cannot be resolved.
+    pub fn sealing(mut self, folder: &Path) -> Result<Self, PathError> {
+        self.sealed.push(resolve_with_missing_suffix(folder)?);
+        Ok(self)
+    }
+
+    /// Whether the resolved path `path` is a sealed folder or lies in one.
+    #[must_use]
+    pub fn seals(&self, path: &Path) -> bool {
+        self.sealed.iter().any(|folder| lies_within(path, folder))
+    }
+
+    /// Whether the resolved path `path` is a folder that holds a sealed one, or is one, so that moving or removing it
+    /// would take the sealed folder too.
+    #[must_use]
+    pub fn holds_sealed(&self, path: &Path) -> bool {
+        self.sealed.iter().any(|folder| lies_within(folder, path))
+    }
+
+    /// The sealed folders.
+    #[must_use]
+    pub fn sealed(&self) -> &[PathBuf] {
+        &self.sealed
+    }
+
     /// Returns the number of configured roots.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -441,6 +476,11 @@ impl TryFrom<VaultChildInput<'_>> for VaultPath {
             // configured vault names a path there, and a link out of every vault is an escape.
             return Self::finish(roots, candidate.into_std_path_buf(), Some(root_index), None);
         }
+        if roots.seals(candidate.as_std_path()) {
+            return Err(PathError::Sealed {
+                path: candidate.into_std_path_buf(),
+            });
+        }
         Ok(Self {
             root: parent.root,
             relative: parent.relative.join(name),
@@ -502,6 +542,10 @@ impl VaultPath {
             };
         };
 
+        if roots.seals(&resolved) {
+            return Err(PathError::Sealed { path: candidate });
+        }
+
         let relative = resolved
             .strip_prefix(root.resolved.as_std_path())
             .map_err(|source| PathError::PrefixMismatch {
@@ -519,6 +563,18 @@ impl VaultPath {
             absolute,
         })
     }
+}
+
+/// Whether `path` is `folder` or lies in it, with names compared without regard to case, since a file system that
+/// ignores it would otherwise open a sealed folder under another spelling.
+fn lies_within(path: &Path, folder: &Path) -> bool {
+    let mut names = path.components();
+    folder.components().all(|wanted| {
+        names.next().is_some_and(|name| {
+            let fold = |component: Component<'_>| component.as_os_str().to_string_lossy().to_lowercase();
+            fold(name) == fold(wanted)
+        })
+    })
 }
 
 /// Detects a `{name}://{relative-path}` prefix and looks up the
@@ -684,6 +740,8 @@ fn resolve_with_missing_suffix(candidate: &Path) -> Result<PathBuf, PathError> {
 pub enum PathError {
     #[error("no allowed vault roots are configured")]
     NoRoots,
+    #[error("path lies in a folder only the server's databases may use: {path}")]
+    Sealed { path: PathBuf },
     #[error("{count} vault roots exceed the supported identifier range")]
     TooManyRoots { count: usize },
     #[error("vault root is configured more than once: {path}")]
@@ -773,7 +831,8 @@ impl PathError {
             | Self::UnsupportedWindowsPath { path }
             | Self::PathInspection { path, .. }
             | Self::PathResolution { path, .. }
-            | Self::PrefixMismatch { path, .. } => Some(path),
+            | Self::PrefixMismatch { path, .. }
+            | Self::Sealed { path } => Some(path),
         }
     }
 
@@ -782,6 +841,7 @@ impl PathError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Traversal { .. } | Self::OutsideRoot { .. } => "path/outside-root",
+            Self::Sealed { .. } => "path/sealed",
             Self::SymlinkEscape { .. } => "path/symlink-escape",
             Self::AmbiguousRoot { .. } => "path/ambiguous-root",
             Self::UnknownVaultName { .. } => "path/unknown-vault-name",
@@ -822,6 +882,10 @@ impl PathError {
             Self::EmptyNamedPrefixRemainder { .. } => {
                 "Append a relative path after the \"name://\" prefix, or use \"name://.\" to \
                  select the whole named vault."
+            }
+            Self::Sealed { .. } => {
+                "Leave the record databases to the server: change records through their own paths, or work on them \
+                 with the server stopped."
             }
             Self::NoRoots => "Configure at least one allowed vault directory and restart the server.",
             Self::RootResolution { .. } | Self::RootNotDirectory { .. } => {

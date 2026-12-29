@@ -20,7 +20,7 @@ use crate::doctor_kind::DoctorKind;
 use crate::doctor_projection::ProjectionChecks;
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
-use crate::record_store::{DerivedReads, VaultRecords};
+use crate::record_store::{DerivedReads, VaultRecords, only_looking};
 use crate::server::semantic_config;
 use crate::{Config, ConfigError};
 pub(crate) use links::LinkSources;
@@ -65,6 +65,15 @@ impl DoctorReport {
     /// Agent host projection is assessed through `projection` when the caller has composed it (a server does), and
     /// otherwise composed here from `value`, in either case without creating any folder.
     pub(crate) fn assess(
+        value: &Config,
+        target_vault_index: Option<usize>,
+        projection: Option<&Projection>,
+        links: LinkSources<'_>,
+    ) -> Result<Self, DoctorError> {
+        only_looking(|| Self::assess_looking(value, target_vault_index, projection, links))
+    }
+
+    fn assess_looking(
         value: &Config,
         target_vault_index: Option<usize>,
         projection: Option<&Projection>,

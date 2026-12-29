@@ -253,3 +253,28 @@ async fn a_base_of_notes_beside_a_base_of_records_works_as_before() -> Result<()
     assert_eq!(vault.databases()?.len(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_folder_changed_while_the_database_is_locked_is_refused_once_it_can_be_read() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    let server = vault.server()?;
+    ok(&server, "base_record_create", book("next")).await?;
+    let id = vault.database_id("memory/reading.md")?;
+    let holder = rusqlite::Connection::open(vault.state.path().join(format!("records/{id}.sqlite")))?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    let changed = vault
+        .file("memory/reading.base")?
+        .replace("memory/reading", "memory/elsewhere");
+    vault.put("memory/reading.base", &changed)?;
+    assert_eq!(
+        refused(&server, "base_record_create", book("next")).await?,
+        "records/database-busy"
+    );
+    drop(holder);
+
+    assert_eq!(
+        refused(&server, "base_record_create", book("next")).await?,
+        "records/folder-changed"
+    );
+    Ok(())
+}

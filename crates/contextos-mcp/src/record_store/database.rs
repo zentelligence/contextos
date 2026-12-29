@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use contextos_fs::FileVersion;
 use contextos_records::{
-    DatabaseId, DatabaseRole, Owner, RecordColumns, RecordDatabase, RecordsError, SqliteRecords, database_file,
-    database_summary,
+    Access, DatabaseId, DatabaseRole, Owner, RecordColumns, RecordDatabase, RecordsError, SqliteRecords, database_file,
+    database_summary_as,
 };
 
 use super::declaration::SqliteBase;
@@ -36,6 +36,7 @@ pub(super) struct Databases {
 pub(super) struct DatabaseOf<'a> {
     pub(super) base: &'a SqliteBase,
     pub(super) state_directory: &'a Path,
+    pub(super) access: Access,
     /// The database that is the base's, or `None` for a base that is new and has none yet.
     pub(super) id: Option<&'a DatabaseId>,
     /// Whether the base at a path still holds the database, which makes any other base asking for it a copy.
@@ -100,13 +101,17 @@ impl Databases {
             };
         };
         let file = database_file(of.state_directory, id);
-        let slot = Arc::clone(
-            self.slots
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(file.clone())
-                .or_default(),
-        );
+        // A connection held open can write, and one opened only to look is not kept.
+        let slot = match of.access {
+            Access::Change => Arc::clone(
+                self.slots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(file.clone())
+                    .or_default(),
+            ),
+            Access::Look => Arc::default(),
+        };
         let mut open = slot.lock().unwrap_or_else(PoisonError::into_inner);
         // Inspected on every use, so a database removed or replaced is never read through a handle opened before.
         let version = match std::fs::metadata(&file) {
@@ -132,7 +137,7 @@ impl Databases {
             Some(held) if shared(&held.owner) => return Err(refused()),
             Some(held) => held,
             None => {
-                let summary = database_summary(of.state_directory, id)?
+                let summary = database_summary_as(of.access, of.state_directory, id)?
                     .ok_or_else(|| RecordsError::Missing { base: base.clone() })?;
                 let owner = summary.owner.base;
                 if shared(&owner) {
@@ -143,11 +148,14 @@ impl Databases {
                     return Err(unpromoted());
                 }
                 Open {
-                    records: SqliteRecords::open(RecordDatabase::from(NewRecords {
-                        base: of.base,
-                        state_directory: of.state_directory,
-                        id: id.clone(),
-                    }))?,
+                    records: SqliteRecords::open_as(
+                        of.access,
+                        RecordDatabase::from(NewRecords {
+                            base: of.base,
+                            state_directory: of.state_directory,
+                            id: id.clone(),
+                        }),
+                    )?,
                     version,
                     columns: of.base.columns.clone(),
                     base: base.clone(),

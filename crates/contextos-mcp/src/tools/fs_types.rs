@@ -29,7 +29,7 @@ impl From<FsErrorInfo> for BatchErrorToolResult {
         Self {
             code: value.code.to_owned(),
             message: value.message,
-            remediation: value.remediation.to_owned(),
+            remediation: value.remediation,
         }
     }
 }

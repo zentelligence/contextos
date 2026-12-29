@@ -17,9 +17,9 @@ pub use copy::{CopyChanges, NoteCopy};
 pub use error::RecordsError;
 pub use exports::{Export, Exporting};
 pub use identity::{
-    DatabaseId, DatabaseRole, DatabaseSummary, InvalidDatabaseId, NewDatabase, Owner, database_file, database_ids,
-    database_summary, record_paths,
+    DatabaseId, DatabaseRole, DatabaseSummary, InvalidDatabaseId, NewDatabase, Owner, claim_database, database_file,
+    database_ids, database_summary, database_summary_as, record_paths, record_paths_as,
 };
-pub use marker::{PrimaryMarker, mark_primary, marker_files, primaries};
+pub use marker::{PrimaryMarker, mark_primary, marker_files, primaries, unmark};
 pub use replace::{HostFiles, PlacesFiles, Replacement};
-pub use store::{Record, RecordDatabase, RecordEntry, SqliteRecords, StoredRecord};
+pub use store::{Access, Record, RecordDatabase, RecordEntry, SqliteRecords, StoredRecord};

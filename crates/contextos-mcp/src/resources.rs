@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use contextos_core::{VaultPath, VaultPathInput, VaultSet};
+use contextos_core::{PathError, VaultPath, VaultPathInput, VaultSet};
 use contextos_fs::{
     Filesystem, FsError, ListDirectoryRequest, ReadTextRequest, SearchFilesRequest, mime_type_for_extension,
 };
@@ -196,12 +196,15 @@ pub(crate) fn list_vault_resources(
                 let name = relative.replace(std::path::MAIN_SEPARATOR, "/");
                 let mime_type =
                     mime_type_for_extension(&absolute).unwrap_or_else(|| "application/octet-stream".to_owned());
-                let record = VaultPath::try_from(VaultPathInput {
+                let path = VaultPath::try_from(VaultPathInput {
                     roots,
                     raw: &format!("{}://{name}", root.name()),
-                })
-                .ok()
-                .and_then(|path| filesystem.record_size(&path));
+                });
+                // Nothing can name a sealed path, so none is offered.
+                if matches!(path, Err(PathError::Sealed { .. })) {
+                    continue;
+                }
+                let record = path.ok().and_then(|path| filesystem.record_size(&path));
                 let size = record.or_else(|| {
                     metadata
                         .filter(std::fs::Metadata::is_file)

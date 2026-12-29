@@ -36,6 +36,7 @@ impl VaultRecords {
             DatabaseOf {
                 base,
                 state_directory: vault.state_directory,
+                access: vault.access,
                 id: id.as_ref(),
                 held_by: &held_by,
                 has_notes: &has_notes,
@@ -72,7 +73,7 @@ impl VaultRecords {
             None => self.adoptable(root, &base.base)?,
         };
         if let Some(id) = id {
-            mark_primary(vault.state_directory, &id, &base.base)?;
+            mark_primary(vault.state_directory, &id, &Owner::from(base))?;
         }
         Ok(())
     }
@@ -82,19 +83,29 @@ impl VaultRecords {
     ///
     /// # Errors
     ///
-    /// Refuses to choose between two.
+    /// Refuses to choose between two, and to answer while a database that a marker speaks for the base with cannot be
+    /// used: nothing may then be made or taken in its place.
     pub(super) fn adoptable(&self, root: VaultRootId, base: &str) -> Result<Option<DatabaseId>, RecordIssue> {
         let (vault, _) = self
             .vault(root)
             .ok_or_else(|| RecordIssue::UnreadableDeclaration { base: base.to_owned() })?;
         let mut candidates = vault.databases_owned_by(base);
-        if candidates.is_empty() {
+        let unusable = {
+            let (vault, mut catalogue) = self.catalogue(root)?;
+            catalogue.watch(base);
+            catalogue.refresh(vault, Concern::Path(base));
+            catalogue.unusable_speaking(vault, base)?.is_some()
+        };
+        if candidates.is_empty() && !unusable {
             return Ok(None);
         }
         // A base renamed since it was last written to still names this path in its database, and may not be known.
         let (vault, mut catalogue) = self.catalogue(root)?;
         catalogue.search_again();
         catalogue.refresh(vault, Concern::Every);
+        if let Some(issue) = catalogue.unusable_speaking(vault, base)? {
+            return Err(issue);
+        }
         candidates.retain(|id| {
             !catalogue
                 .bases()

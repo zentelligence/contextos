@@ -26,6 +26,22 @@ use crate::record_read::RecordFailure;
 use crate::record_view::RecordsBelow;
 use crate::{Filesystem, FsError};
 
+/// What a move took with it, which is what has to go back if the store cannot take the move in.
+pub(crate) struct Carried {
+    pub(crate) outcome: MoveOutcome,
+    /// Whether anything on disk moved.
+    pub(crate) files: bool,
+    pub(crate) records: MovedRecords,
+}
+
+/// The records a move moved in the store.
+#[derive(Clone, Copy)]
+pub(crate) enum MovedRecords {
+    None,
+    One,
+    Folder,
+}
+
 impl Filesystem {
     pub(crate) fn delete_records(
         &self,
@@ -157,7 +173,7 @@ impl Filesystem {
         request: &MoveMutation,
         source: &Path,
         destination: &Path,
-    ) -> Result<Option<MoveOutcome>, FsError> {
+    ) -> Result<Option<Carried>, FsError> {
         let outcome = MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
@@ -174,9 +190,13 @@ impl Filesystem {
         };
         if let Some(companion) = store.check_move(request).map_err(failed)? {
             self.move_pair(store, request, &companion, source, destination)?;
-            return Ok(Some(MoveOutcome {
-                companion: Some(companion),
-                ..outcome
+            return Ok(Some(Carried {
+                outcome: MoveOutcome {
+                    companion: Some(companion),
+                    ..outcome
+                },
+                files: true,
+                records: MovedRecords::None,
             }));
         }
         if store.entry(&request.source).map_err(failed)?.is_some() {
@@ -186,7 +206,11 @@ impl Filesystem {
             require_free(store, &request.destination, destination)?;
             let note = source.is_file() && store.custody(&request.source).map_err(failed)? != NoteCustody::Foreign;
             self.move_with_files(request, note, source, destination, || store.move_record(request))?;
-            return Ok(Some(outcome));
+            return Ok(Some(Carried {
+                outcome,
+                files: note,
+                records: MovedRecords::One,
+            }));
         }
         if source.is_file() {
             if scope_of(store, &request.destination)?.is_some() {
@@ -214,7 +238,67 @@ impl Filesystem {
         }
         require_free(store, &request.destination, destination)?;
         self.move_with_files(request, on_disk, source, destination, || store.move_folder(request))?;
-        Ok(Some(outcome))
+        Ok(Some(Carried {
+            outcome,
+            files: on_disk,
+            records: MovedRecords::Folder,
+        }))
+    }
+
+    /// Tells the store that a move is done, and moves back whatever went when it cannot take that in.
+    pub(crate) fn take_move_in(
+        store: &dyn RecordStore,
+        request: &MoveMutation,
+        carried: &Carried,
+    ) -> Result<(), FsError> {
+        let Err(error) = store.moved(request) else {
+            return Ok(());
+        };
+        let back = MoveMutation {
+            source: request.destination.clone(),
+            destination: request.source.clone(),
+            ..request.clone()
+        };
+        let source: &Path = (&request.source).into();
+        let destination: &Path = (&request.destination).into();
+        let mut left = None;
+        if carried.files {
+            // Records stay with files that cannot go back, so nothing more is moved.
+            fs::rename(destination, source).map_err(|restore| FsError::LeftMoved {
+                path: source.to_path_buf(),
+                at: destination.to_path_buf(),
+                cause: format!("{error}; {restore}"),
+            })?;
+            if let Some((from, to)) = &carried.outcome.companion {
+                let (from, to): (&Path, &Path) = (from.into(), to.into());
+                left = fs::rename(to, from).err().map(|restore| FsError::LeftMoved {
+                    path: from.to_path_buf(),
+                    at: to.to_path_buf(),
+                    cause: format!("{error}; {restore}"),
+                });
+            }
+        }
+        let records = match carried.records {
+            MovedRecords::None => Ok(()),
+            MovedRecords::One => store.move_record(&back).map(|_| ()),
+            MovedRecords::Folder => store.move_folder(&back).map(|_| ()),
+        };
+        if let Err(restore) = records {
+            left = Some(FsError::RecordsLeftMoved {
+                path: source.to_path_buf(),
+                at: destination.to_path_buf(),
+                cause: format!("{error}; {restore}"),
+            });
+        }
+        if let Err(restore) = store.moved(&back) {
+            tracing::warn!(code = %restore, "a record store could not take a move back in");
+        }
+        Err(left.unwrap_or_else(|| {
+            FsError::from(RecordFailure {
+                path: &request.source,
+                error,
+            })
+        }))
     }
 
     /// Moves a file together with the companion a store names for it, both or neither. Both destinations are checked

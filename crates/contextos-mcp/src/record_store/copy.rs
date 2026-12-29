@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 use contextos_core::{Clock, VaultRootId};
 use contextos_records::{
     CopyChanges, DatabaseId, DatabaseRole, NewDatabase, NoteCopy, Owner, RecordDatabase, RecordsError, SqliteRecords,
-    database_summary,
+    database_summary, unmark,
 };
 
 use super::VaultRecords;
@@ -96,6 +96,8 @@ impl VaultRecords {
         let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::Stamp {
             base: base.base.clone(),
         })?;
+        // Confirmed still a copy, so a marker left by a promotion that stopped short must not outlast it.
+        unmark(vault.state_directory, &id)?;
         self.stamp(
             vault,
             Stamp {

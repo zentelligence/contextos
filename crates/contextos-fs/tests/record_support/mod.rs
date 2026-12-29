@@ -31,6 +31,7 @@ struct State {
     records: BTreeMap<String, (String, i64)>,
     revision: i64,
     refuse_mutations: bool,
+    refuse_folder_delete: bool,
     unusable: Option<String>,
     custody: BTreeMap<String, NoteCustody>,
     /// The file the store says must move along with whatever is moved.
@@ -42,6 +43,21 @@ struct State {
     before_folder_delete: Option<Hook>,
     /// A folder without which the records cannot be told, as when what declares them lies in it.
     needs: Option<std::path::PathBuf>,
+    /// How the store refuses to take in a move.
+    refused_move: Option<RefusedMove>,
+    /// Each move the store was told of, as its source and destination.
+    moved: Vec<(String, String)>,
+}
+
+/// How a store refuses to take in a move, and what has happened by the time the files are to go back.
+#[derive(Clone, Debug)]
+pub enum RefusedMove {
+    /// Nothing else has changed.
+    Only,
+    /// The records can no longer be changed either.
+    RecordsStuck,
+    /// Something has since been made at this place, so the files cannot go back.
+    Occupied(std::path::PathBuf),
 }
 
 struct Hook(Box<dyn Fn() + Send>);
@@ -76,7 +92,7 @@ fn refusal() -> RecordStoreError {
     RecordStoreError::Refused {
         code: "records/database-busy",
         message: "the record database is in use".to_owned(),
-        remediation: "Retry once the other process has finished.",
+        remediation: "Retry once the other process has finished.".into(),
     }
 }
 
@@ -104,6 +120,11 @@ impl MemoryRecords {
         self.state().refuse_mutations = true;
     }
 
+    /// Makes the store refuse to remove a folder's records, once whatever was to happen before that has.
+    pub fn refuse_folder_delete(&self) {
+        self.state().refuse_folder_delete = true;
+    }
+
     /// Makes the store refuse to list the folder `folder` (vault-relative).
     pub fn refuse_folder(&self, folder: &str) {
         self.state().unusable = Some(folder.to_owned());
@@ -117,6 +138,15 @@ impl MemoryRecords {
     /// Says what becomes of the file at `path`.
     pub fn assign(&self, path: &str, custody: NoteCustody) {
         self.state().custody.insert(path.to_owned(), custody);
+    }
+
+    /// Makes the store refuse to take in the next move.
+    pub fn refuse_moved(&self, how: RefusedMove) {
+        self.state().refused_move = Some(how);
+    }
+
+    pub fn moves_told(&self) -> Vec<(String, String)> {
+        self.state().moved.clone()
     }
 
     pub fn calls(&self) -> usize {
@@ -280,6 +310,11 @@ impl RecordStore for MemoryRecords {
         if let Some(hook) = &state.before_folder_delete {
             (hook.0)();
         }
+        if state.refuse_folder_delete {
+            return Err(RecordStoreError::AlreadyExists {
+                path: request.path.portable_relative(),
+            });
+        }
         if state.needs.as_ref().is_none_or(|folder| folder.is_dir()) {
             state.records.retain(|path, _| !path.starts_with(&below));
         }
@@ -289,6 +324,23 @@ impl RecordStore for MemoryRecords {
             trashed: false,
             warnings: Vec::new(),
         })
+    }
+
+    fn moved(&self, request: &MoveMutation) -> Result<(), RecordStoreError> {
+        let mut state = self.state();
+        state.moved.push((
+            request.source.portable_relative(),
+            request.destination.portable_relative(),
+        ));
+        match state.refused_move.take() {
+            None => return Ok(()),
+            Some(RefusedMove::Only) => {}
+            Some(RefusedMove::RecordsStuck) => state.refuse_mutations = true,
+            Some(RefusedMove::Occupied(place)) => {
+                std::fs::create_dir_all(place.join("since")).map_err(|_| refusal())?;
+            }
+        }
+        Err(refusal())
     }
 
     fn move_folder(&self, request: &MoveMutation) -> Result<MoveOutcome, RecordStoreError> {

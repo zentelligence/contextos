@@ -125,7 +125,7 @@ impl RecordVault {
     pub fn markers(&self) -> Result<Vec<(String, String)>, BoxError> {
         Ok(contextos_records::primaries(self.state.path())?
             .into_iter()
-            .map(|marker| (marker.id.as_ref().to_owned(), marker.base))
+            .map(|marker| (marker.id.as_ref().to_owned(), marker.owner.base))
             .collect())
     }
 }

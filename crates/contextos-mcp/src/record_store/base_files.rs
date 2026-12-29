@@ -5,12 +5,12 @@
 use std::path::Path;
 
 use contextos_core::{DeleteMode, DeleteMutation, MoveMutation, RecordStoreError, VaultPath, VaultRootId};
-use contextos_records::{DatabaseId, DatabaseRole, database_ids, database_summary};
+use contextos_records::{DatabaseId, DatabaseRole, PrimaryMarker, database_ids, database_summary, primaries, unmark};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
 use super::declaration::{Declaration, DeclaringVault, HeldId, SidecarFacts, sidecar_of};
-use super::discovery::{discover, unpaired_notes};
+use super::discovery::{discover, exists_exactly, unpaired_notes};
 use super::error::RecordIssue;
 use super::identity::holds;
 
@@ -38,6 +38,7 @@ impl VaultRecords {
             for below in discover(on_disk) {
                 let base = format!("{}/{below}", source.relative);
                 self.check_carried(&source, &base, kept)?;
+                self.check_followers(source.root, &base)?;
             }
             return Ok(None);
         }
@@ -47,6 +48,9 @@ impl VaultRecords {
         let from = &source.relative;
         if has_extension(from, "base") {
             self.check_named(source.root, from)?;
+            if same_vault && has_extension(&to, "base") {
+                self.check_followers(source.root, from)?;
+            }
             let sidecar = sidecar_of(from);
             let Some(facts) = source.vault.sidecar_facts(&sidecar).filter(SidecarFacts::is_sqlite) else {
                 return Ok(None);
@@ -113,6 +117,33 @@ impl VaultRecords {
                 }
             } else {
                 self.check_stranded_removal(&target, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// As the record store port's `deleted`. A base taken away by a tool with its database emptied has no records
+    /// left to guard, so its marker goes, and no longer refuses another base over its folder. Done only once the
+    /// `.base` file has gone, so that a delete that fails leaves the marker as it was.
+    pub(super) fn retire_markers(&self, request: &DeleteMutation) -> Result<(), RecordIssue> {
+        let path = request.path.portable_relative();
+        if !(has_extension(&path, "base") || request.mode == DeleteMode::HardRecursive) {
+            return Ok(());
+        }
+        let Some((vault, _)) = self.vault(request.path.root_id()) else {
+            return Ok(());
+        };
+        let folder = format!("{path}/");
+        for PrimaryMarker { id, owner } in primaries(vault.state_directory)? {
+            let gone = (owner.base == path || owner.base.starts_with(&folder))
+                && !exists_exactly(vault.root.path(), &owner.base);
+            if !gone {
+                continue;
+            }
+            let emptied = matches!(vault.summary(&id), Ok(Some(summary))
+                if summary.role == DatabaseRole::Primary && !summary.holds_records && summary.owner.base == owner.base);
+            if emptied {
+                unmark(vault.state_directory, &id)?;
             }
         }
         Ok(())

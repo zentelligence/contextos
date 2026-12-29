@@ -1,27 +1,48 @@
-//! Bases whose sidecar names no database, or calls it a copy, while a marker says they have a primary one that cannot
-//! be used. Such a base is refused: served as a base of notes, a new base, or a copy to build again, it would show
-//! records it does not have and assign their keys again.
+//! Which bases a database's marker speaks for, and what that means for them.
 //!
-//! Markers are read only for those bases. A base whose sidecar names its database never consults them, since a folder
-//! index reads thousands of records one at a time.
+//! A marker names its database's base and records folder. It speaks for a base unless the base's sidecar names that very
+//! database as its primary store, when
+//!
+//! - the marker names the base's own path, or
+//! - the base the marker names is no longer in the vault and the marker's folder is this base's folder.
+//!
+//! A marker whose database another base's sidecar names does not speak for a base, with two exceptions. It names the
+//! base's own path, and the base claims the marker's folder, has notes in its folder, or has counted keys: it may be
+//! the original and the other a copy of it. Or the base it names has gone, and no base holding the database claims the
+//! marker's folder: the base over that folder may be the original, renamed.
+//!
+//! A database that holds no record and has counted no key has nothing to lose once the base its marker names has gone,
+//! so it is passed over for any other base.
+//!
+//! When a marker speaks for a base, a database that is only a copy says nothing. A primary that can be read is adopted by
+//! a base whose sidecar names none and whose path it records as its owner. Otherwise the base is refused, for reads,
+//! writes, and server start: served as a base of notes, a new base, or a copy to build again, it would show records it
+//! does not have and assign their keys again.
+//!
+//! A base whose sidecar names its database as primary consults no marker, since a folder index reads thousands of records
+//! one at a time.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{DatabaseId, PrimaryMarker, RecordsError, database_summary, marker_files, primaries};
+use contextos_obsidian::{BaseSidecar, FrontmatterDocument};
+use contextos_records::{
+    DatabaseId, DatabaseRole, DatabaseSummary, PrimaryMarker, RecordsError, marker_files, primaries,
+};
 
-use super::super::declaration::{Declaration, Declared, DeclaringVault, SqliteBase, sidecar_of};
-use super::super::discovery::unpaired_notes;
+use super::super::declaration::{Declaration, Declared, DeclaringVault, Ownership, SqliteBase, sidecar_of};
+use super::super::discovery::exists_exactly;
 use super::super::error::RecordIssue;
+use super::super::scan::{Place, holds_notes};
 use super::{Catalogue, Concern};
 
 /// The refusal of one base, standing in place of what the base itself declares.
 #[derive(Debug)]
 pub(super) struct Marked {
     pub(super) declared: Declared,
-    /// The marked database that cannot be used, or `None` when the markers themselves could not be read.
+    /// The database a marker speaks for the base with, or `None` when the markers themselves could not be read.
     database: Option<DatabaseId>,
 }
 
@@ -36,6 +57,8 @@ pub(super) struct Markers {
 pub(crate) struct MarkedBase {
     pub(crate) issue: Arc<RecordIssue>,
     pub(crate) database: Option<DatabaseId>,
+    /// Whether that database cannot be used, which is the one case a rebuild can lift.
+    pub(crate) unusable: bool,
     /// What the base declares, when its sidecar still declares SQLite as its primary store.
     pub(crate) sqlite: Option<Arc<SqliteBase>>,
 }
@@ -43,8 +66,18 @@ pub(crate) struct MarkedBase {
 /// A base whose sidecar does not settle which database is its own.
 struct Candidate {
     base: String,
-    /// The id the sidecar calls a copy.
-    copy_of: Option<DatabaseId>,
+    /// The id the sidecar holds, though not as a primary's.
+    named: Option<DatabaseId>,
+    /// Whether the sidecar names it as the primary store.
+    primary: bool,
+}
+
+/// A database a marker speaks for a base with, and what it says of itself, or the code of why it cannot.
+struct Speaking {
+    id: DatabaseId,
+    /// The base the marker names, when that is another than the one asked about, and so one no longer in the vault.
+    gone: Option<String>,
+    summary: Result<DatabaseSummary, &'static str>,
 }
 
 impl Catalogue {
@@ -62,6 +95,7 @@ impl Catalogue {
             _ => None,
         });
         Some(MarkedBase {
+            unusable: issue.lacks_database(),
             issue: Arc::clone(issue),
             database: marked.database.clone(),
             sqlite,
@@ -93,26 +127,189 @@ impl Catalogue {
             }
         };
         for candidate in candidates {
-            let mut unusable = unusable(vault, &candidate, &markers, &self.unread_databases);
-            if unusable.is_empty() {
+            let mut speaking = self.speaking(vault, &candidate, &markers);
+            if self.refusal(&candidate, &speaking).is_none() {
                 continue;
             }
             // Another base may hold the database: one renamed, or made, since the vault was last looked through.
             if !refused.contains(&candidate.base) {
                 self.search(vault);
+                self.read_bases(vault, Concern::Every);
+                self.mark_copies(vault);
+                speaking = self.speaking(vault, &candidate, &markers);
             }
-            self.read_bases(vault, Concern::Every);
-            self.mark_copies(vault);
-            unusable.retain(|(id, _)| !self.held_by_another(&candidate.base, id));
-            if let Some((id, code)) = unusable.into_iter().next() {
-                let issue = RecordIssue::Marked {
-                    base: candidate.base.clone(),
-                    database: id.as_ref().to_owned(),
-                    code,
-                };
+            if let Some((issue, id)) = self.refusal(&candidate, &speaking) {
                 self.refuse(candidate.base, Arc::new(issue), Some(id));
             }
         }
+    }
+
+    /// The databases, other than copies, that markers speak for the candidate with. Only these are opened.
+    fn speaking(&self, vault: DeclaringVault<'_>, candidate: &Candidate, markers: &[PrimaryMarker]) -> Vec<Speaking> {
+        markers
+            .iter()
+            // A marker does not speak against the sidecar that names its own database as the primary.
+            .filter(|marker| !(candidate.primary && candidate.named.as_ref() == Some(&marker.id)))
+            .filter(|marker| self.speaks(vault, &candidate.base, marker.owner.base == candidate.base, marker))
+            .filter_map(|marker| {
+                let summary = match self.unread_databases.get(&marker.id) {
+                    Some(code) => Err(*code),
+                    None => match vault.summary(&marker.id) {
+                        Ok(Some(summary)) if summary.role == DatabaseRole::Secondary => return None,
+                        Ok(Some(summary)) => Ok(summary),
+                        Ok(None) => Err("records/database-missing"),
+                        Err(error) => Err(error.code()),
+                    },
+                };
+                let gone = (marker.owner.base != candidate.base).then(|| marker.owner.base.clone());
+                let nothing_to_lose =
+                    matches!(&summary, Ok(summary) if !summary.holds_records && !summary.counted_keys);
+                if gone.is_some() && nothing_to_lose {
+                    return None;
+                }
+                Some(Speaking {
+                    gone,
+                    id: marker.id.clone(),
+                    summary,
+                })
+            })
+            .collect()
+    }
+
+    /// The databases whose markers name the base that was at `origin` and speak for it at `base`, where it is now.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the markers cannot be read.
+    pub(crate) fn spoken_for(
+        &mut self,
+        vault: DeclaringVault<'_>,
+        base: &str,
+        origin: &str,
+    ) -> Result<Vec<DatabaseId>, RecordsError> {
+        let markers = self.markers(vault)?;
+        Ok(markers
+            .iter()
+            .filter(|marker| marker.owner.base == origin && self.speaks(vault, base, true, marker))
+            .map(|marker| marker.id.clone())
+            .collect())
+    }
+
+    /// Whether the marker speaks for the base at `base`, told without opening its database. `named` says that it names
+    /// that base.
+    fn speaks(&self, vault: DeclaringVault<'_>, base: &str, named: bool, marker: &PrimaryMarker) -> bool {
+        let folder = self
+            .bases
+            .get(base)
+            .and_then(|watched| watched.declared.as_ref()?.folder.as_ref());
+        let same_folder = folder.is_some_and(|folder| folder.path == marker.owner.folder);
+        if !(named || same_folder && !exists_exactly(vault.root.path(), &marker.owner.base)) {
+            return false;
+        }
+        if !self.held_by_another(base, &marker.id) {
+            return true;
+        }
+        if !named {
+            return !self.claimed_by_a_holder(base, &marker.id, &marker.owner.folder);
+        }
+        same_folder
+            || counts_keys(vault, base)
+            || folder.is_some_and(|folder| holds_notes(self, vault.root.path(), Place { base, folder }))
+    }
+
+    /// Whether a base other than the one at `base` names the database `id` and itself claims `folder`. A base refused
+    /// for having left that folder claims it only for the database's sake.
+    fn claimed_by_a_holder(&self, base: &str, id: &DatabaseId, folder: &str) -> bool {
+        self.bases.iter().any(|(other, watched)| {
+            other != base
+                && watched.declared.as_ref().is_some_and(|declared| {
+                    let left = matches!(&declared.declaration, Declaration::Unusable(issue)
+                        if matches!(issue.as_ref(), RecordIssue::FolderChanged { .. }));
+                    declared.id.as_ref() == Some(id)
+                        && !left
+                        && declared.folder.as_ref().is_some_and(|held| held.path == folder)
+                })
+        })
+    }
+
+    /// Why the candidate is refused for what markers speak for it with, and the database that says so.
+    fn refusal(&self, candidate: &Candidate, speaking: &[Speaking]) -> Option<(RecordIssue, DatabaseId)> {
+        let base = || candidate.base.clone();
+        let unusable = speaking.iter().find_map(|speaking| {
+            let code = speaking.summary.as_ref().err()?;
+            Some((speaking, *code))
+        });
+        if let Some((speaking, code)) = unusable {
+            let database = speaking.id.as_ref().to_owned();
+            let issue = match &speaking.gone {
+                Some(gone) => RecordIssue::Orphaned {
+                    base: base(),
+                    gone: gone.clone(),
+                    database,
+                    code,
+                    readable: false,
+                },
+                None => RecordIssue::Marked {
+                    base: base(),
+                    database,
+                    code,
+                },
+            };
+            return Some((issue, speaking.id.clone()));
+        }
+        let first = speaking.first()?;
+        let adopted = speaking.len() == 1
+            && candidate.named.is_none()
+            && first
+                .summary
+                .as_ref()
+                .is_ok_and(|summary| summary.owner.base == candidate.base)
+            && !self.held_by_another(&candidate.base, &first.id);
+        // A stranded sidecar of the database refuses its folder already, and says what to put right.
+        let stranded = self.stranded.values().any(|stranded| {
+            stranded.id.as_ref() == Some(&first.id)
+                && stranded.folder.as_ref().map(|folder| &folder.path) == self.folder_of(&candidate.base)
+        });
+        if adopted || stranded {
+            return None;
+        }
+        let database = first.id.as_ref().to_owned();
+        let issue = match &first.gone {
+            _ if speaking.len() > 1 => RecordIssue::DatabaseAmbiguous { base: base() },
+            Some(gone) => RecordIssue::Orphaned {
+                base: base(),
+                gone: gone.clone(),
+                database,
+                code: "records/database-unnamed",
+                readable: true,
+            },
+            None => RecordIssue::DatabaseUnnamed { base: base(), database },
+        };
+        Some((issue, first.id.clone()))
+    }
+
+    /// Why nothing may be made or adopted for the base at `base`: a database that a marker speaks for it with cannot
+    /// be used.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the markers cannot be read.
+    pub(crate) fn unusable_speaking(
+        &mut self,
+        vault: DeclaringVault<'_>,
+        base: &str,
+    ) -> Result<Option<RecordIssue>, RecordsError> {
+        let markers = self.markers(vault)?;
+        let candidate = Candidate {
+            base: base.to_owned(),
+            named: None,
+            primary: false,
+        };
+        let speaking = self.speaking(vault, &candidate, &markers);
+        Ok(self
+            .refusal(&candidate, &speaking)
+            .map(|(issue, _)| issue)
+            .filter(RecordIssue::lacks_database))
     }
 
     /// Every marker, read again only when one was added, removed, or replaced: a base of notes asks at each of its
@@ -144,9 +341,10 @@ impl Catalogue {
             .iter()
             .filter_map(|(base, watched)| {
                 let declared = watched.declared.as_ref()?;
-                let settled = declared.copy
-                    || matches!(declared.declaration, Declaration::Unusable(_))
-                    || (declared.id.is_some() && !declared.marked_copy);
+                // A copy is judged too: a marker may name a database of its own that its sidecar should name instead.
+                let settled = matches!(declared.declaration, Declaration::Unusable(_))
+                    || matches!(&declared.declaration, Declaration::Sqlite(sqlite)
+                        if sqlite.ownership == Ownership::Recorded && !declared.marked_copy);
                 if settled || watched.seen[0].is_none() || !concern.touches(base, declared) {
                     return None;
                 }
@@ -155,7 +353,8 @@ impl Catalogue {
                 }
                 Some(Candidate {
                     base: base.clone(),
-                    copy_of: declared.id.clone(),
+                    named: declared.id.clone(),
+                    primary: matches!(declared.declaration, Declaration::Sqlite(_)) && !declared.marked_copy,
                 })
             })
             .collect()
@@ -183,7 +382,8 @@ impl Catalogue {
         })
     }
 
-    fn held_by_another(&self, base: &str, id: &DatabaseId) -> bool {
+    /// Whether the sidecar of a base other than the one at `base` names the database `id`.
+    pub(crate) fn held_by_another(&self, base: &str, id: &DatabaseId) -> bool {
         self.bases.iter().any(|(other, watched)| {
             other != base
                 && watched
@@ -214,7 +414,7 @@ impl Catalogue {
         }
     }
 
-    fn folder_of(&self, base: &str) -> Option<&str> {
+    fn folder_of(&self, base: &str) -> Option<&String> {
         let folder = self.bases.get(base)?.declared.as_ref()?.folder.as_ref()?;
         Some(&folder.path)
     }
@@ -236,52 +436,11 @@ impl Catalogue {
     }
 }
 
-/// The marked databases that count for the candidate and cannot be used, each with the code of why. One that can be
-/// read says for itself what it is.
-fn unusable(
-    vault: DeclaringVault<'_>,
-    candidate: &Candidate,
-    markers: &[PrimaryMarker],
-    unread: &BTreeMap<DatabaseId, &'static str>,
-) -> Vec<(DatabaseId, &'static str)> {
-    let has_sidecar = vault.root.path().join(sidecar_of(&candidate.base)).is_file();
-    let mut beside = None;
-    markers
-        .iter()
-        .filter_map(|marker| {
-            let own = marker.base == candidate.base || candidate.copy_of.as_ref() == Some(&marker.id);
-            if !own && has_sidecar {
-                return None;
-            }
-            let code = match unread.get(&marker.id) {
-                Some(code) => code,
-                None => match database_summary(vault.state_directory, &marker.id) {
-                    Ok(Some(_)) => return None,
-                    Ok(None) => "records/database-missing",
-                    Err(error) => error.code(),
-                },
-            };
-            // A base renamed without its sidecar has none, and the one left beside it names the database.
-            let named = own
-                || beside
-                    .get_or_insert_with(|| ids_left_beside(vault, &candidate.base))
-                    .contains(&marker.id);
-            named.then(|| (marker.id.clone(), code))
-        })
-        .collect()
-}
-
-/// The database ids named by notes in the base's folder of files that have no `.base` file beside them.
-fn ids_left_beside(vault: DeclaringVault<'_>, base: &str) -> BTreeSet<DatabaseId> {
-    let parent = Path::new(base).parent().and_then(Path::to_str).unwrap_or_default();
-    let prefix = if parent.is_empty() {
-        String::new()
-    } else {
-        format!("{parent}/")
-    };
-    unpaired_notes(&vault.root.path().join(parent))
-        .into_iter()
-        .filter(|note| !note.contains('/'))
-        .filter_map(|note| vault.sidecar_facts(&format!("{prefix}{note}"))?.id().cloned())
-        .collect()
+/// Whether the sidecar of the base at `base` has counted any key.
+fn counts_keys(vault: DeclaringVault<'_>, base: &str) -> bool {
+    vault
+        .text(&sidecar_of(base))
+        .and_then(|(text, _)| FrontmatterDocument::try_from(text.as_str()).ok())
+        .and_then(|document| BaseSidecar::try_from(document.frontmatter()).ok())
+        .is_some_and(|sidecar| sidecar.series().iter().any(|series| series.last_id() > 0))
 }

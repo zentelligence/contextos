@@ -327,3 +327,36 @@ async fn an_unmanaged_vault_has_its_record_databases_checked() -> Result<(), Box
     assert_eq!(rebuild(&server, true).await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_journal_still_to_be_played_back_is_reported_and_left_to_be_played() -> Result<(), BoxError> {
+    let vault = books(WITHOUT_NOTES).await?;
+    let server = server(&vault)?;
+    let mut journal = database_path(&vault)?.into_os_string();
+    journal.push("-journal");
+    std::fs::write(journal, [1_u8; 64])?;
+
+    let found = looked(&vault, &server, "record_database_unreadable").await?;
+
+    assert!(
+        text(&found, "message").contains("records/database-interrupted"),
+        "{found}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dry_run_rebuild_leaves_a_journal_still_to_be_played_back() -> Result<(), BoxError> {
+    let vault = books(WITHOUT_NOTES).await?;
+    let server = server(&vault)?;
+    let mut journal = database_path(&vault)?.into_os_string();
+    journal.push("-journal");
+    std::fs::write(journal, [1_u8; 64])?;
+    let before = record_state(&vault)?;
+
+    let outcomes = rebuild(&server, true).await?;
+
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(record_state(&vault)?, before, "the state changed");
+    Ok(())
+}

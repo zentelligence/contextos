@@ -122,7 +122,9 @@ impl VaultRecords {
         };
         // A base refused for its marker is rebuilt under the marker's id, while its sidecar still declares what the
         // database holds.
-        let marked = marked.and_then(|marked| marked.database.zip(marked.sqlite));
+        let marked = marked
+            .filter(|marked| marked.unusable)
+            .and_then(|marked| marked.database.zip(marked.sqlite));
         let declared = match &marked {
             Some((_, sqlite)) => Some((Declaration::Sqlite(Arc::clone(sqlite)), false)),
             None => declared,
@@ -222,7 +224,7 @@ impl VaultRecords {
         verify(&base, &records, &scanned)?;
         records.promote().map_err(database)?;
         drop(records);
-        mark_primary(vault.state_directory, &replacement.id, &replacement.base).map_err(database)?;
+        mark_primary(vault.state_directory, &replacement.id, &Owner::from(base.as_ref())).map_err(database)?;
         let kept = replacement.install(&HostFiles).map_err(database)?;
         // What was held to be said of the lost database no longer holds.
         self.unreported

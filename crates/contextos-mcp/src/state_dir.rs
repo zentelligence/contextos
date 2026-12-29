@@ -27,9 +27,12 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use contextos_core::{PathError, VaultRoot, VaultRootInput, VaultSet};
 use contextos_host::HostFolders;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::config::{Config, ConfigError, VaultConfig};
 
 /// Typed failure resolving a vault's derived-state directory.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -57,6 +60,51 @@ pub(crate) fn resolve_state_directory(
         Some(path) => Ok(vault_root.join(path)),
         None => default_state_directory(vault_root),
     }
+}
+
+/// The vaults a configuration names, with the folders holding their databases sealed.
+impl TryFrom<&Config> for VaultSet {
+    type Error = ConfigError;
+
+    fn try_from(value: &Config) -> Result<Self, Self::Error> {
+        let roots = value
+            .vaults
+            .iter()
+            .map(|vault| {
+                VaultRoot::try_from(VaultRootInput {
+                    path: vault.path.clone(),
+                    managed: vault.managed,
+                    name: vault.name.clone(),
+                })
+                .map_err(|source| ConfigError::VaultPath {
+                    path: vault.path.clone(),
+                    source,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        VaultSet::try_from(roots)
+            .and_then(|set| sealing_databases(set, &value.vaults))
+            .map_err(|source| ConfigError::VaultSet { source })
+    }
+}
+
+/// `set` with the folders that hold each vault's databases sealed, which matters for a state directory inside a vault:
+/// a database there is a file of the vault, and closing one opened as a file drops the locks SQLite holds on it.
+///
+/// # Errors
+///
+/// Returns why a folder cannot be resolved.
+fn sealing_databases(mut set: VaultSet, vaults: &[VaultConfig]) -> Result<VaultSet, PathError> {
+    for vault in vaults {
+        // A state directory that cannot be found holds no database, and the server says so when it needs one.
+        let Ok(state) = resolve_state_directory(vault.state_directory.as_deref(), &vault.path) else {
+            continue;
+        };
+        for folder in ["records", "rebuild"] {
+            set = set.sealing(&state.join(folder))?;
+        }
+    }
+    Ok(set)
 }
 
 fn default_state_directory(vault_root: &Path) -> Result<PathBuf, StateDirError> {

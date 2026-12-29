@@ -5,11 +5,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use contextos_core::VaultRootId;
-use contextos_records::{DatabaseCondition, DatabaseId, DatabaseRole, database_ids, inspect_database};
+use contextos_records::{
+    DatabaseCondition, DatabaseId, DatabaseRole, PrimaryMarker, database_ids, inspect_database, primaries,
+};
 
 use super::VaultRecords;
 use super::catalogue::{Concern, MarkedBase};
-use super::declaration::{Declaration, SqliteBase};
+use super::declaration::{Declaration, DeclaringVault, SqliteBase};
+use super::discovery::exists_exactly;
 use super::error::{RecordIssue, Unfit};
 
 /// How a primary database is lost.
@@ -49,7 +52,7 @@ pub(crate) enum DatabaseFinding {
         sidecar: String,
     },
     Unnamed {
-        base: String,
+        issue: Arc<RecordIssue>,
     },
     Ambiguous {
         base: String,
@@ -66,6 +69,12 @@ pub(crate) enum DatabaseFinding {
     ImportIncomplete {
         base: String,
         unfit: Unfit,
+    },
+    /// A database whose marker names a base that is no longer in the vault, and that no base names.
+    Orphaned {
+        database: DatabaseId,
+        gone: String,
+        condition: DatabaseCondition,
     },
     /// A database that no base names.
     Unused {
@@ -90,6 +99,39 @@ struct Entry {
     copy: bool,
     /// What a marker holds against the base.
     marked: Option<MarkedBase>,
+}
+
+/// The databases in the state directory, or none when it cannot be listed.
+fn listed(state_directory: &std::path::Path) -> BTreeSet<DatabaseId> {
+    database_ids(state_directory).unwrap_or_else(|error| {
+        tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
+        BTreeSet::default()
+    })
+}
+
+/// The markers left with their base gone, other than those of the databases already told of.
+fn orphans(
+    vault: DeclaringVault<'_>,
+    state_directory: &std::path::Path,
+    told: &BTreeSet<DatabaseId>,
+) -> Result<Vec<DatabaseFinding>, RecordIssue> {
+    let mut findings = Vec::new();
+    for PrimaryMarker { id, owner } in primaries(state_directory).map_err(RecordIssue::from)? {
+        if told.contains(&id) || exists_exactly(vault.root.path(), &owner.base) {
+            continue;
+        }
+        let condition = inspect_database(state_directory, &id);
+        // A copy holds nothing its notes do not, and is no more than unused.
+        if matches!(&condition, DatabaseCondition::Sound(summary) if summary.role == DatabaseRole::Secondary) {
+            continue;
+        }
+        findings.push(DatabaseFinding::Orphaned {
+            database: id,
+            gone: owner.base,
+            condition,
+        });
+    }
+    Ok(findings)
 }
 
 impl VaultRecords {
@@ -119,6 +161,8 @@ impl VaultRecords {
         })?;
         let mut report = DatabaseReport::default();
         let mut named = BTreeSet::new();
+        // Databases already told of with their marker, or held by a base.
+        let mut told = BTreeSet::new();
         // Bases whose databases are spoken for although no sidecar names them.
         let mut claiming = BTreeSet::new();
         for Entry {
@@ -129,8 +173,12 @@ impl VaultRecords {
             marked,
         } in entries
         {
+            told.extend(id.clone());
             named.extend(id);
             if let Some(marked) = marked {
+                if matches!(marked.issue.as_ref(), RecordIssue::Orphaned { readable: true, .. }) {
+                    told.extend(marked.database.clone());
+                }
                 named.extend(marked.database.clone());
                 claiming.insert(base.clone());
                 report
@@ -151,7 +199,9 @@ impl VaultRecords {
                             sidecar: sidecar.clone(),
                         }),
                         RecordIssue::DatabaseUnnamed { .. } => {
-                            report.findings.push(DatabaseFinding::Unnamed { base });
+                            report.findings.push(DatabaseFinding::Unnamed {
+                                issue: Arc::clone(&issue),
+                            });
                         }
                         RecordIssue::FolderChanged { folder, .. } => {
                             report.findings.push(DatabaseFinding::FolderChanged {
@@ -172,10 +222,13 @@ impl VaultRecords {
                 }
             }
         }
-        let databases = database_ids(&state_directory).unwrap_or_else(|error| {
-            tracing::warn!(kind = %error.kind(), "the record databases could not be listed");
-            BTreeSet::default()
-        });
+        let databases = listed(&state_directory);
+        for finding in orphans(vault, &state_directory, &told)? {
+            if let DatabaseFinding::Orphaned { database, .. } = &finding {
+                named.insert(database.clone());
+            }
+            report.findings.push(finding);
+        }
         for database in databases.difference(&named) {
             let condition = inspect_database(&state_directory, database);
             let claimed =
@@ -251,6 +304,13 @@ impl VaultRecords {
         marked: MarkedBase,
         state_directory: &std::path::Path,
     ) -> Result<DatabaseFinding, RecordIssue> {
+        match marked.issue.as_ref() {
+            RecordIssue::DatabaseUnnamed { .. } | RecordIssue::Orphaned { readable: true, .. } => {
+                return Ok(DatabaseFinding::Unnamed { issue: marked.issue });
+            }
+            RecordIssue::DatabaseAmbiguous { .. } => return Ok(DatabaseFinding::Ambiguous { base }),
+            _ => {}
+        }
         let Some((database, sqlite)) = marked.database.zip(marked.sqlite) else {
             return Ok(DatabaseFinding::Refused {
                 base,
