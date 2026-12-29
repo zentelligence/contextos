@@ -91,10 +91,10 @@ async fn a_template_without_columns_refuses_the_folder() -> Result<(), BoxError>
 }
 
 #[tokio::test]
-async fn a_secondary_store_is_not_supported_yet() -> Result<(), BoxError> {
+async fn a_secondary_store_other_than_notes_beside_sqlite_is_refused() -> Result<(), BoxError> {
     for declaration in [
-        "primary: sqlite\nsecondary: notes\ntemplate: '[[templates/reading]]'\n",
         "secondary: sqlite\ntemplate: '[[templates/reading]]'\n",
+        "primary: notes\nsecondary: notes\n",
     ] {
         let vault = RecordVault::declared(declaration)?;
 

@@ -28,7 +28,7 @@ pub(crate) enum RecordIssue {
     },
     #[error("{base} keeps records in sqlite, but its filters name no folder for them")]
     NoFolder { base: String },
-    #[error("{base} declares a secondary record store, which is not supported yet")]
+    #[error("{base} declares a secondary record store that is not supported yet")]
     SecondaryUnsupported { base: String },
     #[error("{base} is the events base, whose records cannot be kept in sqlite")]
     EventsUnsupported { base: String },
@@ -99,7 +99,9 @@ impl RecordIssue {
             Self::NoFolder { .. } => {
                 "Give the .base's own filters a folder with file.inFolder(\"...\") or file.folder == \"...\", or remove primary: sqlite from its sidecar, and retry."
             }
-            Self::SecondaryUnsupported { .. } => "Remove secondary from the sidecar, or set it to none, and retry.",
+            Self::SecondaryUnsupported { .. } => {
+                "Set secondary to none, or to notes beside primary: sqlite, and retry."
+            }
             Self::EventsUnsupported { .. } => "Remove primary and secondary from the events base's sidecar, and retry.",
             Self::Template { .. } => "Correct the template the sidecar's template link names, and retry.",
             Self::TemplateColumns { source, .. } | Self::Columns(source) => source.remediation(),

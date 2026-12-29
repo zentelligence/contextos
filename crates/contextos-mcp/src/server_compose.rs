@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contextos_core::{
-    FirstReportedCreation, LocalClockInput, OperationRouter, OperationRouterConfig, OperatorTimeZone, RecordStore,
-    VaultPath, VaultPathInput, VaultRootId, VaultSet,
+    Clock, FirstReportedCreation, LocalClockInput, OperationRouter, OperationRouterConfig, OperatorTimeZone,
+    RecordStore, VaultPath, VaultPathInput, VaultRootId, VaultSet,
 };
 use contextos_fs::{
     FileNameIndex, Filesystem, FilesystemConfig, FilesystemService, FsLimits, RoutedFilesystemServiceConfig,
@@ -19,7 +19,7 @@ use contextos_search::{RecordSource, VaultSearchService};
 use crate::commit_schedule::{TokioScheduler, VersionCollection};
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
-use crate::record_store::{DerivedReads, VaultRecords, VaultRecordsConfig};
+use crate::record_store::{DerivedReads, NoteRouter, VaultRecords, VaultRecordsConfig};
 use crate::server::{
     IndexCollection, MAX_INDEXED_FILES, ManagedGit, ManagedIndexService, ManagedOperationLog, OperationLogCollection,
     Purpose, RoutedMutationService, SearchCollection, SearchUnavailable, SubstrateRouter, VaultClock,
@@ -113,13 +113,19 @@ pub(crate) fn record_reader(config: &Config, roots: &VaultSet) -> Result<RecordS
     Ok(record_source(&records, roots))
 }
 
-/// The write pipeline tools mutate through, which the record store is given for its own sidecar writes.
+/// The write pipeline tools mutate through, which the record store is given for its own sidecar writes. A server that
+/// goes on to serve first finishes the generated notes an earlier run left to do.
 pub(crate) fn record_mutations(
-    records: &VaultRecords,
+    records: &Arc<VaultRecords>,
     tools: &Filesystem,
     clock: &VaultClock,
     router: &SubstrateRouter,
+    purpose: Purpose,
 ) -> Arc<RoutedMutationService> {
+    let router = NoteRouter {
+        records: Arc::clone(records),
+        services: router.clone(),
+    };
     let mutations = Arc::new(RoutedMutationService::from(RoutedFilesystemServiceConfig {
         filesystem: tools
             .clone()
@@ -128,6 +134,9 @@ pub(crate) fn record_mutations(
         services: router.clone(),
     }));
     records.write_through(&mutations);
+    if purpose == Purpose::Serve {
+        router.finish_notes(clock.now());
+    }
     mutations
 }
 

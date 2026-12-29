@@ -4,7 +4,9 @@
 //! Each entry point is reached only after the confinement and server-owned checks, and returns `None` when the
 //! mutation is an ordinary one of files. A file at a record's path is a note generated from the record: it shares the
 //! record's fate on a move or delete, so that nothing is left at a path the caller has emptied. The derived file is
-//! always dealt with first and the store last, so a failure part way never costs the record.
+//! always dealt with first and the store last, so a failure part way never costs the record. A store that writes the
+//! notes itself says which files those are ([`NoteCustody`]): it removes them once their records are gone, so that
+//! text written into one is kept first, and any other file at a record's path is left where it is.
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use contextos_core::{
     AppendMutation, AppendOutcome, ContentHash, CreateDirectoryMutation, CreateDirectoryOutcome, DeleteMode,
-    DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, RecordStore, RecordText, VaultPath, VaultPathInput,
-    VaultRootId, WriteContent, WriteMutation, WriteOutcome,
+    DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, RecordStore, RecordText, VaultPath,
+    VaultPathInput, VaultRootId, WriteContent, WriteMutation, WriteOutcome,
 };
 use walkdir::WalkDir;
 
@@ -47,7 +49,8 @@ impl Filesystem {
         };
         let failed = |error| FsError::from_store(&request.path, error);
         if let Some(record) = store.read(&request.path).map_err(failed)? {
-            self.discard_record(&request.path, &record, request.mode, target)?;
+            let custody = store.custody(&request.path).map_err(failed)?;
+            self.discard_record(&request.path, &record, request.mode, custody, target)?;
             store.delete(request).map_err(failed)?;
             return Ok(Some(outcome));
         }
@@ -60,32 +63,58 @@ impl Filesystem {
             });
         }
         let on_disk = target.is_dir();
+        let mut kept = HashSet::new();
         if on_disk {
             require_removable(target)?;
+            kept = self.kept_below(store, &request.path, target)?;
         }
         store.delete_folder(request).map_err(failed)?;
         if on_disk {
-            fs::remove_dir_all(target).map_err(|source| FsError::DeletePath {
-                path: target.to_path_buf(),
-                source,
-            })?;
+            remove_folder(target, &kept)?;
         }
         Ok(Some(outcome))
     }
 
+    /// The files below the folder `path` that outlast its deletion here: the notes the store removes itself, and the
+    /// files at its records' paths that it did not write.
+    fn kept_below(
+        &self,
+        store: &dyn RecordStore,
+        path: &VaultPath,
+        folder: &Path,
+    ) -> Result<HashSet<PathBuf>, FsError> {
+        let records = self.records_below(path)?;
+        let held: HashSet<PathBuf> = records.files().map(|(below, _)| PathBuf::from(below)).collect();
+        let mut kept = HashSet::new();
+        for below in files_below(folder) {
+            let below = below?;
+            let Ok(file) = self.path_below(path, &below) else {
+                continue;
+            };
+            let custody = store
+                .custody(&file)
+                .map_err(|error| FsError::from_store(&file, error))?;
+            if custody == NoteCustody::Generated || (custody == NoteCustody::Foreign && held.contains(&below)) {
+                kept.insert(folder.join(below));
+            }
+        }
+        Ok(kept)
+    }
+
     /// Does what must be done before a record leaves the store: keeps a copy in the platform trash when the delete
-    /// is recoverable, and disposes of the note generated from it.
+    /// is recoverable, and disposes of the file at its path when that shares its fate.
     fn discard_record(
         &self,
         path: &VaultPath,
         record: &RecordText,
         mode: DeleteMode,
+        custody: NoteCustody,
         target: &Path,
     ) -> Result<(), FsError> {
-        let note = target.is_file();
+        let note = custody == NoteCustody::Follows && target.is_file();
         match mode {
             DeleteMode::Trash => {
-                self.trash_record_text(path, record, target)?;
+                self.trash_copy(path, record.content.as_bytes())?;
                 if note {
                     trash(target, target)?;
                 }
@@ -101,10 +130,15 @@ impl Filesystem {
         Ok(())
     }
 
-    /// Sends a file holding the record's text, named as the record, to the platform trash. It is made inside the
-    /// vault so that it reaches the same trash as the vault's files, rather than that of a temporary file system
-    /// which may not outlive a restart.
-    fn trash_record_text(&self, path: &VaultPath, record: &RecordText, target: &Path) -> Result<(), FsError> {
+    /// Sends a file holding `content`, named as the file at `path`, to the platform trash, leaving that file as it
+    /// is. The copy is made inside the vault so that it reaches the same trash as the vault's files, rather than that
+    /// of a temporary file system which may not outlive a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed failure when the copy cannot be made or trashed.
+    pub fn trash_copy(&self, path: &VaultPath, content: &[u8]) -> Result<(), FsError> {
+        let target: &Path = path.into();
         let failed = |source| FsError::CreateTemporary {
             path: target.to_path_buf(),
             source,
@@ -121,9 +155,7 @@ impl Filesystem {
             .map_err(failed)?;
         let copy = holder.path().join(name);
         let mut file = fs::File::create(&copy).map_err(failed)?;
-        file.write_all(record.content.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(failed)?;
+        file.write_all(content).and_then(|()| file.sync_all()).map_err(failed)?;
         drop(file);
         trash(&copy, target)
     }
@@ -148,7 +180,7 @@ impl Filesystem {
                 return Err(unsupported());
             }
             require_free(store, &request.destination, destination)?;
-            let note = source.is_file();
+            let note = source.is_file() && store.custody(&request.source).map_err(failed)? != NoteCustody::Foreign;
             self.move_with_files(request, note, source, destination, || store.move_record(request))?;
             return Ok(Some(outcome));
         }
@@ -513,6 +545,32 @@ fn require_removable(folder: &Path) -> Result<(), FsError> {
                 path: directory,
                 source: std::io::ErrorKind::PermissionDenied.into(),
             });
+        }
+    }
+    Ok(())
+}
+
+/// Removes the folder with everything below it but the files in `kept` and the folders that hold them.
+fn remove_folder(folder: &Path, kept: &HashSet<PathBuf>) -> Result<(), FsError> {
+    let failed = |source| FsError::DeletePath {
+        path: folder.to_path_buf(),
+        source,
+    };
+    if kept.is_empty() {
+        return fs::remove_dir_all(folder).map_err(failed);
+    }
+    for entry in WalkDir::new(folder).follow_links(false).contents_first(true) {
+        let entry = entry.map_err(|source| FsError::WalkDirectory {
+            path: folder.to_path_buf(),
+            source,
+        })?;
+        if entry.file_type().is_dir() {
+            match fs::remove_dir(entry.path()) {
+                Err(source) if source.kind() != std::io::ErrorKind::DirectoryNotEmpty => return Err(failed(source)),
+                _ => {}
+            }
+        } else if !kept.contains(entry.path()) {
+            fs::remove_file(entry.path()).map_err(failed)?;
         }
     }
     Ok(())

@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contextos_core::{
-    Clock, ContentHash, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, Origin, RecordEntry,
-    RecordScope, RecordStore, RecordStoreError, RecordText, VaultPath, VaultPathInput, VaultRoot, VaultRootId,
-    VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
+    Clock, ContentHash, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin,
+    RecordEntry, RecordScope, RecordStore, RecordStoreError, RecordText, VaultPath, VaultPathInput, VaultRoot,
+    VaultRootId, VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::{Filesystem, FilesystemConfig, FilesystemService, FilesystemServiceConfig, FsLimits};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ struct State {
     revision: i64,
     refuse_mutations: bool,
     unusable: Option<String>,
+    custody: BTreeMap<String, NoteCustody>,
     calls: usize,
 }
 
@@ -92,6 +93,11 @@ impl MemoryRecords {
         self.state().unusable = Some(folder.to_owned());
     }
 
+    /// Says what becomes of the file at `path`.
+    pub fn assign(&self, path: &str, custody: NoteCustody) {
+        self.state().custody.insert(path.to_owned(), custody);
+    }
+
     pub fn calls(&self) -> usize {
         self.state().calls
     }
@@ -107,6 +113,11 @@ impl MemoryRecords {
 }
 
 impl RecordStore for MemoryRecords {
+    fn custody(&self, path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
+        let held = self.state().custody.get(&path.portable_relative()).copied();
+        Ok(held.unwrap_or_default())
+    }
+
     fn scope(&self, path: &VaultPath) -> Result<Option<RecordScope>, RecordStoreError> {
         self.state().calls += 1;
         let relative = path.portable_relative();

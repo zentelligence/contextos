@@ -90,6 +90,8 @@ pub(super) struct SqliteBase {
     pub(super) stamped: bool,
     /// Whether the sidecar counts any record written before there was a database.
     pub(super) assigned: bool,
+    /// Whether every record is also written as a note at its path.
+    pub(super) notes: bool,
 }
 
 /// Where a base keeps its records.
@@ -224,10 +226,13 @@ impl Refusal {
 impl From<&Map<String, Value>> for StorageKeys {
     fn from(frontmatter: &Map<String, Value>) -> Self {
         let named = |key| frontmatter.get(key).map(Value::as_str);
-        if !matches!(named("secondary"), None | Some(Some("none"))) {
-            return Self::Refused(Refusal::Secondary);
+        let database_is_primary = !matches!(named("primary"), None | Some(Some("notes")));
+        match named("secondary") {
+            None | Some(Some("none")) => {}
+            Some(Some("notes")) if database_is_primary => {}
+            _ => return Self::Refused(Refusal::Secondary),
         }
-        if !matches!(named("primary"), None | Some(Some("notes"))) {
+        if database_is_primary {
             return Self::Primary;
         }
         if frontmatter.contains_key(DATABASE_CREATED) {
@@ -283,6 +288,7 @@ fn sqlite_base(
             columns,
             stamped: frontmatter.contains_key(DATABASE_CREATED),
             assigned: sidecar.series().iter().any(|series| series.last_id() > 0),
+            notes: sidecar.storage().secondary() == Some(DeclaredStore::Notes),
         },
         template,
     ))

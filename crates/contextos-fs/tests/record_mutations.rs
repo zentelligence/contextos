@@ -1,6 +1,6 @@
 mod record_support;
 
-use contextos_core::{AppendMutation, CreateDirectoryMutation, DeleteMode, Origin};
+use contextos_core::{AppendMutation, CreateDirectoryMutation, DeleteMode, NoteCustody, Origin};
 use contextos_fs::{EditFileRequest, FsError, ServerOwnedFolder, TextEdit};
 use record_support::{TestResult, Vault, code, hash, tool};
 
@@ -357,6 +357,45 @@ fn a_recursive_delete_removes_records_and_files_below_a_folder() -> TestResult {
 }
 
 #[test]
+fn files_the_store_looks_after_outlast_the_deletion_of_their_records() -> TestResult {
+    let vault = seeded()?;
+    vault.records.seed("memory/readings/deep/other.md", "o\n");
+    vault.file(RECORD, "note")?;
+    vault.file("memory/readings/deep/other.md", "someone else's")?;
+    vault.file("memory/readings/notes.txt", "n")?;
+    vault.records.assign(RECORD, NoteCustody::Generated);
+    vault
+        .records
+        .assign("memory/readings/deep/other.md", NoteCustody::Foreign);
+
+    vault.delete("memory/readings", DeleteMode::HardRecursive)?;
+
+    assert_eq!(vault.records.paths(), Vec::<String>::new());
+    assert!(vault.disk(RECORD).exists());
+    assert!(vault.disk("memory/readings/deep/other.md").exists());
+    assert!(!vault.disk("memory/readings/notes.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn a_foreign_file_at_a_record_path_stays_when_the_record_is_moved_or_deleted() -> TestResult {
+    let vault = seeded()?;
+    vault.records.seed("memory/readings/two.md", "t\n");
+    vault.file(RECORD, "mine")?;
+    vault.file("memory/readings/two.md", "mine")?;
+    vault.records.assign(RECORD, NoteCustody::Foreign);
+    vault.records.assign("memory/readings/two.md", NoteCustody::Foreign);
+
+    vault.rename(RECORD, "memory/readings/moved.md")?;
+    vault.delete("memory/readings/two.md", DeleteMode::Hard)?;
+
+    assert!(vault.disk(RECORD).exists());
+    assert!(vault.disk("memory/readings/two.md").exists());
+    assert!(!vault.disk("memory/readings/moved.md").exists());
+    Ok(())
+}
+
+#[test]
 fn a_recursive_delete_the_store_refuses_removes_no_file() -> TestResult {
     let vault = seeded()?;
     vault.file("memory/readings/notes.txt", "n")?;
@@ -518,5 +557,31 @@ fn files_outside_every_store_are_changed_as_usual() -> TestResult {
     assert_eq!(std::fs::read_to_string(vault.disk("memory/plain.md"))?, "plain");
     assert!(!vault.disk("memory/loose").exists());
     assert_eq!(vault.records.paths(), [RECORD]);
+    Ok(())
+}
+
+#[test]
+fn a_note_saved_since_it_was_looked_at_is_neither_overwritten_nor_removed() -> TestResult {
+    let vault = Vault::new()?;
+    let path = vault.path("notes/a.md")?;
+    vault.file("notes/a.md", "saved just now")?;
+    let looked_at = hash("generated");
+
+    for refused in [
+        vault.filesystem.write_note(&path, b"next", Some(&looked_at)),
+        vault.filesystem.write_note(&path, b"next", None),
+        vault.filesystem.remove_note(&path, &looked_at),
+    ] {
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(vault.disk("notes/a.md"))?, "saved just now");
+    }
+
+    vault
+        .filesystem
+        .write_note(&path, b"next", Some(&hash("saved just now")))?;
+    assert_eq!(std::fs::read_to_string(vault.disk("notes/a.md"))?, "next");
+    vault.filesystem.remove_note(&path, &hash("next"))?;
+    assert!(!vault.disk("notes/a.md").exists());
+    vault.filesystem.remove_note(&path, &hash("next"))?;
     Ok(())
 }

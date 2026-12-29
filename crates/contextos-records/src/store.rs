@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::columns::ID;
+use crate::exports;
 use crate::{ColumnType, RecordColumns, RecordColumnsError, RecordsError};
 
 /// The layout of the tables below, kept in `user_version`.
@@ -125,8 +126,8 @@ pub fn database_files(state_directory: &Path) -> std::io::Result<BTreeSet<PathBu
 /// An open record database.
 #[derive(Debug)]
 pub struct SqliteRecords {
-    connection: Connection,
-    base: String,
+    pub(crate) connection: Connection,
+    pub(crate) base: String,
     columns: RecordColumns,
 }
 
@@ -336,14 +337,18 @@ impl SqliteRecords {
     /// Returns [`RecordsError::NotFound`] when `from` holds none, and [`RecordsError::DuplicatePath`] when `to` holds
     /// another.
     pub fn move_record(&mut self, from: &str, to: &str) -> Result<(), RecordsError> {
-        let changed = self
-            .connection
+        let base = &self.base;
+        let failed = |source| storage_error(base, source);
+        let transaction = self.connection.transaction().map_err(failed)?;
+        let changed = transaction
             .execute("UPDATE records SET _path = ? WHERE _path = ?", params![to, from])
-            .map_err(|source| self.refused(to, source))?;
+            .map_err(|source| write_error(base, to, source))?;
         if changed == 0 {
+            drop(transaction);
             return Err(self.not_found(from));
         }
-        Ok(())
+        exports::move_row(&transaction, from, to).map_err(failed)?;
+        transaction.commit().map_err(failed)
     }
 
     /// Moves every record below the folder `from` to the same place below `to`, all or none, returning how many.
@@ -359,6 +364,7 @@ impl SqliteRecords {
             .map(|entry| entry.path)
             .filter(|path| path.starts_with(&below))
             .collect();
+        let noted = self.paths_below(from)?;
         let transaction = self
             .connection
             .transaction()
@@ -368,6 +374,11 @@ impl SqliteRecords {
             transaction
                 .execute("UPDATE records SET _path = ? WHERE _path = ?", params![target, path])
                 .map_err(|source| write_error(&self.base, &target, source))?;
+        }
+        // Notes left without records lie in the folder too, and their rows go where the folder takes them.
+        for path in &noted {
+            let target = format!("{to}/{}", &path[below.len()..]);
+            exports::move_row(&transaction, path, &target).map_err(|source| storage_error(&self.base, source))?;
         }
         transaction
             .commit()
@@ -424,10 +435,6 @@ impl SqliteRecords {
             base: self.base.clone(),
             path: path.to_owned(),
         }
-    }
-
-    fn refused(&self, path: &str, source: rusqlite::Error) -> RecordsError {
-        write_error(&self.base, path, source)
     }
 
     /// Every column a write sets, in the order [`Self::stored_values`] gives them.
@@ -518,7 +525,7 @@ fn key_parts(id: &str) -> Option<(&str, i64)> {
 }
 
 /// A moment as text, keeping its offset and every fraction of a second.
-fn time_text(moment: OffsetDateTime) -> String {
+pub(crate) fn time_text(moment: OffsetDateTime) -> String {
     moment.format(&Rfc3339).unwrap_or_else(|_| moment.to_string())
 }
 
@@ -552,8 +559,10 @@ fn lay_out(connection: &Connection, database: &RecordDatabase) -> rusqlite::Resu
          CREATE TABLE declared (name TEXT NOT NULL PRIMARY KEY, type TEXT NOT NULL) STRICT;
          CREATE TABLE records (_path TEXT NOT NULL PRIMARY KEY COLLATE NOCASE, {}, _body TEXT NOT NULL, \
              _content_hash TEXT NOT NULL, _size INTEGER NOT NULL, _created TEXT NOT NULL, _modified TEXT NOT NULL, \
-             _revision INTEGER NOT NULL DEFAULT 0) STRICT;",
-        fields.join(", ")
+             _revision INTEGER NOT NULL DEFAULT 0) STRICT;
+         {}",
+        fields.join(", "),
+        exports::TABLE
     ))?;
     connection.execute(
         "INSERT INTO owner (base, revision) VALUES (?, 0)",
@@ -675,7 +684,7 @@ fn write_error(base: &str, path: &str, source: rusqlite::Error) -> RecordsError 
     }
 }
 
-fn storage_error(base: &str, source: rusqlite::Error) -> RecordsError {
+pub(crate) fn storage_error(base: &str, source: rusqlite::Error) -> RecordsError {
     let base = base.to_owned();
     match source.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => RecordsError::Busy { base },

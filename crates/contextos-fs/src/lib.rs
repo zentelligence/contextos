@@ -9,6 +9,7 @@ pub mod host_file;
 mod host_lock;
 pub mod links;
 mod mutate;
+mod note_file;
 mod read;
 #[cfg(test)]
 mod read_fixture;
@@ -36,6 +37,7 @@ pub use mutate::{
     EditFileRequest, EditFileResult, FilesystemService, FilesystemServiceConfig, RoutedFilesystemServiceConfig,
     TextEdit,
 };
+pub use note_file::NoteFile;
 pub use read::{
     Attachment, AttachmentRequest, Filesystem, FilesystemConfig, FsLimits, GuardsAtomicWrites, LineRange,
     MAX_ATTACHMENT_BYTES, ReadLimit, ReadManyRequest, ReadManyResult, ReadTextRequest, ReadTextResult,

@@ -10,14 +10,16 @@ mod database;
 mod declaration;
 mod error;
 mod note;
+mod notes;
+mod router;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, Origin, RecordEntry, RecordListing,
-    RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet,
-    WriteMutation, WriteOutcome, frontmatter_timestamp,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry,
+    RecordListing, RecordScope, RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId,
+    VaultSet, WriteMutation, WriteOutcome, frontmatter_timestamp,
 };
 use contextos_fs::{Filesystem, ReadTextRequest};
 use contextos_obsidian::FrontmatterDocument;
@@ -29,6 +31,7 @@ use self::database::{DatabaseOf, Databases};
 use self::declaration::{DATABASE_CREATED, Declaration, Declared, DeclaringVault, Folder, SqliteBase, sidecar_of};
 pub(crate) use self::error::RecordIssue;
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
+pub(crate) use self::router::NoteRouter;
 use crate::server::{RoutedMutationService, VaultClock};
 
 /// What the record store is built from.
@@ -49,6 +52,7 @@ pub(crate) struct VaultRecords {
     clock: VaultClock,
     vaults: Vec<(PathBuf, Mutex<Catalogue>)>,
     databases: Databases,
+    unreported: Mutex<notes::Unreported>,
     /// The write pipeline, which the sidecar stamp goes through. Weak, since the pipeline reads through this store.
     writer: OnceLock<Weak<RoutedMutationService>>,
 }
@@ -81,6 +85,7 @@ impl From<VaultRecordsConfig> for VaultRecords {
                 .map(|directory| (directory, Mutex::default()))
                 .collect(),
             databases: Databases::default(),
+            unreported: Mutex::default(),
             writer: OnceLock::new(),
         }
     }
@@ -178,6 +183,12 @@ impl VaultRecords {
             Ok(())
         } else {
             Err(RecordIssue::OutsideScope { base: relative, path }.into())
+        }
+    }
+
+    fn forget_catalogues(&self) {
+        for (_, catalogue) in &self.vaults {
+            *catalogue.lock().unwrap_or_else(PoisonError::into_inner) = Catalogue::default();
         }
     }
 
@@ -495,6 +506,10 @@ impl RecordStore for VaultRecords {
         Ok(Some(RecordScope::from(base.base.clone())))
     }
 
+    fn custody(&self, path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
+        self.note_custody(path)
+    }
+
     fn read(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {
         self.notice(path);
         let relative = path.portable_relative();
@@ -712,6 +727,10 @@ pub(crate) struct DerivedReads(pub(crate) Arc<VaultRecords>);
 impl RecordStore for DerivedReads {
     fn scope(&self, path: &VaultPath) -> Result<Option<RecordScope>, RecordStoreError> {
         self.0.scope(path)
+    }
+
+    fn custody(&self, path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
+        self.0.custody(path)
     }
 
     fn read(&self, path: &VaultPath) -> Result<Option<RecordText>, RecordStoreError> {

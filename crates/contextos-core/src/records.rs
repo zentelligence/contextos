@@ -111,6 +111,19 @@ pub enum RecordStoreError {
     },
 }
 
+/// What becomes of a file at a record's path when the record there is moved or deleted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NoteCustody {
+    /// It shares the record's fate, moved or removed with it.
+    #[default]
+    Follows,
+    /// It is a note the store wrote: it moves with its record, and the store removes it once the record is gone,
+    /// having first kept anything written into it since.
+    Generated,
+    /// The store writes notes and did not write this one, so it is left where it is.
+    Foreign,
+}
+
 /// A store of records addressed by vault path.
 ///
 /// The caller serialises mutations per vault. Every mutation is atomic: it takes full effect or none.
@@ -137,6 +150,15 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// Returns the store's failure when the record cannot be read.
     fn entry(&self, path: &VaultPath) -> Result<Option<RecordEntry>, RecordStoreError> {
         Ok(self.read(path)?.map(|record| record.entry))
+    }
+
+    /// What becomes of a file on disk at `path` when the record there is moved or deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure when it cannot tell, so that no file is touched.
+    fn custody(&self, _path: &VaultPath) -> Result<NoteCustody, RecordStoreError> {
+        Ok(NoteCustody::Follows)
     }
 
     /// Refuses to enumerate `folder` when it lies where a store holds records that it cannot serve, so that a base that

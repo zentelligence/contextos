@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::commit_schedule::VersionCollection;
 use crate::module::{ModuleContext, ModuleRegistry};
 use crate::projection_wiring::Projection;
-use crate::record_store::VaultRecords;
+use crate::record_store::{NoteRouter, VaultRecords};
 use crate::server_clock::ServerClock;
 use crate::server_compose as compose;
 pub use crate::server_error::{ServerBuildError, ShutdownFlushError};
@@ -96,7 +96,7 @@ pub(crate) type SubstrateRouter = OperationRouter<
     Projection,
     VaultEvents,
 >;
-pub(crate) type RoutedMutationService = FilesystemService<VaultClock, SubstrateRouter>;
+pub(crate) type RoutedMutationService = FilesystemService<VaultClock, NoteRouter>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IndexCollection {
@@ -352,7 +352,7 @@ impl ContextOsServer {
             projection: projection.clone(),
             events,
         });
-        let mutations = compose::record_mutations(&records, &tools, &clock, &router);
+        let mutations = compose::record_mutations(&records, &tools, &clock, &router, purpose);
         let module_router = Self::module_router(&modules)?;
         let resource_link_threshold_bytes = Self::resource_link_threshold_bytes(&value)?;
         let file_names = compose::file_name_indexes(&roots, &filesystem)?;
