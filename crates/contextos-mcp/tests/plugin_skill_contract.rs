@@ -46,11 +46,18 @@ const TOOL_FAMILIES: &[&str] = &[
     "vault",
 ];
 
-/// Identifiers that share a tool family's leading word but are not tools: a frontmatter property name, the name the
-/// skill uses for a fuller record tool it tells the agent to prefer if the catalogue ever lists it, the result
-/// field `doctor` and `doctor_resolve` use to name the vault a finding concerns, and the result field
-/// `fs_attach_file` uses to say its content has had its links expanded.
-const NON_TOOL_IDENTIFIERS: &[&str] = &["note_type", "base_record", "vault_name", "vault_path", "links_expanded"];
+/// Identifiers that share a tool family's leading word but are not tools: a frontmatter property name, the sidecar
+/// field that names a base's records, the name the skill uses for a fuller record tool it tells the agent to prefer if
+/// the catalogue ever lists it, the result field `doctor` and `doctor_resolve` use to name the vault a finding
+/// concerns, and the result field `fs_attach_file` uses to say its content has had its links expanded.
+const NON_TOOL_IDENTIFIERS: &[&str] = &[
+    "note_type",
+    "base_id",
+    "base_record",
+    "vault_name",
+    "vault_path",
+    "links_expanded",
+];
 
 fn catalogue_names() -> BTreeSet<String> {
     ContextOsServer::catalogue()

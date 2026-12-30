@@ -74,8 +74,8 @@ The server adds `base_id` to the sidecar to find the base's records. Leave it as
 If `bases.sqlite` is missing or damaged, its bases are refused rather than shown as empty, and `doctor` says so. In order of preference:
 
 1. Restore your backup. If the vault was moved, its key has changed: set `sqlite_directory` to the folder that holds its `bases.sqlite`.
-2. Otherwise, rebuild one base from its notes. Call `doctor_resolve` with `path` set to its `.base` file and `dry_run: true`, read what would be lost, and call it again without `dry_run` to go ahead.
+2. Otherwise, rebuild one base. Call `doctor_resolve` with `path` set to its `.base` file and `dry_run: true`, read what would be lost, and call it again without `dry_run` to go ahead.
 
-A rebuild loses every change made after a record's note was last written, and every record that has no note.
+From a damaged database, every base whose rows can all still be read is carried across as it was, and one that cannot be is refused until you rebuild it from its notes. From a missing one, each base is rebuilt from its notes, one at a time. A rebuild from notes loses every change made after a record's note was last written, and every record that has no note.
 
 Each refusal carries a stable code, a message, and a remediation that says what to do.
