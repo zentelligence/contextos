@@ -9,8 +9,8 @@ use super::ownership::Declared;
 use super::{Governing, VaultRecords, record_name};
 use contextos_core::{RecordEntry, RecordStanding, VaultPath, VaultRootId};
 
-/// A base that keeps records, or cannot be served, with the folder it names.
-pub(super) type DeclaredBase = (Option<Folder>, Result<Arc<SqliteBase>, Arc<RecordIssue>>);
+/// A base that keeps records, or cannot be served: the path of its file, and the folder it names.
+pub(super) type DeclaredBase = (String, Option<Folder>, Result<Arc<SqliteBase>, Arc<RecordIssue>>);
 
 /// The records below a folder, with the base they belong to.
 type RecordsOfBase = Option<(Arc<SqliteBase>, Vec<String>)>;
@@ -85,7 +85,7 @@ impl VaultRecords {
             folder.is_empty() || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
         };
         let mut standing = RecordStanding::default();
-        for (folder, declaration) in self.declared_bases(root)? {
+        for (_, folder, declaration) in self.declared_bases(root)? {
             let bears = folder.as_ref().is_none_or(|folder| {
                 folder.path == relative || within(&folder.path, relative) || within(relative, &folder.path)
             });
@@ -184,7 +184,7 @@ impl VaultRecords {
 pub(super) fn declared_in(catalogue: &Catalogue) -> Vec<DeclaredBase> {
     catalogue
         .bases()
-        .filter_map(|(_, declared)| {
+        .filter_map(|(path, declared)| {
             let folder = declared.folder.clone();
             let base = match &declared.declaration {
                 Declaration::Notes | Declaration::Copied(_) => return None,
@@ -216,7 +216,7 @@ pub(super) fn declared_in(catalogue: &Catalogue) -> Vec<DeclaredBase> {
                     }
                 }
             };
-            Some((folder, base))
+            Some((path.to_owned(), folder, base))
         })
         .collect()
 }

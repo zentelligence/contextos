@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use contextos_core::{FolderWalk, VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet};
+use contextos_core::{
+    FolderWalk, LeftOut, RecordStoreError, VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet,
+};
 use contextos_fs::{Filesystem, FolderSearch, FsError, ReadTextRequest, SearchFilesRequest};
 use contextos_obsidian::{
     QueryDefinition, QueryFormat, ScanRootHint, SortKey, compare_values, evaluate_filters, records_folder, render,
@@ -94,6 +96,8 @@ pub(crate) struct QueryOutcome {
     pub(crate) matched: usize,
     pub(crate) truncated: bool,
     pub(crate) diagnostics: Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
+    /// Why the first base left out could not be read, for a caller that must not decide anything without it.
+    pub(crate) left_out: Option<RecordStoreError>,
 }
 
 /// Runs one `base_query`: resolves the scan root (narrowing it to a
@@ -139,6 +143,7 @@ pub(crate) fn run(
         rows: mut matched,
         diagnostics,
         truncated: scan_truncated,
+        left_out,
     } = scan(
         filesystem,
         roots,
@@ -174,6 +179,7 @@ pub(crate) fn run(
         matched: matched_count,
         truncated,
         diagnostics,
+        left_out,
     })
 }
 
@@ -183,6 +189,33 @@ struct Scan {
     rows: Vec<MatchedRow>,
     diagnostics: Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
     truncated: bool,
+    /// As [`QueryOutcome::left_out`]; each such base also has its diagnostic.
+    left_out: Option<RecordStoreError>,
+}
+
+/// Where the filters show every match to lie.
+struct Hinted<'a> {
+    folder: &'a str,
+    includes_subfolders: bool,
+}
+
+/// A file named with no folder shows no folder to look in.
+struct NoFolderHinted;
+
+impl<'a> TryFrom<ScanRootHint<'a>> for Hinted<'a> {
+    type Error = NoFolderHinted;
+
+    fn try_from(hint: ScanRootHint<'a>) -> Result<Self, Self::Error> {
+        let (folder, includes_subfolders) = match hint {
+            ScanRootHint::Path(value) => (candidate_directory(value).ok_or(NoFolderHinted)?, false),
+            ScanRootHint::Folder(value) => (value, false),
+            ScanRootHint::InFolder(value) => (value, true),
+        };
+        Ok(Self {
+            folder,
+            includes_subfolders,
+        })
+    }
 }
 
 /// Enumerates markdown notes under the vault root, narrowed to a directory when [`scan_root_hint`] finds a safe one
@@ -198,11 +231,9 @@ fn scan(
     uses: BodyUses,
 ) -> Result<Scan, ToolError> {
     let vault_root = join_relative(roots, root_id, "")?;
-    let narrowing = scan_root_hint(filters).and_then(|hint| {
-        let directory = match hint {
-            ScanRootHint::Path(value) => candidate_directory(value),
-            ScanRootHint::Folder(value) | ScanRootHint::InFolder(value) => (!value.is_empty()).then_some(value),
-        }?;
+    let hinted = scan_root_hint(filters).and_then(|hint| Hinted::try_from(hint).ok());
+    let narrowing = hinted.as_ref().and_then(|hinted| {
+        let directory = (!hinted.folder.is_empty()).then_some(hinted.folder)?;
         let narrowed_root = join_relative(roots, root_id, directory).ok()?;
         Some((directory.to_owned(), narrowed_root))
     });
@@ -228,6 +259,7 @@ fn scan(
     let FolderSearch {
         paths: candidates,
         mut notes,
+        left_out,
     } = found;
     let mut paths = ScanPaths {
         roots,
@@ -248,7 +280,23 @@ fn scan(
     let candidates = &candidates[..candidates.len().min(MAX_SCANNED_FILES)];
 
     let mut rows = Vec::new();
-    let mut diagnostics = Vec::new();
+    // A base that no match could lie in has no bearing on the answer, even when the whole vault was read to find it.
+    let missed: Vec<&LeftOut> = left_out
+        .iter()
+        .filter(|base| {
+            hinted
+                .as_ref()
+                .is_none_or(|hinted| base.area.overlaps(hinted.folder, hinted.includes_subfolders))
+        })
+        .collect();
+    let mut diagnostics: Vec<_> = missed
+        .iter()
+        .map(|base| crate::tools::diagnostics::StructuredDiagnosticToolResult {
+            code: base.error.code().to_owned(),
+            path: base.base.clone(),
+            message: format!("the records of this base are not among these results: {}", base.error),
+        })
+        .collect();
     for candidate in candidates {
         let relative = format!("{prefix}{candidate}");
         // A record already read with its folder is taken as it is: nothing on disk is asked about.
@@ -264,7 +312,15 @@ fn scan(
                 walk,
                 path: &path,
             };
-            Note::read(&source)?
+            match Note::read(&source) {
+                // A file among the records of a base already named as left out is left out with them.
+                Err(ToolError::Filesystem(FsError::Record { .. }))
+                    if left_out.iter().any(|base| base.area.may_hold(&relative)) =>
+                {
+                    None
+                }
+                read => read?,
+            }
         };
         let Some(note) = note else {
             continue;
@@ -278,6 +334,7 @@ fn scan(
         rows,
         diagnostics,
         truncated,
+        left_out: missed.first().map(|base| base.error.clone()),
     })
 }
 
@@ -309,6 +366,13 @@ pub(crate) struct ScopeRecord {
     pub(crate) frontmatter: Map<String, Value>,
 }
 
+/// The notes a base's filters select, as far as they can be told.
+pub(crate) struct ScopeRecords {
+    pub(crate) records: Vec<ScopeRecord>,
+    /// Why a base whose records could be among them was left out, when one was.
+    pub(crate) left_out: Option<RecordStoreError>,
+}
+
 /// Every note `scope` (a base's own top-level filters) selects, evaluated by the same scan and filter engine as a
 /// view query and the id lookup, so "the records of a base" means one thing wherever it is asked: in a query, in a
 /// write-time uniqueness check, and in the doctor.
@@ -324,24 +388,30 @@ pub(crate) fn scope_records(
     roots: &VaultSet,
     root_id: VaultRootId,
     scope: Option<&Value>,
-) -> Result<Vec<ScopeRecord>, ToolError> {
+) -> Result<ScopeRecords, ToolError> {
     if scope.is_some_and(|filters| filters.to_string().contains(FILE_BACKLINKS_PROPERTY)) {
         return Err(ToolError::SearchDisabled);
     }
     validate_filters(scope)?;
-    let Scan { rows, truncated, .. } = scan(filesystem, roots, root_id, scope, None, false, BodyUses::from(scope))?;
+    let Scan {
+        rows,
+        truncated,
+        left_out,
+        ..
+    } = scan(filesystem, roots, root_id, scope, None, false, BodyUses::from(scope))?;
     if truncated {
         return Err(ToolError::Invalid(
             "the vault holds more notes than one base scan reads, so the base's records cannot be listed in full",
         ));
     }
-    Ok(rows
+    let records = rows
         .into_iter()
         .map(|row| ScopeRecord {
             path: row.path,
             frontmatter: row.frontmatter,
         })
-        .collect())
+        .collect();
+    Ok(ScopeRecords { records, left_out })
 }
 
 /// The most ids one lookup accepts.
@@ -411,6 +481,7 @@ pub(crate) fn lookup(
         rows,
         mut diagnostics,
         truncated,
+        ..
     } = scan(
         filesystem,
         roots,

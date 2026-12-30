@@ -16,7 +16,7 @@ pub enum RecordStore {
     /// Markdown notes in the vault, one per record.
     #[default]
     Notes,
-    /// Rows of a SQLite database in the vault's state directory.
+    /// Rows of the vault's one SQLite database, kept apart from the state directory, which may be deleted.
     Sqlite,
 }
 

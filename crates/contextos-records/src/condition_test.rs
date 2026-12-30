@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::test_support::{Readings, TestResult, code, open};
+use crate::test_support::{Readings, TestResult, bases, code, open};
 use crate::{Access, VaultDatabase};
 
 fn sqlite(state: &Path, sql: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -49,7 +49,7 @@ fn a_sound_database_tells_its_bases() -> TestResult {
 
     let found = inspect_database(readings.directory.path());
 
-    assert_eq!(found, DatabaseCondition::Sound(readings.database.bases()?));
+    assert_eq!(found, DatabaseCondition::Sound(bases(&readings.database)?));
     Ok(())
 }
 
@@ -134,7 +134,7 @@ fn looking_at_a_database_leaves_this_processes_write_lock_in_place() -> TestResu
             Ok(())
         }),
         ("bases", |readings| {
-            readings.database.bases()?;
+            bases(&readings.database)?;
             Ok(())
         }),
         ("record_paths", |readings| {
@@ -146,7 +146,7 @@ fn looking_at_a_database_leaves_this_processes_write_lock_in_place() -> TestResu
             Ok(())
         }),
         ("open to look", |readings| {
-            VaultDatabase::open(readings.directory.path(), Access::Look)?.bases()?;
+            bases(&VaultDatabase::open(readings.directory.path(), Access::Look)?)?;
             Ok(())
         }),
     ];

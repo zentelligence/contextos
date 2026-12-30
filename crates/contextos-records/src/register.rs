@@ -2,7 +2,7 @@
 //! permanent id, and by the path of its `.base` file as it stood at the last write.
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
 use crate::layout::{create_records, records_table};
 use crate::records::{held_columns, range_below};
@@ -211,18 +211,6 @@ impl VaultDatabase {
         records.set_role(base.role)?;
         transaction.commit().map_err(RecordsError::from)?;
         Ok(())
-    }
-
-    /// Returns every registered base, in path order, all as they stood at one moment.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage failure.
-    pub fn bases(&self) -> Result<Vec<BaseSummary>, RecordsError> {
-        let reading = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-        let listed = summaries(&reading)?;
-        reading.commit()?;
-        Ok(listed)
     }
 
     /// Returns every registered base, in path order, by one statement that looks into no base's records.

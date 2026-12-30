@@ -94,6 +94,9 @@ pub struct FolderListing {
     /// The frontmatter of the records among the entries, by file name. A file that is not among them is read by
     /// itself, which is also how any failure is told.
     pub fields: HashMap<String, Map<String, Value>>,
+    /// Why records directly in the folder are not among the entries because they cannot be read, so that a reader
+    /// keeping a copy of the folder leaves it as it is.
+    pub unread: Option<crate::RecordStoreError>,
 }
 
 /// Consumer-owned port for direct-child discovery.
@@ -117,6 +120,7 @@ pub trait ListsVault: Send + Sync {
         Ok(FolderListing {
             entries: self.list(path)?,
             fields: HashMap::new(),
+            unread: None,
         })
     }
 }

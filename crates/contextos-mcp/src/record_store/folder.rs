@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use contextos_core::{
-    FolderContents, FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordEntry, RecordForm, VaultPath,
-    VaultRootId,
+    FolderContents, FolderQuery, FolderRecords, HeldRecord, LeftOut, RecordContent, RecordEntry, RecordForm,
+    RecordStoreError, UnreadableRecords, VaultPath, VaultRootId,
 };
 use contextos_records::{FolderRead, RecordsError, StoredRecord, VaultDatabase};
 
 use super::catalogue::Concern;
 use super::claims::{declared_in, deepest, shown};
-use super::declaration::{Folder, SqliteBase};
+use super::declaration::{Folder, HeldId, SqliteBase};
 use super::error::RecordIssue;
 use super::note::{RecordFields, RenderedNote};
 use super::{VaultRecords, access};
@@ -32,6 +32,15 @@ pub(super) fn asking(base: &SqliteBase) {
     ASKED.with_borrow_mut(|asked| asked.push(base.base.clone()));
     #[cfg(not(test))]
     let _ = base;
+}
+
+/// What a base whose failure is the folder's own does to a reader of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Holder {
+    /// The read is refused.
+    Refuses,
+    /// It is left out as any other base is, for a reader that goes on to the files.
+    LeftOut,
 }
 
 /// One base to be read, and the part of the folder asked about that its records can lie in.
@@ -59,17 +68,23 @@ impl Folder {
 }
 
 impl VaultRecords {
-    /// Every record in the folder of `query` that a single read of its path would find.
-    pub(super) fn records_of_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordIssue> {
+    /// Every record in the folder of `query` that a single read of its path would find, with each base left out.
+    pub(super) fn records_of_folder(
+        &self,
+        query: &FolderQuery<'_>,
+        holder: Holder,
+    ) -> Result<FolderRecords, RecordIssue> {
         let root = query.folder.root_id();
         let asked = Folder {
             path: query.folder.portable_relative(),
             includes_subfolders: query.includes_subfolders,
         };
-        let reaching = self.reaching(root, &asked)?;
+        let mut reaching = self.reaching(root, &asked, holder)?;
+        let mut left_out = std::mem::take(&mut reaching.left_out);
         let found = self.of_each(
             root,
             &reaching,
+            &mut left_out,
             |wanted| (&wanted.folder.path, wanted.folder.includes_subfolders),
             VaultDatabase::read_folders,
         )?;
@@ -87,7 +102,10 @@ impl VaultRecords {
                 }
             }
         }
-        Ok(FolderRecords::Read(held))
+        Ok(FolderRecords::Read {
+            records: held,
+            left_out,
+        })
     }
 
     /// What a listing of `folder` shows of the records: those directly in it, and the names of the folders below
@@ -98,8 +116,15 @@ impl VaultRecords {
             path: folder.portable_relative(),
             includes_subfolders: true,
         };
-        let reaching = self.reaching(root, &asked)?;
-        let found = self.of_each(root, &reaching, |_| (&asked.path, true), VaultDatabase::list_folders)?;
+        let reaching = self.reaching(root, &asked, Holder::Refuses)?;
+        // A listing above an unreadable base is not refused and shows only what can be told.
+        let found = self.of_each(
+            root,
+            &reaching,
+            &mut Vec::new(),
+            |_| (&asked.path, true),
+            VaultDatabase::list_folders,
+        )?;
         let (vault, catalogue) = self.catalogue(root)?;
         let mut sidecars = Sidecars::from(vault.root.path());
         let mut contents = FolderContents::default();
@@ -128,36 +153,60 @@ impl VaultRecords {
     }
 
     /// The bases whose records can lie in the folder `asked` about, as they now stand.
-    fn reaching(&self, root: VaultRootId, asked: &Folder) -> Result<Reaching, RecordIssue> {
+    fn reaching(&self, root: VaultRootId, asked: &Folder, holder: Holder) -> Result<Reaching, RecordIssue> {
         let (_, catalogue) = self.refreshed(root, Concern::Every)?;
         // The base the folder itself lies in, whose failure is the folder's: it is never answered as empty.
-        let holder = deepest(&catalogue, |declared| {
+        let found = deepest(&catalogue, |declared| {
             declared
                 .folder
                 .as_ref()
                 .is_some_and(|folder| folder.covers(&asked.path))
-        })
-        .transpose()?
-        .flatten();
-        let wanted = declared_in(&catalogue)
-            .into_iter()
-            .filter_map(|(folder, base)| {
-                let folder = folder?.shared_with(asked)?;
-                Some(Wanted {
-                    base: base.ok()?,
-                    folder,
-                })
-            })
-            .collect();
-        Ok(Reaching { holder, wanted })
+        });
+        let holder = match holder {
+            Holder::Refuses => found.transpose()?.flatten(),
+            Holder::LeftOut => None,
+        };
+        let mut reaching = Reaching {
+            holder,
+            wanted: Vec::new(),
+            left_out: Vec::new(),
+        };
+        for (path, folder, base) in declared_in(&catalogue) {
+            let shared = folder.as_ref().and_then(|folder| folder.shared_with(asked));
+            match (base, shared) {
+                (Ok(base), Some(folder)) => reaching.wanted.push(Wanted { base, folder }),
+                (Err(issue), Some(folder)) => reaching.left_out.push(LeftOut {
+                    base: path,
+                    area: UnreadableRecords::from(folder),
+                    error: RecordStoreError::from(issue.as_ref()),
+                }),
+                // With no folder to tell by, a base that has been given an id may hold records anywhere.
+                (Err(issue), None)
+                    if folder.is_none()
+                        && catalogue
+                            .stated(&path)
+                            .is_some_and(|stated| stated.id != HeldId::Absent) =>
+                {
+                    reaching.left_out.push(LeftOut {
+                        base: path,
+                        area: UnreadableRecords::Anywhere,
+                        error: RecordStoreError::from(issue.as_ref()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(reaching)
     }
 
     /// Puts one `question` to the database about every reaching base that has records there, and pairs each with its
-    /// answer. A base that cannot be read is left out, unless it is the one the folder lies in.
+    /// answer. A base that cannot be read is added to `left_out`, unless it is the one the folder lies in, whose
+    /// failure is returned.
     fn of_each<'a, T>(
         &self,
         root: VaultRootId,
         reaching: &'a Reaching,
+        left_out: &mut Vec<LeftOut>,
         part: impl Fn(&'a Wanted) -> (&'a String, bool),
         question: impl FnOnce(&mut VaultDatabase, &[FolderRead<'_>]) -> Result<Vec<Result<T, RecordsError>>, RecordsError>,
     ) -> Result<Vec<(&'a Wanted, T)>, RecordIssue> {
@@ -166,7 +215,7 @@ impl VaultRecords {
             match self.registered_row(root, &wanted.base) {
                 Ok(Some(row)) => readable.push((wanted, row.id.clone())),
                 Ok(None) => {}
-                Err(issue) => reaching.leave_out(&wanted.base, issue)?,
+                Err(issue) => reaching.leave_out(wanted, issue, left_out)?,
             }
         }
         let Some((first, _)) = readable.first() else {
@@ -198,7 +247,10 @@ impl VaultRecords {
                 if reaching.holder.is_some() {
                     return Err(issue.about(&first.base.base));
                 }
-                unlisted(&issue);
+                let issue = Arc::new(issue);
+                for (wanted, _) in &readable {
+                    reaching.leave_out(wanted, RecordIssue::Held(Arc::clone(&issue)), left_out)?;
+                }
                 return Ok(Vec::new());
             }
         };
@@ -207,7 +259,7 @@ impl VaultRecords {
             match answer {
                 Ok(answer) => answered.push((*wanted, answer)),
                 Err(error) => {
-                    reaching.leave_out(&wanted.base, RecordIssue::from(error).about(&wanted.base.base))?;
+                    reaching.leave_out(wanted, RecordIssue::from(error).about(&wanted.base.base), left_out)?;
                 }
             }
         }
@@ -255,25 +307,38 @@ impl Sidecars<'_> {
 struct Reaching {
     holder: Option<Arc<SqliteBase>>,
     wanted: Vec<Wanted>,
+    /// The bases already known to be unreadable from what their files declare.
+    left_out: Vec<LeftOut>,
 }
 
 impl Reaching {
     /// Goes on without the records of `base`, unless it is the base the folder lies in. Records that are still notes
     /// are the files they are, so nothing is left out for them.
-    fn leave_out(&self, base: &SqliteBase, issue: RecordIssue) -> Result<(), RecordIssue> {
+    fn leave_out(&self, wanted: &Wanted, issue: RecordIssue, left_out: &mut Vec<LeftOut>) -> Result<(), RecordIssue> {
+        let base = &wanted.base.base;
         match issue {
             RecordIssue::ImportIncomplete { .. } => Ok(()),
-            issue if self.holder.as_ref().is_some_and(|holder| holder.base == base.base) => Err(issue),
+            issue if self.holder.as_ref().is_some_and(|holder| holder.base == *base) => Err(issue),
             issue => {
-                unlisted(&issue);
+                tracing::warn!(code = issue.code(), "the records of a base could not be listed");
+                left_out.push(LeftOut {
+                    base: base.clone(),
+                    area: UnreadableRecords::from(wanted.folder.clone()),
+                    error: RecordStoreError::from(&issue),
+                });
                 Ok(())
             }
         }
     }
 }
 
-fn unlisted(issue: &RecordIssue) {
-    tracing::warn!(code = issue.code(), "the records of a base could not be listed");
+impl From<Folder> for UnreadableRecords {
+    fn from(value: Folder) -> Self {
+        Self::Folder {
+            path: value.path,
+            includes_subfolders: value.includes_subfolders,
+        }
+    }
 }
 
 /// One stored record, to be handed over in `form`.

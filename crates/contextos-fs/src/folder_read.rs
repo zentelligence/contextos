@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use contextos_core::{
-    FolderListing, FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm, VaultEntry, VaultPath,
+    FolderListing, FolderQuery, FolderRecords, HeldRecord, LeftOut, RecordContent, RecordForm, VaultEntry, VaultPath,
 };
 
 use crate::discover::confirm_folder;
@@ -43,6 +43,8 @@ pub struct FolderSearch {
     /// As [`crate::Filesystem::search_files`] reports them.
     pub paths: Vec<String>,
     pub notes: FolderNotes,
+    /// The bases of the folder whose records cannot be read, and so are not among the paths unless a file is there.
+    pub left_out: Vec<LeftOut>,
 }
 
 impl crate::Filesystem {
@@ -55,10 +57,10 @@ impl crate::Filesystem {
     pub fn search_folder(&self, request: &SearchFilesRequest) -> Result<FolderSearch, FsError> {
         self.authorise(&request.path)?;
         self.refuse_record_as_folder(&request.path)?;
-        let Some(notes) = self.read_folder_notes(&request.path, true)? else {
+        let Some((notes, left_out)) = self.read_folder_notes(&request.path, true)? else {
             return Ok(FolderSearch {
                 paths: self.search_files(request)?,
-                notes: FolderNotes::default(),
+                ..FolderSearch::default()
             });
         };
         let folder = request.path.portable_relative();
@@ -76,6 +78,7 @@ impl crate::Filesystem {
         Ok(FolderSearch {
             paths: self.search_among(request, &below)?,
             notes,
+            left_out,
         })
     }
 
@@ -94,6 +97,7 @@ impl crate::Filesystem {
                     .map(VaultEntry::from)
                     .collect(),
                 fields: HashMap::new(),
+                unread: None,
             })
         };
         let Some(store) = &self.records else {
@@ -105,7 +109,7 @@ impl crate::Filesystem {
         else {
             return ordinary();
         };
-        let entries = self.entries_with(path, &contents)?;
+        let entries = self.entries_with(path, &contents, false)?;
         let entries = self.shown(path, entries)?;
         let mut notes = self.folder_notes(path, contents.records)?;
         let fields = notes
@@ -121,6 +125,7 @@ impl crate::Filesystem {
         Ok(FolderListing {
             entries: entries.into_iter().map(VaultEntry::from).collect(),
             fields,
+            unread: contents.unread,
         })
     }
 
@@ -135,7 +140,11 @@ impl crate::Filesystem {
     }
 
     /// The records of the folder `path`, already authorised, or `None` when the store cannot hand them over at once.
-    fn read_folder_notes(&self, path: &VaultPath, includes_subfolders: bool) -> Result<Option<FolderNotes>, FsError> {
+    fn read_folder_notes(
+        &self,
+        path: &VaultPath,
+        includes_subfolders: bool,
+    ) -> Result<Option<(FolderNotes, Vec<LeftOut>)>, FsError> {
         let Some(store) = &self.records else {
             return Ok(None);
         };
@@ -149,7 +158,7 @@ impl crate::Filesystem {
             .map_err(|error| FsError::from(RecordFailure { path, error }))?
         {
             FolderRecords::ReadSingly => Ok(None),
-            FolderRecords::Read(records) => Ok(Some(self.folder_notes(path, records)?)),
+            FolderRecords::Read { records, left_out } => Ok(Some((self.folder_notes(path, records)?, left_out))),
         }
     }
 }

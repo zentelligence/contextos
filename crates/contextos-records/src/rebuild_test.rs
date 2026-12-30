@@ -5,7 +5,8 @@ use serde_json::json;
 
 use super::*;
 use crate::test_support::{
-    READINGS, Readings, T0, T1, TestResult, code, columns, damage, hash_of, path_of, reading, reading_at, register,
+    READINGS, Readings, T0, T1, TestResult, bases, code, columns, damage, hash_of, path_of, reading, reading_at,
+    register,
 };
 use crate::{BaseRole, CopyChanges, Export, StoredRecord};
 
@@ -152,7 +153,7 @@ fn a_register_that_cannot_be_read_carries_nothing_and_says_so() -> TestResult {
     let mut rebuild = Rebuild::begin(readings.directory.path())?;
 
     assert_eq!(rebuild.carry(|_| true)?, Salvage::RegisterUnreadable);
-    assert_eq!(rebuild.database().bases()?, []);
+    assert_eq!(bases(rebuild.database())?, []);
 
     std::fs::write(database_file(readings.directory.path()), "not a database ".repeat(400))?;
     assert_eq!(
@@ -175,7 +176,7 @@ fn a_column_name_read_from_a_damaged_database_is_checked_before_it_reaches_a_sta
     let salvage = rebuild.carry(|_| true)?;
 
     assert_eq!(carried(&salvage), [(BOOKS, false), (READINGS, false)]);
-    assert_eq!(rebuild.database().bases()?, []);
+    assert_eq!(bases(rebuild.database())?, []);
     Ok(())
 }
 
@@ -214,6 +215,6 @@ fn a_base_is_added_to_a_sound_database_and_the_others_are_left_alone() -> TestRe
     )?;
 
     assert_eq!(held(&mut readings.database, &readings.id, &readings.columns)?, before);
-    assert_eq!(readings.database.bases()?.len(), 3);
+    assert_eq!(bases(&readings.database)?.len(), 3);
     Ok(())
 }

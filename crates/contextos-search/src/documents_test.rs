@@ -60,8 +60,9 @@ impl RecordStore for Counting {
             return Err(refusal());
         }
         let folder = query.folder.portable_relative();
-        Ok(FolderRecords::Read(
-            self.paths
+        Ok(FolderRecords::Read {
+            records: self
+                .paths
                 .iter()
                 .filter(|path| path.rsplit_once('/').is_some_and(|(parent, _)| parent == folder))
                 .map(|path| HeldRecord {
@@ -69,7 +70,8 @@ impl RecordStore for Counting {
                     content: RecordContent::Text(path.clone()),
                 })
                 .collect(),
-        ))
+            left_out: Vec::new(),
+        })
     }
 
     fn list(&self, _root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

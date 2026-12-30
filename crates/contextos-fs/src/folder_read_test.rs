@@ -58,8 +58,9 @@ impl RecordStore for Holding {
             return Err(refusal());
         }
         let folder = format!("{}/", query.folder.portable_relative());
-        Ok(FolderRecords::Read(
-            self.records
+        Ok(FolderRecords::Read {
+            records: self
+                .records
                 .iter()
                 .filter(|(path, _)| path.starts_with(&folder))
                 .map(|(path, body)| HeldRecord {
@@ -70,7 +71,8 @@ impl RecordStore for Holding {
                     },
                 })
                 .collect(),
-        ))
+            left_out: Vec::new(),
+        })
     }
 
     fn list(&self, _root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

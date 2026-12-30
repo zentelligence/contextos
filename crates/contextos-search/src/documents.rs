@@ -270,7 +270,7 @@ impl Documents {
             form: RecordForm::Text,
         };
         match source.store.read_folder(&query) {
-            Ok(FolderRecords::Read(records)) => records
+            Ok(FolderRecords::Read { records, .. }) => records
                 .into_iter()
                 .filter_map(|record| match record.content {
                     RecordContent::Text(content) => Some((

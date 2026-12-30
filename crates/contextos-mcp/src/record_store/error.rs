@@ -254,11 +254,13 @@ impl RecordIssue {
                 );
             }
             Self::BaseMissing { base, registered } => {
-                return restoring(
-                    "Restore a bases.sqlite that holds the base. Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. To give the records up, remove base_id from the sidecar in a text editor.",
-                    base,
-                    registered.as_deref(),
-                );
+                // Records registered at this path are taken up by a base with no id, so removing it gives none up.
+                let remedy = if registered.is_some() {
+                    "Restore a bases.sqlite that holds the base. Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes."
+                } else {
+                    "Restore a bases.sqlite that holds the base. Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. To give the records up, remove base_id from the sidecar in a text editor."
+                };
+                return restoring(remedy, base, registered.as_deref());
             }
             Self::SidecarStranded { .. } => {
                 "Give the sidecar its base's name: move it beside that .base file as <name>.md, or rename the .base file back."
@@ -302,20 +304,28 @@ fn unnamed_remedy(base: &str, ids: &[String]) -> String {
 
 fn changed_remedy(base: &str, own: &str) -> String {
     format!(
-        "In {}, keep base_id: {own}. To give the records up, remove base_id in a text editor, not through the tools.",
+        "In {}, keep base_id: {own}. Removing it does not give the records up, since a base with no id takes up again what is registered at its path. To give them up, delete the records with the tools first.",
         sidecar_of(base)
     )
 }
 
 /// What to do about a database that cannot be used, which for a lost one includes rebuilding it.
 fn unavailable_remedy(code: &str, remediation: &'static str) -> Cow<'static, str> {
-    match code {
-        "records/database-missing" | "records/database-damaged" | "records/base-missing" => format!(
-            "{remediation} Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. To give the records up, remove base_id from the sidecar in a text editor."
-        )
-        .into(),
-        _ => remediation.into(),
-    }
+    // What removing base_id does depends on what else is lost with the database.
+    let giving_up = match code {
+        "records/database-missing" => {
+            "To give the records up, remove base_id from the sidecar of every sqlite base in this vault in a text editor: while any of them holds one, the database counts as lost and each stays refused. Once another base has been rebuilt, removing this one's base_id gives up its records alone."
+        }
+        "records/database-damaged" => {
+            "Removing base_id does not give the records up while the damaged file is there, since every sqlite base is refused until the database is restored or rebuilt. A base that a rebuild cannot carry across can be given up that way afterwards."
+        }
+        "records/base-missing" => "To give the records up, remove base_id from the sidecar in a text editor.",
+        _ => return remediation.into(),
+    };
+    format!(
+        "{remediation} Once you approve what it loses, doctor_resolve with the path of the .base file rebuilds the base from its notes. {giving_up}"
+    )
+    .into()
 }
 
 /// `remedy`, led by the id to put back when one is registered at the base's own path.

@@ -52,6 +52,7 @@ use self::claims::deepest;
 use self::database::Database;
 use self::declaration::{Declaration, DeclaringVault, SqliteBase};
 pub(crate) use self::error::{RecordIssue, Unfit};
+use self::folder::Holder;
 pub(crate) use self::health::{DatabaseFinding, DatabaseReport, Loss, Lost};
 use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
 use self::ownership::{Register, Unusable};
@@ -474,7 +475,7 @@ impl RecordStore for VaultRecords {
     }
 
     fn read_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
-        Ok(self.records_of_folder(query)?)
+        Ok(self.records_of_folder(query, Holder::Refuses)?)
     }
 
     fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
@@ -507,7 +508,7 @@ impl RecordStore for VaultRecords {
     fn listing(&self, root: VaultRootId) -> Result<RecordListing, RecordStoreError> {
         let declared = self.declared_bases(root)?;
         let mut listing = RecordListing::default();
-        for (folder, declaration) in declared {
+        for (_, folder, declaration) in declared {
             // One base that cannot be read leaves the rest of the vault listed; its own folder refuses.
             let issue = match declaration {
                 Ok(base) => match self.entries_of(root, &base) {
@@ -672,7 +673,8 @@ impl VaultRecords {
 }
 
 /// The same records, for the server's own readers (managed indexes, file names, events, projection, and the doctor):
-/// a folder of a base that cannot be served is read as holding no records rather than refusing their whole walk.
+/// a folder of a base that cannot be served does not refuse their whole walk. A reader of its listing or of its records
+/// is told that they are missing, so that it never takes them for gone.
 #[derive(Debug)]
 pub(crate) struct DerivedReads {
     pub(crate) records: Arc<VaultRecords>,
@@ -701,17 +703,25 @@ impl RecordStore for DerivedReads {
         self.records.may_hold_files_in(folder)
     }
 
-    /// A folder refused to a reader of files is left to it path by path, each of which then reads as its file.
+    /// To a reader of files, a base that refuses the folder is only one left out, whose files are read as they are.
     fn read_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
-        match self.records.read_folder(query) {
-            Err(_) if self.files_where_refused => Ok(FolderRecords::ReadSingly),
-            read => read,
-        }
+        let holder = if self.files_where_refused {
+            Holder::LeftOut
+        } else {
+            Holder::Refuses
+        };
+        Ok(self.records.records_of_folder(query, holder)?)
     }
 
-    /// A folder refused here is listed the ordinary way, which leaves out the base that cannot be read.
+    /// A folder refused here lists what is on disk and says why that may not be all, so that nothing takes its
+    /// records for gone.
     fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
-        Ok(self.records.list_folder(folder).unwrap_or_default())
+        self.records.list_folder(folder).or_else(|error| {
+            Ok(Some(FolderContents {
+                unread: Some(error),
+                ..FolderContents::default()
+            }))
+        })
     }
 
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

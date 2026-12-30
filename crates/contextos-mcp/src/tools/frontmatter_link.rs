@@ -489,6 +489,10 @@ impl<'a> Context<'a> {
             QueryFormat::Json,
             &[],
         )?;
+        // An id found among some of the records may be held by another, or be missed altogether.
+        if let Some(error) = outcome.left_out {
+            return Err(error.into());
+        }
         let rows: Vec<Map<String, Value>> = serde_json::from_str(&outcome.content)
             .map_err(|_| ToolError::Invalid("the id lookup returned an unreadable result"))?;
         let mut matches: Vec<String> = rows

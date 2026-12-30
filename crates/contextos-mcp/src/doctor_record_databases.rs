@@ -80,6 +80,7 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
     match finding {
         DatabaseFinding::Lost { base, lost } => lost_check(base, lost, vault),
         DatabaseFinding::Unusable { base, issue, empty } => unusable_check(base, issue, *empty),
+        DatabaseFinding::Refused { base, issue } => refused_about(DoctorKind::RecordBaseRefused, base, issue),
         DatabaseFinding::Misplaced { base, issue } => refused_about(DoctorKind::RecordDatabaseLocation, base, issue),
         DatabaseFinding::Copied { base } => refused(
             DoctorKind::RecordDatabaseShared,

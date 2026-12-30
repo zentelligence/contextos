@@ -295,7 +295,12 @@ fn query_scope(
         ),
     );
     let definition = QueryDefinition::from_inline(&definition)?;
-    base_query::run(filesystem, roots, root_id, &definition, QueryFormat::Json, &[])
+    let outcome = base_query::run(filesystem, roots, root_id, &definition, QueryFormat::Json, &[])?;
+    // What is settled here (a key, an id, a unique field) is settled over every record or not at all.
+    match outcome.left_out {
+        Some(error) => Err(error.into()),
+        None => Ok(outcome),
+    }
 }
 
 /// Whether `id` already exists anywhere within `base_document`'s own declared scope. `id` uniqueness is otherwise

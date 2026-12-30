@@ -8,6 +8,8 @@ use contextos_obsidian::FrontmatterDocument;
 
 use std::sync::Arc;
 
+use contextos_fs::{ListDirectoryRequest, ListDirectoryWithSizesRequest, SortBy};
+
 use crate::record_store::DerivedReads;
 use crate::record_store::folder::ASKED;
 use crate::{Config, ContextOsServer};
@@ -101,7 +103,7 @@ impl Vault {
             includes_subfolders,
             form,
         })?;
-        let FolderRecords::Read(mut records) = answer else {
+        let FolderRecords::Read { mut records, .. } = answer else {
             return Err("the folder was not read at once".into());
         };
         records.sort_by(|left, right| left.entry.path.cmp(&right.entry.path));
@@ -265,7 +267,7 @@ fn the_servers_own_readers_read_a_folder_at_once_too_and_fall_back_to_files_only
     };
 
     for files_where_refused in [false, true] {
-        let FolderRecords::Read(records) = derived(files_where_refused).read_folder(&query)? else {
+        let FolderRecords::Read { records, .. } = derived(files_where_refused).read_folder(&query)? else {
             return Err("not read at once".into());
         };
         assert_eq!(paths(&records), [ONE]);
@@ -279,7 +281,15 @@ fn the_servers_own_readers_read_a_folder_at_once_too_and_fall_back_to_files_only
         derived(false).read_folder(&query).err().map(|error| error.code()),
         Some("records/column-changed")
     );
-    assert_eq!(derived(true).read_folder(&query)?, FolderRecords::ReadSingly);
+    let FolderRecords::Read { records, left_out } = derived(true).read_folder(&query)? else {
+        return Err("not read at once".into());
+    };
+    assert_eq!(paths(&records), Vec::<&str>::new());
+    let named: Vec<_> = left_out
+        .iter()
+        .map(|base| (base.base.as_str(), base.error.code()))
+        .collect();
+    assert_eq!(named, [("memory/reading.base", "records/column-changed")]);
     Ok(())
 }
 
@@ -356,7 +366,38 @@ fn a_listing_leaves_out_a_base_below_that_cannot_be_served_and_refuses_the_folde
     let contents = vault.server.records.list_folder(&above)?.ok_or("not listed at once")?;
     assert_eq!(contents.folders.into_iter().collect::<Vec<_>>(), ["reading"]);
     assert!(vault.server.records.list_folder(&refused).is_err());
-    // The server's own readers then list the folder the ordinary way, which leaves the refused base out.
-    assert_eq!(derived.list_folder(&refused)?, None);
+    // The server's own readers then list what is on disk, and are told that this may not be all.
+    let listed = derived.list_folder(&refused)?.ok_or("not listed at once")?;
+    assert!(listed.records.is_empty() && listed.folders.is_empty() && listed.unread.is_some());
+    Ok(())
+}
+
+#[test]
+fn listing_a_directory_asks_only_about_the_bases_that_reach_it() -> Result<(), BoxError> {
+    let vault = vault_with_two_bases()?;
+    let asked = |folder: &str, with_sizes: bool| -> Result<(Vec<String>, Vec<String>), BoxError> {
+        let path = vault.path(folder)?;
+        ASKED.with_borrow_mut(Vec::clear);
+        let listing = if with_sizes {
+            vault
+                .server
+                .filesystem
+                .list_directory_with_sizes(&ListDirectoryWithSizesRequest {
+                    path,
+                    sort_by: SortBy::Name,
+                })?
+        } else {
+            vault.server.filesystem.list_directory(&ListDirectoryRequest { path })?
+        };
+        let names = listing.entries.into_iter().map(|entry| entry.name).collect();
+        Ok((names, ASKED.with_borrow_mut(std::mem::take)))
+    };
+
+    for with_sizes in [false, true] {
+        let (names, bases) = asked("memory/reading", with_sizes)?;
+        assert_eq!(names, ["shelf", "book-001.md"], "with_sizes={with_sizes}");
+        assert_eq!(bases, ["memory/reading.base"], "with_sizes={with_sizes}");
+        assert_eq!(asked("templates", with_sizes)?.1, Vec::<String>::new());
+    }
     Ok(())
 }

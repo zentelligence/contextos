@@ -12,8 +12,8 @@ use time::OffsetDateTime;
 use time::macros::datetime;
 
 use crate::{
-    Access, BaseId, BaseLocation, BaseRecords, BaseRole, NewBase, NewBaseId, Record, RecordColumns, RecordsError,
-    VaultDatabase, database_file,
+    Access, BaseId, BaseLocation, BaseRecords, BaseRole, BaseSummary, NewBase, NewBaseId, Record, RecordColumns,
+    RecordsError, VaultDatabase, database_file,
 };
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
@@ -163,4 +163,9 @@ pub(crate) fn damage(database: &VaultDatabase, state: &Path, table: &str) -> Tes
     file.write_all(&vec![0xA5; usize::try_from(size)?])?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Every registered base, in path order, with what it holds.
+pub(crate) fn bases(database: &VaultDatabase) -> Result<Vec<BaseSummary>, RecordsError> {
+    Ok(crate::register::summaries(&database.connection)?)
 }

@@ -100,7 +100,7 @@ fn add_child(entries: &mut BTreeMap<String, DirectoryEntry>, child: DirectoryEnt
 }
 
 /// The direct children of a folder: `disk` with the records directly in it, and the folders records lie in, added.
-pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents) -> Vec<DirectoryEntry> {
+pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents, include_sizes: bool) -> Vec<DirectoryEntry> {
     let mut entries: BTreeMap<String, DirectoryEntry> =
         disk.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
     for record in &contents.records {
@@ -108,7 +108,7 @@ pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents) -> Ve
         let child = DirectoryEntry {
             name: path.rsplit('/').next().unwrap_or(path).to_owned(),
             kind: EntryKind::File,
-            size: None,
+            size: include_sizes.then_some(record.entry.size),
             modified: Some(record.entry.modified),
         };
         add_child(&mut entries, child);
@@ -117,7 +117,7 @@ pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents) -> Ve
         let child = DirectoryEntry {
             name: name.clone(),
             kind: EntryKind::Directory,
-            size: None,
+            size: include_sizes.then_some(0),
             modified: None,
         };
         add_child(&mut entries, child);

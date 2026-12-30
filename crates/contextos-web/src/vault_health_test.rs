@@ -147,6 +147,7 @@ fn every_record_database_check_has_a_plain_name_among_the_content_checks() {
         ("record_folder_changed", "Records outside their base's folder"),
         ("record_import_incomplete", "Notes not yet in the record database"),
         ("record_database_unused", "Record database no base uses"),
+        ("record_base_refused", "Record base refused"),
     ] {
         let kind = CheckKind::from(code);
         assert_eq!(kind.label(), label);

@@ -152,23 +152,24 @@ impl Filesystem {
         &self,
         path: &VaultPath,
         contents: &FolderContents,
+        include_sizes: bool,
     ) -> Result<Vec<DirectoryEntry>, FsError> {
         let absolute: &Path = path.into();
         let has_records = !contents.records.is_empty() || !contents.folders.is_empty();
         // A folder that exists only for its records has nothing on disk to read.
         if has_records && matches!(absolute.try_exists(), Ok(false)) {
-            let mut entries = merged(Vec::new(), contents);
+            let mut entries = merged(Vec::new(), contents, include_sizes);
             entries.sort_by(listing_order);
             return Ok(entries);
         }
         if !absolute.is_dir() {
             self.refuse_record_as_folder(path)?;
         }
-        let disk = directory_entries(absolute, false)?;
+        let disk = directory_entries(absolute, include_sizes)?;
         if !has_records {
             return Ok(disk);
         }
-        let mut entries = merged(disk, contents);
+        let mut entries = merged(disk, contents, include_sizes);
         entries.sort_by(listing_order);
         Ok(entries)
     }
@@ -326,6 +327,15 @@ impl Filesystem {
         // Without a store the directory read checks the path itself, so nothing is inspected twice.
         if self.records.is_none() {
             return directory_entries(path.into(), include_sizes);
+        }
+        // A store that can say what one folder holds is asked for that alone, so that no base elsewhere is read, and
+        // its refusal of the folder is the listing's.
+        if let Some(store) = &self.records
+            && let Some(contents) = store
+                .list_folder(path)
+                .map_err(|error| FsError::from(RecordFailure { path, error }))?
+        {
+            return self.entries_with(path, &contents, include_sizes);
         }
         let records = self.folder_records(path)?;
         entries_at(path.into(), &records, "", include_sizes)

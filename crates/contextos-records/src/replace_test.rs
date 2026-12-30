@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 use super::*;
-use crate::test_support::{READINGS, TestResult, base_id, code, location, reading, reading_columns, register};
+use crate::test_support::{READINGS, TestResult, base_id, bases, code, location, reading, reading_columns, register};
 use crate::{
     BaseId, BaseRole, CopyChanges, DatabaseCondition, NewBase, Rebuild, VaultDatabase, database_file, inspect_database,
 };
@@ -207,7 +207,7 @@ fn a_rebuild_left_half_built_is_cleared_and_begun_again() -> TestResult {
 
     let mut begun = Rebuild::begin(state.path())?;
 
-    assert_eq!(begun.database().bases()?, []);
+    assert_eq!(bases(begun.database())?, []);
     assert!(!state.path().join("bases.sqlite.rebuild.new").exists());
     Ok(())
 }

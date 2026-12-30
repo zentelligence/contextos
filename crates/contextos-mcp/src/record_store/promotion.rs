@@ -59,7 +59,7 @@ impl VaultRecords {
         if !on_disk.is_dir() {
             return Ok(());
         }
-        for (folder, base) in self.declared_bases(root)? {
+        for (_, folder, base) in self.declared_bases(root)? {
             match base {
                 Ok(base) => {
                     if folder.is_some_and(|folder| reaches(&folder, &relative)) {

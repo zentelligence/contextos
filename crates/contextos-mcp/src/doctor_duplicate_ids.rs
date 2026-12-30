@@ -55,7 +55,8 @@ pub(super) fn duplicate_id_check(
                 unassessed.len(),
                 unassessed.join("; ")
             ),
-            "Correct each base's definition so its filters can be read, then rerun the doctor.",
+            "Correct each base's definition so its filters can be read, or what the record database checks name, then \
+             rerun the doctor.",
         ));
     }
     if duplicates.is_empty() {

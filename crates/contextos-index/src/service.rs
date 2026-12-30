@@ -27,6 +27,8 @@ pub struct IndexRebuildResult {
     pub repairs: Vec<IndexRepair>,
     /// Non-fatal conditions found along the way, such as an index whose frontmatter had to be left as found.
     pub warnings: Vec<IndexWarning>,
+    /// How many indexes were left as they were because records of their folder cannot be read, each also warned of.
+    pub indexes_left: usize,
 }
 
 /// One non-fatal condition met while rebuilding a managed index.
@@ -61,6 +63,7 @@ struct RebuildState {
     indexes_updated: usize,
     indexes_created: usize,
     skipped: usize,
+    indexes_left: usize,
     events: Vec<OperationEvent>,
     repairs: Vec<IndexRepair>,
     warnings: Vec<IndexWarning>,
@@ -103,6 +106,7 @@ impl From<RebuildState> for IndexRebuildResult {
             events: value.events,
             repairs: value.repairs,
             warnings: value.warnings,
+            indexes_left: value.indexes_left,
         }
     }
 }
@@ -269,8 +273,9 @@ where
         state.directories_scanned = state.directories_scanned.saturating_add(1);
         let mut listing = self.listing(directory)?;
         let mut moved = Vec::new();
-        let has_legacy =
-            self.migrate_legacy_index(directory, &listing.entries, &mut moved, dry_run, &pass.writes_as)?;
+        let unread = listing.unread.take();
+        let has_legacy = unread.is_none()
+            && self.migrate_legacy_index(directory, &listing.entries, &mut moved, dry_run, &pass.writes_as)?;
         for event in moved {
             Self::route_written(state, pass, &event);
             state.events.push(event);
@@ -287,7 +292,22 @@ where
                 .count(),
         );
         listing.entries.retain(|entry| self.includes(directory, sealed, entry));
-        match self.persist_directory(directory, &listing, state, pass, has_legacy)? {
+        // Records that cannot be read are not gone, so nothing their folder's index says of them is touched.
+        let written = match unread {
+            Some(error) => {
+                state.indexes_left = state.indexes_left.saturating_add(1);
+                state.warnings.push(IndexWarning {
+                    path: self.child_path(directory, "index.md")?.portable_relative(),
+                    message: format!(
+                        "{}: left as it is, since the records of this folder cannot be read: {error}",
+                        error.code()
+                    ),
+                });
+                IndexWrite::Unchanged
+            }
+            None => self.persist_directory(directory, &listing, state, pass, has_legacy)?,
+        };
+        match written {
             IndexWrite::Unchanged => {}
             IndexWrite::Created => {
                 state.indexes_created = state.indexes_created.saturating_add(1);
@@ -586,6 +606,13 @@ where
         let mut state = RebuildState::default();
         for directory in directories {
             let mut listing = self.listing(&directory)?;
+            if let Some(error) = &listing.unread {
+                tracing::warn!(
+                    code = error.code(),
+                    "a managed index was left as it is, since its folder's records cannot be read"
+                );
+                continue;
+            }
             if self.migrate_legacy_index(&directory, &listing.entries, &mut state.events, false, &pass.writes_as)? {
                 listing = self.listing(&directory)?;
             }

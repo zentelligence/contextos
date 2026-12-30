@@ -6,7 +6,7 @@ use contextos_fs::{Filesystem, FsError, ReadTextRequest};
 use contextos_obsidian::{FileMetadata, FrontmatterDocument, LinkCollection, QueryDefinition, RowContext};
 use contextos_search::{SearchError, VaultSearchService};
 use serde_json::{Map, Value};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::tool_error::ToolError;
 use crate::tools::diagnostics::StructuredDiagnosticToolResult;
@@ -261,8 +261,9 @@ pub(super) fn load_row(
         ext,
         folder,
         size: note.size,
-        ctime: note.created.map(|value| value.to_string()),
-        mtime: note.modified.map(|value| value.to_string()),
+        // In one offset wherever they were kept, since they are compared and sorted as text.
+        ctime: note.created.map(|value| value.to_offset(UtcOffset::UTC).to_string()),
+        mtime: note.modified.map(|value| value.to_offset(UtcOffset::UTC).to_string()),
         tags,
         links,
         embeds,

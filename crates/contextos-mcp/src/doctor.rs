@@ -369,7 +369,11 @@ fn index_check(
     match report {
         Ok(report) if report.indexes_created == 0 && report.indexes_updated == 0 => Ok(DoctorCheck::pass(
             DoctorKind::ManagedIndexes,
-            format!("{} directories are current", report.directories_scanned),
+            format!(
+                "{} directories are current{}",
+                report.directories_scanned,
+                crate::tools::doctor::left_as_they_are(report.indexes_left)
+            ),
         )),
         Ok(report) => Ok(DoctorCheck::fail_auto_fixable(
             DoctorKind::ManagedIndexes,

@@ -1,6 +1,7 @@
 //! What is wrong with a vault's record database, judged without writing anything: whether it can be read, which bases
 //! it holds, and what stands between a base and its records.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use contextos_core::VaultRootId;
@@ -8,6 +9,7 @@ use contextos_records::{BaseRole, DatabaseCondition, inspect_database, survey_da
 
 use super::VaultRecords;
 use super::catalogue::Concern;
+use super::claims::declared_in;
 use super::database::Database;
 use super::declaration::{BaseDefinition, Declaration, DeclaringVault, SqliteBase, Storage, sidecar_of};
 use super::discovery::unpaired_notes;
@@ -51,6 +53,11 @@ pub(crate) enum DatabaseFinding {
         issue: Arc<RecordIssue>,
         /// Whether the database file holds nothing at all.
         empty: bool,
+    },
+    /// A base refused for something that is wrong with its own files or columns, not with the database.
+    Refused {
+        base: String,
+        issue: Arc<RecordIssue>,
     },
     /// The default folder of the database may not be used.
     Misplaced {
@@ -97,6 +104,8 @@ struct Entry {
     declaration: Declaration,
     /// What the files of a base that declares SQLite its primary store say, when they can be used.
     definition: Option<Arc<BaseDefinition>>,
+    /// Why a base whose own files are in order is refused all the same, as when another claims its folder.
+    barred: Option<Arc<RecordIssue>>,
 }
 
 impl VaultRecords {
@@ -106,29 +115,7 @@ impl VaultRecords {
     ///
     /// Returns why the vault's bases or notes could not be looked at.
     pub(crate) fn database_report(&self, root: VaultRootId) -> Result<DatabaseReport, RecordIssue> {
-        let (entries, register, held): (Vec<Entry>, Register, Vec<String>) = {
-            let (register, catalogue) = self.judged(root, Concern::Every)?;
-            let entries = catalogue
-                .bases()
-                .map(|(base, declared)| Entry {
-                    base: base.to_owned(),
-                    declaration: declared.declaration.clone(),
-                    definition: catalogue.stated(base).and_then(|stated| match &stated.storage {
-                        Storage::Primary(Ok(definition)) => Some(Arc::clone(definition)),
-                        _ => None,
-                    }),
-                })
-                .collect();
-            let held = catalogue
-                .bases()
-                .filter_map(|(base, declared)| {
-                    let stated = catalogue.stated(base).and_then(|stated| stated.id.valid());
-                    stated.or_else(|| declared.row.as_ref().map(|row| &row.id))
-                })
-                .map(|id| id.as_ref().to_owned())
-                .collect();
-            (entries, register, held)
-        };
+        let (entries, register, held) = self.entries(root)?;
         let (vault, _) = self.vault(root).ok_or_else(|| RecordIssue::UnreadableDeclaration {
             base: "a vault that is not configured".to_owned(),
         })?;
@@ -139,46 +126,23 @@ impl VaultRecords {
             .and_then(|(_, vault)| vault.database.directory())
             .is_some_and(|directory| inspect_database(directory) == DatabaseCondition::Damaged);
         if damaged {
-            let salvage = self
-                .vault(root)
-                .and_then(|(_, vault)| vault.database.directory())
-                .and_then(|directory| {
-                    survey_damaged(directory, |_| true)
-                        .inspect_err(|error| tracing::warn!(code = error.code(), "a damaged database was not surveyed"))
-                        .ok()
-                });
-            let holders = self.holders(root)?;
-            for definition in entries.iter().filter_map(|entry| entry.definition.as_ref()) {
-                let mut finding = self.lost(root, definition, Loss::Damaged)?;
-                if let DatabaseFinding::Lost { lost, .. } = &mut finding {
-                    lost.whole = salvage
-                        .as_ref()
-                        .and_then(|salvage| own_row(salvage, definition, &holders))
-                        .is_some_and(whole);
-                }
-                report.findings.push(finding);
-            }
+            report.findings = self.damaged(root, &entries)?;
             return Ok(report);
         }
         let mut unnamed = Vec::new();
         for entry in entries {
             match &entry.declaration {
                 Declaration::Notes | Declaration::Copied(_) => {}
-                Declaration::Sqlite(sqlite) => match sqlite.row.as_ref().map(|row| row.role) {
-                    Some(BaseRole::Primary) => report.sound = report.sound.saturating_add(1),
-                    Some(BaseRole::Copy) => report.findings.push(self.unpromoted(root, sqlite)?),
-                    None if sqlite.assigned || self.has_notes(root, sqlite) => {
-                        report.findings.push(self.unpromoted(root, sqlite)?);
-                    }
+                Declaration::Sqlite(sqlite) => match self.kept(root, &entry, sqlite)? {
+                    Some(finding) => report.findings.push(finding),
+                    None if sqlite.row.is_some() => report.sound = report.sound.saturating_add(1),
                     None => {}
                 },
                 Declaration::Unusable(issue) => {
                     if let RecordIssue::BaseUnnamed { ids, .. } = issue.as_ref() {
                         unnamed.extend(ids.clone());
                     }
-                    if let Some(finding) = self.refused(root, &entry, issue)? {
-                        report.findings.push(finding);
-                    }
+                    report.findings.push(self.refused(root, &entry, issue)?);
                 }
             }
         }
@@ -206,6 +170,94 @@ impl VaultRecords {
         Ok(report)
     }
 
+    /// Every base as it stands, with the register it was judged against and the ids the bases hold.
+    fn entries(&self, root: VaultRootId) -> Result<(Vec<Entry>, Register, Vec<String>), RecordIssue> {
+        let (register, catalogue) = self.judged(root, Concern::Every)?;
+        let mut barred: BTreeMap<String, Arc<RecordIssue>> = declared_in(&catalogue)
+            .into_iter()
+            .filter_map(|(base, _, declared)| Some((base, declared.err()?)))
+            .collect();
+        let entries = catalogue
+            .bases()
+            .map(|(base, declared)| Entry {
+                base: base.to_owned(),
+                declaration: declared.declaration.clone(),
+                definition: catalogue.stated(base).and_then(|stated| match &stated.storage {
+                    Storage::Primary(Ok(definition)) => Some(Arc::clone(definition)),
+                    _ => None,
+                }),
+                barred: barred.remove(base),
+            })
+            .collect();
+        let held = catalogue
+            .bases()
+            .filter_map(|(base, declared)| {
+                let stated = catalogue.stated(base).and_then(|stated| stated.id.valid());
+                stated.or_else(|| declared.row.as_ref().map(|row| &row.id))
+            })
+            .map(|id| id.as_ref().to_owned())
+            .collect();
+        Ok((entries, register, held))
+    }
+
+    /// The findings of a vault whose database is damaged: every base that kept records there, and every base that is
+    /// refused for its own files.
+    fn damaged(&self, root: VaultRootId, entries: &[Entry]) -> Result<Vec<DatabaseFinding>, RecordIssue> {
+        let mut findings = Vec::new();
+        let salvage = self
+            .vault(root)
+            .and_then(|(_, vault)| vault.database.directory())
+            .and_then(|directory| {
+                survey_damaged(directory, |_| true)
+                    .inspect_err(|error| tracing::warn!(code = error.code(), "a damaged database was not surveyed"))
+                    .ok()
+            });
+        let holders = self.holders(root)?;
+        for definition in entries.iter().filter_map(|entry| entry.definition.as_ref()) {
+            let mut finding = self.lost(root, definition, Loss::Damaged)?;
+            if let DatabaseFinding::Lost { lost, .. } = &mut finding {
+                lost.whole = salvage
+                    .as_ref()
+                    .and_then(|salvage| own_row(salvage, definition, &holders))
+                    .is_some_and(whole);
+            }
+            findings.push(finding);
+        }
+        // What is wrong with a base's own files stays wrong whatever becomes of the database.
+        for entry in entries.iter().filter(|entry| entry.definition.is_none()) {
+            if let Declaration::Unusable(issue) = &entry.declaration
+                && !matches!(issue.as_ref(), RecordIssue::Unavailable { .. })
+            {
+                findings.push(self.refused(root, entry, issue)?);
+            }
+        }
+        Ok(findings)
+    }
+
+    /// What is wrong with a base that declares SQLite its primary store and whose own files are in order.
+    fn kept(
+        &self,
+        root: VaultRootId,
+        entry: &Entry,
+        sqlite: &SqliteBase,
+    ) -> Result<Option<DatabaseFinding>, RecordIssue> {
+        let base = entry.base.clone();
+        if let Some(issue) = &entry.barred {
+            let issue = Arc::clone(issue);
+            return Ok(Some(DatabaseFinding::Refused { base, issue }));
+        }
+        Ok(match sqlite.row.as_ref().map(|row| row.role) {
+            // Asked for as a read would, which is where a changed column is met.
+            Some(BaseRole::Primary) => match self.with_database(root, sqlite, |_| Ok(())) {
+                Ok(()) => None,
+                Err(issue) => Some(self.unreadable(root, base, Arc::new(issue))),
+            },
+            Some(BaseRole::Copy) => Some(self.unpromoted(root, sqlite)?),
+            None if sqlite.assigned || self.has_notes(root, sqlite) => Some(self.unpromoted(root, sqlite)?),
+            None => None,
+        })
+    }
+
     fn unpromoted(&self, root: VaultRootId, sqlite: &SqliteBase) -> Result<DatabaseFinding, RecordIssue> {
         Ok(DatabaseFinding::ImportIncomplete {
             base: sqlite.base.clone(),
@@ -213,16 +265,25 @@ impl VaultRecords {
         })
     }
 
-    /// The finding of a base that is refused, when the refusal is one of the database's.
+    /// The finding of a base whose records could not be asked for.
+    fn unreadable(&self, root: VaultRootId, base: String, issue: Arc<RecordIssue>) -> DatabaseFinding {
+        if issue.code().starts_with("records/database-") {
+            self.unusable(root, base, issue)
+        } else {
+            DatabaseFinding::Refused { base, issue }
+        }
+    }
+
+    /// The finding of a base that is refused.
     fn refused(
         &self,
         root: VaultRootId,
         entry: &Entry,
         issue: &Arc<RecordIssue>,
-    ) -> Result<Option<DatabaseFinding>, RecordIssue> {
+    ) -> Result<DatabaseFinding, RecordIssue> {
         let base = entry.base.clone();
         let issue = Arc::clone(issue);
-        Ok(Some(match issue.as_ref() {
+        Ok(match issue.as_ref() {
             RecordIssue::Unavailable { code, .. } => {
                 let loss = match *code {
                     "records/database-missing" => Some(Loss::Missing),
@@ -248,8 +309,8 @@ impl VaultRecords {
                 base,
                 folder: folder.clone(),
             },
-            _ => return Ok(None),
-        }))
+            _ => DatabaseFinding::Refused { base, issue },
+        })
     }
 
     /// The finding of a base whose database cannot be used and is not lost.

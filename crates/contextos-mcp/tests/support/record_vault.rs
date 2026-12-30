@@ -120,16 +120,19 @@ impl RecordVault {
             return Ok(Vec::new());
         }
         let database = VaultDatabase::open(self.sqlite.path(), Access::Look)?;
-        Ok(database
-            .bases()?
+        database
+            .registered()?
             .into_iter()
-            .map(|summary| Registered {
-                path: summary.base.location.path,
-                id: summary.base.id.as_ref().to_owned(),
-                role: summary.base.role,
-                holds_records: summary.holds_records,
+            .map(|base| {
+                let holds_records = database.holdings(&base.id)?.holds_records;
+                Ok(Registered {
+                    path: base.location.path,
+                    id: base.id.as_ref().to_owned(),
+                    role: base.role,
+                    holds_records,
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

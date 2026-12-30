@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::test_support::{
-    READINGS, Readings, T0, TestResult, base_id, code, columns, damage, location, path_of, reading, register,
+    READINGS, Readings, T0, TestResult, base_id, bases, code, columns, damage, location, path_of, reading, register,
 };
 
 #[test]
@@ -30,7 +30,7 @@ fn a_base_is_found_by_its_id_and_by_its_path_and_listed_with_what_it_holds() -> 
 
     readings.records()?.insert(&reading("R-001", "next"), T0)?;
 
-    let listed = readings.database.bases()?;
+    let listed = bases(&readings.database)?;
     let told: Vec<_> = listed
         .iter()
         .map(|summary| {

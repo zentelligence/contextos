@@ -70,7 +70,7 @@ fn questions_of_a_bulk_read(notes: usize) -> Result<(usize, usize), BoxError> {
 
     let before = questions(server)?;
     let found = scope_records(&server.filesystem, &server.roots, folder.root_id(), Some(&scope))?;
-    assert_eq!(found.len(), notes);
+    assert_eq!(found.records.len(), notes);
     let after_scan = questions(server)?;
     let index = server.indexes[0].as_ref().ok_or("no index service")?;
     index.rebuild_report(&folder, Origin::Tool("test".to_owned()), true, &NoSubstrateServices)?;

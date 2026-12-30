@@ -29,7 +29,7 @@ pub use team::{
     TeamMemberRecord, TeamRoster, TeamRosterError, TeamRule,
 };
 
-pub use folder_records::{FolderContents, FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm};
+pub use folder_records::{FolderContents, FolderQuery, FolderRecords, HeldRecord, LeftOut, RecordContent, RecordForm};
 pub use path::{
     PathError, PortableRelativePath, RESERVED_VAULT_NAMES, VaultChildInput, VaultPath, VaultPathInput, VaultRoot,
     VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use crate::{RecordEntry, VaultPath};
+use crate::{RecordEntry, RecordStoreError, UnreadableRecords, VaultPath};
 
 /// The form a record's content is wanted in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,9 +46,25 @@ pub struct HeldRecord {
 pub enum FolderRecords {
     /// The store has no way to read a folder at once: each path is asked about by itself.
     ReadSingly,
-    /// Every record asked for, in any order, all from one state of the store. A path that is not among them holds no
-    /// record a reader is to be handed this way, and is asked about by itself when there is a file at it.
-    Read(Vec<HeldRecord>),
+    /// The records asked for that can be read.
+    Read {
+        /// In any order, all from one state of the store. A path that is not among them holds no record a reader is
+        /// to be handed this way, and is asked about by itself when there is a file at it.
+        records: Vec<HeldRecord>,
+        /// Each base of the folder whose records cannot be read, which a reader must say, or refuse to go on
+        /// without.
+        left_out: Vec<LeftOut>,
+    },
+}
+
+/// A base whose records are not among those handed over, because they cannot be read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeftOut {
+    /// The vault-relative path of the base's file.
+    pub base: String,
+    /// The part of the folder asked about that its records can lie in.
+    pub area: UnreadableRecords,
+    pub error: RecordStoreError,
 }
 
 /// What a listing of one folder shows of a store's records, all from one state of the store.
@@ -58,4 +74,7 @@ pub struct FolderContents {
     pub records: Vec<HeldRecord>,
     /// The names of the folders directly in it below which records lie.
     pub folders: BTreeSet<String>,
+    /// Why the records directly in the folder cannot be read, for a reader that goes on without them and must not
+    /// take them for gone.
+    pub unread: Option<RecordStoreError>,
 }

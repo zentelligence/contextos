@@ -388,6 +388,14 @@ fn resolve_doctor_findings(
     })
 }
 
+/// What a report of the managed indexes adds when some were not looked at.
+pub(crate) fn left_as_they_are(indexes: usize) -> String {
+    match indexes {
+        0 => String::new(),
+        count => format!("; {count} left as they are, since their records cannot be read"),
+    }
+}
+
 fn resolve_stale_index(
     ctx: &ResolveContext<'_>,
     vault_index: usize,
@@ -409,8 +417,10 @@ fn resolve_stale_index(
             root,
             true,
             format!(
-                "vault_index_rebuild created {} and updated {} indexes",
-                report.indexes_created, report.indexes_updated
+                "vault_index_rebuild created {} and updated {} indexes{}",
+                report.indexes_created,
+                report.indexes_updated,
+                left_as_they_are(report.indexes_left)
             ),
         ),
         Err(error) => remediation.outcome(root, false, error.to_string()),

@@ -36,6 +36,7 @@ pub(crate) enum CheckKind {
     RecordFolderChanged,
     RecordImportIncomplete,
     RecordDatabaseUnused,
+    RecordBaseRefused,
     /// A kind a newer server reports that this build has no name for. Shown under its own code so it is never
     /// silently hidden.
     Unrecognised(String),
@@ -71,6 +72,7 @@ impl From<&str> for CheckKind {
             "record_folder_changed" => Self::RecordFolderChanged,
             "record_import_incomplete" => Self::RecordImportIncomplete,
             "record_database_unused" => Self::RecordDatabaseUnused,
+            "record_base_refused" => Self::RecordBaseRefused,
             other => Self::Unrecognised(other.to_owned()),
         }
     }
@@ -107,6 +109,7 @@ impl CheckKind {
             Self::RecordFolderChanged => "Records outside their base's folder",
             Self::RecordImportIncomplete => "Notes not yet in the record database",
             Self::RecordDatabaseUnused => "Record database no base uses",
+            Self::RecordBaseRefused => "Record base refused",
             Self::Unrecognised(code) => code,
         }
     }
@@ -129,7 +132,8 @@ impl CheckKind {
             | Self::RecordDatabaseLocation
             | Self::RecordFolderChanged
             | Self::RecordImportIncomplete
-            | Self::RecordDatabaseUnused => CheckGroup::Content,
+            | Self::RecordDatabaseUnused
+            | Self::RecordBaseRefused => CheckGroup::Content,
             Self::SemanticSearch | Self::TextIndexStore | Self::LinkGraphStore | Self::VectorStore => {
                 CheckGroup::Search
             }

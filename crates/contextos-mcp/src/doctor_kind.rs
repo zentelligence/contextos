@@ -87,6 +87,8 @@ pub enum DoctorKind {
     RecordImportIncomplete,
     // A record database that no base names.
     RecordDatabaseUnused,
+    // A base of records refused for something wrong with its own files, folder, or columns.
+    RecordBaseRefused,
 }
 
 impl From<FindingKind> for DoctorKind {
@@ -152,6 +154,7 @@ impl Display for DoctorKind {
             Self::RecordFolderChanged => "Record folder changed",
             Self::RecordImportIncomplete => "Record import incomplete",
             Self::RecordDatabaseUnused => "Record database unused",
+            Self::RecordBaseRefused => "Record base refused",
         })
     }
 }

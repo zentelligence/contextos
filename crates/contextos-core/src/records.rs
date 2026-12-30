@@ -58,6 +58,27 @@ pub enum UnreadableRecords {
 }
 
 impl UnreadableRecords {
+    /// Whether these records can lie in the vault-relative `folder`, or below it when `includes_subfolders`.
+    #[must_use]
+    pub fn overlaps(&self, folder: &str, includes_subfolders: bool) -> bool {
+        // The vault root is the empty path, which every other path lies below.
+        let below = |path: &str, above: &str| {
+            path.strip_prefix(above)
+                .is_some_and(|rest| rest.starts_with('/') || (above.is_empty() && !rest.is_empty()))
+        };
+        match self {
+            Self::Folder {
+                path,
+                includes_subfolders: reaches_below,
+            } => {
+                path == folder
+                    || (*reaches_below && below(folder, path))
+                    || (includes_subfolders && below(path, folder))
+            }
+            Self::Anywhere => true,
+        }
+    }
+
     /// Whether an unread record could be at the vault-relative `path`: a `.md` file, not a folder's `index.md`, within
     /// these records' folder.
     #[must_use]
