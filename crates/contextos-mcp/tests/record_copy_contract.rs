@@ -331,3 +331,22 @@ async fn a_base_of_notes_without_a_secondary_has_no_database_and_an_untouched_si
     assert!(!vault.file(SIDECAR)?.contains("database"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_copy_that_cannot_be_read_is_reported_and_not_emptied() -> Result<(), BoxError> {
+    let vault = two_books()?;
+    let server = server(&vault)?;
+    let database = rusqlite::Connection::open(vault.database())?;
+    // A column name that is not text fails the read without saying anything about the template.
+    database.execute(
+        "INSERT INTO columns (base, name, type) VALUES (1, CAST(x'ff' AS TEXT), 'text')",
+        [],
+    )?;
+
+    let body = ok_with_warnings(&server, "base_record_create", book("next")).await?;
+
+    assert!(body["warnings"].to_string().contains("records/copy-failed"), "{body}");
+    let records: i64 = database.query_row("SELECT count(*) FROM records_1", [], |row| row.get(0))?;
+    assert_eq!(records, 2, "the copy was emptied");
+    Ok(())
+}

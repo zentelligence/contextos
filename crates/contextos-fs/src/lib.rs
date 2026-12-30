@@ -22,6 +22,7 @@ mod record_read;
 mod record_view;
 mod regular_file;
 mod server_owned;
+mod unentered;
 mod version;
 
 pub use contextos_core::ContentHash;
@@ -51,6 +52,7 @@ pub use regular_file::{
     is_not_regular_file, open_regular_file, open_without_waiting, read_regular_file, read_regular_text,
 };
 pub use server_owned::ServerOwnedFolder;
+pub use unentered::is_entered;
 pub use version::FileVersion;
 
 impl contextos_core::ReadsVault for Filesystem {

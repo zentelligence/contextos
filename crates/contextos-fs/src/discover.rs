@@ -280,7 +280,7 @@ impl Filesystem {
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &request.exclude_patterns)?;
         let mut found = if records.is_empty() || path.is_dir() {
-            search_walk(path, &matcher, &excludes)?
+            search_walk(path, &matcher, &excludes, self.passes_over_unentered)?
         } else {
             Vec::new()
         };
@@ -639,7 +639,7 @@ impl HiddenPaths {
     }
 }
 
-fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Result<Gitignore, FsError> {
+pub(crate) fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Result<Gitignore, FsError> {
     let mut builder = GitignoreBuilder::new(root);
     for fixed in hidden {
         builder
@@ -663,7 +663,7 @@ fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Res
     })
 }
 
-fn is_excluded(excludes: &Gitignore, relative: &Path, is_directory: bool) -> bool {
+pub(crate) fn is_excluded(excludes: &Gitignore, relative: &Path, is_directory: bool) -> bool {
     let direct = excludes.matched_path_or_any_parents(relative, is_directory).is_ignore();
     direct
         || (is_directory
@@ -776,7 +776,7 @@ thread_local! {
 /// matching this vault's documented relative-path convention: `to_string_
 /// lossy` alone would leak the native separator (`\` on Windows), which a
 /// caller comparing or storing these strings across platforms must not see.
-fn forward_slash_display(relative: &Path) -> String {
+pub(crate) fn forward_slash_display(relative: &Path) -> String {
     #[cfg(test)]
     COMPOSED.set(COMPOSED.get() + 1);
     relative
@@ -786,13 +786,26 @@ fn forward_slash_display(relative: &Path) -> String {
         .join("/")
 }
 
-fn search_walk(root: &Path, matcher: &GlobMatcher, excludes: &Gitignore) -> Result<Vec<String>, FsError> {
+fn search_walk(
+    root: &Path,
+    matcher: &GlobMatcher,
+    excludes: &Gitignore,
+    passes_over_unentered: bool,
+) -> Result<Vec<String>, FsError> {
     let mut found_paths = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false).into_iter().skip(1) {
-        let entry = entry.map_err(|source| FsError::WalkDirectory {
-            path: root.to_path_buf(),
-            source,
-        })?;
+    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
+        let entry = match entry {
+            Ok(entry) if entry.depth() == 0 => continue,
+            Ok(entry) => entry,
+            Err(source) if passes_over_unentered && is_unseen(&source) => continue,
+            Err(source) => {
+                return Err(FsError::WalkDirectory {
+                    path: root.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let relative = entry
             .path()
             .strip_prefix(root)
@@ -801,6 +814,10 @@ fn search_walk(root: &Path, matcher: &GlobMatcher, excludes: &Gitignore) -> Resu
                 source,
             })?;
         if is_excluded(excludes, relative, entry.file_type().is_dir()) {
+            // A folder nothing is read from is one whose permissions do not matter.
+            if passes_over_unentered && entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
             continue;
         }
         if matcher.is_match(relative) {
@@ -808,6 +825,16 @@ fn search_walk(root: &Path, matcher: &GlobMatcher, excludes: &Gitignore) -> Resu
         }
     }
     Ok(found_paths)
+}
+
+/// Whether a walk failed only at a directory that may not be read, or an entry removed while it was under way.
+fn is_unseen(failure: &walkdir::Error) -> bool {
+    failure.io_error().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 fn file_walk(root: &Path, maximum: usize, excludes: &Gitignore) -> Result<Vec<String>, FsError> {
@@ -818,16 +845,7 @@ fn file_walk(root: &Path, maximum: usize, excludes: &Gitignore) -> Result<Vec<St
             Ok(entry) => entry,
             // A directory that may not be read, or an entry removed while the walk was under way, is left out of the
             // listing. It is not a reason to fail the whole vault.
-            Err(source)
-                if source.io_error().is_some_and(|error| {
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    )
-                }) =>
-            {
-                continue;
-            }
+            Err(source) if is_unseen(&source) => continue,
             Err(source) => {
                 return Err(FsError::WalkDirectory {
                     path: root.to_path_buf(),

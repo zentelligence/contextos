@@ -203,3 +203,22 @@ fn a_new_database_whose_folder_cannot_be_flushed_is_not_reported_as_made() -> Te
     }
     Ok(())
 }
+
+#[test]
+fn a_change_holds_the_write_lock_before_it_has_read_or_written_anything() -> TestResult {
+    let readings = Readings::new()?;
+    // A writer that does not go through the vault's write lock, and does not wait.
+    let other = rusqlite::Connection::open(database_file(readings.directory.path()))?;
+    other.busy_timeout(std::time::Duration::ZERO)?;
+
+    let change = readings.database.writing()?;
+
+    let taken = other.execute_batch("BEGIN IMMEDIATE");
+    assert_eq!(
+        taken.err().and_then(|error| error.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    drop(change);
+    other.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
+    Ok(())
+}

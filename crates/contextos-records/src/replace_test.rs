@@ -48,6 +48,27 @@ impl PlacesFiles for StopsAt {
     }
 }
 
+/// Places files as the host does, noting each step and the file it gave a name to.
+#[derive(Default)]
+struct Noting(std::cell::RefCell<Vec<(&'static str, PathBuf)>>);
+
+impl PlacesFiles for Noting {
+    fn keep(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.borrow_mut().push(("keep", from.to_path_buf()));
+        HostFiles.keep(from, to)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.borrow_mut().push(("rename", from.to_path_buf()));
+        HostFiles.rename(from, to)
+    }
+
+    fn settle(&self, directory: &Path) -> io::Result<()> {
+        self.0.borrow_mut().push(("settle", directory.to_path_buf()));
+        HostFiles.settle(directory)
+    }
+}
+
 /// Builds the database that is to take the place of the lost one, holding the base of readings.
 fn build(state: &Path) -> Result<(Rebuild, BaseId), Box<dyn std::error::Error>> {
     let mut rebuild = Rebuild::begin(state)?;
@@ -209,5 +230,27 @@ fn a_rebuild_left_half_built_is_cleared_and_begun_again() -> TestResult {
 
     assert_eq!(bases(begun.database())?, []);
     assert!(!state.path().join("bases.sqlite.rebuild.new").exists());
+    Ok(())
+}
+
+#[test]
+fn what_is_set_aside_is_flushed_before_its_place_is_taken() -> TestResult {
+    let state = damaged()?;
+    let live = database_file(state.path());
+    let files = Noting::default();
+
+    install(state.path(), &files)?;
+
+    assert_eq!(
+        files.0.take(),
+        [
+            ("rename", suffixed(&live, "-journal")),
+            ("rename", suffixed(&live, "-wal")),
+            ("keep", live.clone()),
+            ("settle", state.path().to_path_buf()),
+            ("rename", suffixed(&live, ".rebuild")),
+            ("settle", state.path().to_path_buf()),
+        ]
+    );
     Ok(())
 }

@@ -17,6 +17,10 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 - File times of records are in UTC, as they are for files, in `base_query`, `fs_get_file_info`, and folder listings with sizes.
 - `fs_list_directory`, `fs_search_files`, `fs_directory_tree`, and folder resources name in `diagnostics` each base whose records they could not include. The field is left out when there is nothing to say.
 
+### Fixed
+
+- `doctor` reports on a vault that has a folder the server cannot enter. It used to stop with `doctor/unavailable`. Each check that could not look there now fails and names the folder, every other check still runs, and `doctor_resolve` changes nothing in that vault until the folder can be entered.
+
 ## [0.25.2] - 2026-12-28
 
 ### Fixed

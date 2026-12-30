@@ -37,7 +37,7 @@ Registers and controls one per-user background `contextos` that serves MCP over 
 
 ## `contextos doctor [--resolve] [--dry-run]`
 
-Reports actionable, read-only health checks: configuration validity, per-vault reachability, managed index staleness, Git recovery state, semantic search health, whether each note's `base` property names a base that contains it, and the database of bases kept in SQLite. Never writes to a vault by itself. `--resolve` never rebuilds that database; only `doctor_resolve` naming the base does (see [`record-storage.md`](record-storage.md#doctor-and-rebuilding-a-lost-database)).
+Reports actionable, read-only health checks: configuration validity, per-vault reachability, managed index staleness, Git recovery state, semantic search health, whether each note's `base` property names a base that contains it, and the database of bases kept in SQLite. Never writes to a vault by itself. A folder the server cannot enter fails each check that could not look there, naming it, and `--resolve` then changes nothing in that vault. `--resolve` never rebuilds that database; only `doctor_resolve` naming the base does (see [`record-storage.md`](record-storage.md#doctor-and-rebuilding-a-lost-database)).
 
 A projection setting that cannot be applied (for example an agents or skills folder that is a symbolic link) does not stop `doctor`, with or without `--resolve`: it is reported as a failed `configuration` check carrying the same message the server would refuse to start with, and every vault check still runs. The server itself does not start over such a setting. When projection is on, the `configuration` check also shows this configuration's projection identity (12 hexadecimal characters).
 

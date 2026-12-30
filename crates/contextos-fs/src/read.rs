@@ -61,6 +61,7 @@ pub struct Filesystem {
     pub(crate) atomic_write_guard: Arc<dyn GuardsAtomicWrites>,
     pub(crate) server_owned: crate::server_owned::ServerOwnedFolders,
     pub(crate) records: Option<Arc<dyn RecordStore>>,
+    pub(crate) passes_over_unentered: bool,
 }
 
 impl TryFrom<FilesystemConfig> for Filesystem {
@@ -98,6 +99,7 @@ impl TryFrom<FilesystemConfig> for Filesystem {
             atomic_write_guard,
             server_owned: crate::server_owned::ServerOwnedFolders::default(),
             records: None,
+            passes_over_unentered: false,
         })
     }
 }

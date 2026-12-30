@@ -443,3 +443,68 @@ async fn neither_of_two_bases_over_one_folder_takes_its_notes() -> Result<(), Bo
     assert_eq!(vault.register()?, []);
     assert_files_untouched(&vault)
 }
+
+#[tokio::test]
+async fn a_copy_that_does_not_hold_exactly_what_the_notes_say_is_not_made_primary() -> Result<(), BoxError> {
+    // Each is what a fault in copying would leave: a body or a field other than the note's, and a record of no note.
+    let extra = "CREATE TRIGGER faulty AFTER INSERT ON exports BEGIN INSERT INTO records_1 \
+                 (_path, id, state, _body, _content_hash, _size, _created, _modified, _revision) \
+                 SELECT 'extra.md', 'BOOK-099', state, _body, _content_hash, _size, _created, _modified, _revision \
+                 FROM records_1 LIMIT 1; END";
+    for (fault, named, reason) in [
+        (
+            "UPDATE records_1 SET _body = 'Other.' WHERE id = 'BOOK-001'",
+            ONE,
+            "does not hold it as it is written",
+        ),
+        (
+            "UPDATE records_1 SET pages = 99 WHERE id = 'BOOK-001'",
+            ONE,
+            "does not hold it as it is written",
+        ),
+        (extra, "memory/reading/extra.md", "holds a record with no note"),
+    ] {
+        let vault = books(COPIED, 7)?;
+        drop(server(&vault)?);
+        rusqlite::Connection::open(vault.database())?.execute_batch(fault)?;
+        if fault == extra {
+            // Only a note that has changed is copied again, which is what sets the fault off.
+            vault.put(TWO, &written("BOOK-007", "done"))?;
+        }
+        promote(&vault, "notes")?;
+        let server = server(&vault)?;
+
+        let message = refusal(&server, "base_record_create", book("next")).await?;
+
+        assert!(message.contains("records/import-incomplete"), "{fault}: {message}");
+        assert!(
+            message.contains(named) && message.contains(reason),
+            "{fault}: {message}"
+        );
+        assert_eq!(role(&vault)?, BaseRole::Copy, "{fault}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn while_a_base_cannot_be_promoted_a_view_over_its_folder_is_answered_from_the_notes() -> Result<(), BoxError> {
+    let vault = books(COPIED, 7)?;
+    let loose = "memory/reading/loose.md";
+    vault.put(loose, "No frontmatter.\n")?;
+    vault.put(
+        "memory/shelf.base",
+        "filters: file.inFolder(\"memory/reading\")\nviews:\n- type: table\n  name: All\n  order: [file.path]\n",
+    )?;
+    drop(server(&vault)?);
+    promote(&vault, "notes")?;
+    let server = server(&vault)?;
+
+    let answer = ok(&server, "base_query", json!({"path": "memory/shelf.base"})).await?;
+
+    for path in [ONE, TWO, loose] {
+        assert!(answer["content"].to_string().contains(path), "{path}: {answer}");
+    }
+    assert_eq!(answer["matched"], json!(3), "{answer}");
+    assert_eq!(role(&vault)?, BaseRole::Copy);
+    Ok(())
+}

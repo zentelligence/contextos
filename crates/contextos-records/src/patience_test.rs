@@ -108,3 +108,25 @@ fn asking_whether_the_database_has_changed_spends_the_one_wait_for_a_lock() -> T
     assert_eq!(wait_for(&file), WAIT);
     Ok(())
 }
+
+#[test]
+fn an_operation_that_finds_the_database_locked_spends_the_one_wait() -> TestResult {
+    NOW.set(Some(Instant::now()));
+    on_terms(Terms {
+        timeout: WAIT,
+        now: test_clock,
+    });
+    let mut readings = Readings::new()?;
+    let file = database_file(readings.directory.path());
+    assert_eq!(wait_for(&file), WAIT);
+
+    let refused = readings
+        .database
+        .patiently(|_| Err::<(), _>(RecordsError::Busy), is_busy);
+
+    assert!(refused.is_err_and(|error| is_busy(&error)));
+    assert_eq!(wait_for(&file), Duration::ZERO);
+    readings.database.patiently(|_| Ok::<_, RecordsError>(()), is_busy)?;
+    assert_eq!(wait_for(&file), WAIT);
+    Ok(())
+}

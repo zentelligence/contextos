@@ -335,3 +335,22 @@ fn a_column_another_writer_added_and_this_template_lacks_refuses_the_write() -> 
     assert_eq!(code(refused), Some("records/column-changed"));
     Ok(())
 }
+
+#[test]
+fn a_delete_of_several_records_that_fails_part_way_removes_none() -> TestResult {
+    let mut readings = Readings::new()?;
+    let mut records = readings.records()?;
+    records.insert(&reading("R-001", "next"), T0)?;
+    records.insert(&reading("R-002", "next"), T0)?;
+    readings.database.connection.execute_batch(
+        "CREATE TRIGGER refuses BEFORE DELETE ON records_1 WHEN OLD.id = 'R-002' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )?;
+    let mut records = readings.records()?;
+
+    let deleted = records.delete_paths(&[path_of("R-001"), path_of("R-002")]);
+
+    assert_eq!(code(deleted), Some("records/storage"));
+    assert_eq!(paths(&records)?, [path_of("R-001"), path_of("R-002")]);
+    Ok(())
+}

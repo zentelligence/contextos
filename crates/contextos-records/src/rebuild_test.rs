@@ -57,6 +57,40 @@ fn files(folder: &Path) -> Result<BTreeMap<OsString, Vec<u8>>, std::io::Error> {
         .collect()
 }
 
+/// Takes the last entry off the single page each of `btrees` starts on, so that the page still reads and simply holds
+/// one entry fewer. Only SQLite's own check can tell.
+fn lose_last_entries(database: &VaultDatabase, directory: &Path, btrees: &[&str]) -> TestResult {
+    let size: i64 = database
+        .connection
+        .pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let file = database_file(directory);
+    let mut bytes = std::fs::read(&file)?;
+    for btree in btrees {
+        let root: i64 =
+            database
+                .connection
+                .query_row("SELECT rootpage FROM sqlite_schema WHERE name = ?", [btree], |row| {
+                    row.get(0)
+                })?;
+        let page = usize::try_from((root - 1) * size)?;
+        // A leaf of a table or of an index, whose count of entries follows its kind and its first free block.
+        assert!(matches!(bytes[page], 0x0D | 0x0A), "{btree} is not held in one page");
+        let entries = u16::from_be_bytes([bytes[page + 3], bytes[page + 4]]);
+        bytes[page + 3..page + 5].copy_from_slice(&(entries - 1).to_be_bytes());
+    }
+    std::fs::write(&file, bytes)?;
+    Ok(())
+}
+
+/// How many rows a statement on a connection of its own still returns, without an error.
+fn seen(directory: &Path, rows: &str) -> rusqlite::Result<i64> {
+    rusqlite::Connection::open(database_file(directory))?.query_row(
+        &format!("SELECT count(*) FROM ({rows})"),
+        [],
+        |row| row.get(0),
+    )
+}
+
 fn carried(salvage: &Salvage) -> Vec<(&str, bool)> {
     match salvage {
         Salvage::RegisterUnreadable => Vec::new(),
@@ -239,5 +273,43 @@ fn a_carried_base_keeps_its_folder_and_takes_another_that_holds_its_records() ->
     assert_eq!(live.record_paths(&readings.id)?, before);
     let records = live.records_of(&readings.id, &readings.columns)?;
     assert!(records.export(&path_of("R-007"))?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_base_whose_table_has_quietly_lost_a_row_is_not_carried() -> TestResult {
+    let (readings, _, _) = vault()?;
+    lose_last_entries(&readings.database, readings.directory.path(), &["records_1"])?;
+    assert_eq!(
+        seen(readings.directory.path(), "SELECT * FROM records_1 NOT INDEXED")?,
+        1
+    );
+
+    let mut rebuild = Rebuild::begin(readings.directory.path())?;
+    let salvage = rebuild.carry(|_| true)?;
+
+    assert_eq!(carried(&salvage), [(BOOKS, true), (READINGS, false)]);
+    assert_eq!(rebuild.database().base_with_id(&readings.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_register_that_has_quietly_lost_a_row_is_not_trusted() -> TestResult {
+    let (mut readings, _, declared) = vault()?;
+    // Registered last and last by path, so it is the last entry of the table and of the index the register is read by.
+    register(
+        &mut readings.database,
+        "memory/zines.base",
+        &declared,
+        BaseRole::Primary,
+    )?;
+    let path_index = "sqlite_autoindex_bases_2";
+    lose_last_entries(&readings.database, readings.directory.path(), &["bases", path_index])?;
+    assert_eq!(seen(readings.directory.path(), "SELECT * FROM bases ORDER BY path")?, 2);
+
+    assert_eq!(
+        survey_damaged(readings.directory.path(), |_| true)?,
+        Salvage::RegisterUnreadable
+    );
     Ok(())
 }

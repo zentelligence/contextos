@@ -176,3 +176,7 @@ impl VaultRecords {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "copy_test.rs"]
+mod tests;

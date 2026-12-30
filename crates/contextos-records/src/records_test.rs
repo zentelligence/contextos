@@ -347,3 +347,23 @@ fn one_base_never_reads_or_changes_the_records_of_another() -> TestResult {
     assert_eq!(records.base, READINGS);
     Ok(())
 }
+
+#[test]
+fn a_stored_value_of_another_type_is_an_error_rather_than_a_field_left_unset() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    // A number column takes any value SQLite has, so only tampering from outside can put text there.
+    readings
+        .database
+        .connection
+        .execute("UPDATE records_1 SET ratio = 'much'", [])?;
+
+    let records = readings.records()?;
+
+    assert_eq!(code(records.get(&path_of("R-001"))), Some("records/storage"));
+    assert_eq!(
+        code(records.records_under("memory/readings", true)),
+        Some("records/storage")
+    );
+    Ok(())
+}

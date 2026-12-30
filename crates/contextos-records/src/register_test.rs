@@ -276,3 +276,31 @@ fn a_base_whose_record_paths_cannot_be_read_takes_its_new_path_and_keeps_its_fol
     assert_eq!(found[0].location.folder, location(READINGS).folder);
     Ok(())
 }
+
+#[test]
+fn emptying_one_copy_leaves_every_other_base_whole() -> TestResult {
+    let mut readings = Readings::new()?;
+    let declared = columns(&json!({"state": {"type": "text"}}))?;
+    let books = register(&mut readings.database, "books.base", &declared, BaseRole::Copy)?;
+    let first = reading("R-007", "next");
+    let mut records = readings.records()?;
+    records.insert(&first, T0)?;
+    records.record_export(
+        &first.path,
+        &crate::Export {
+            revision: 1,
+            hash: crate::test_support::hash_of("note"),
+            exported: T0,
+        },
+    )?;
+    let held = (records.last_key("R")?, records.export(&first.path)?);
+
+    let retyped = columns(&json!({"state": {"type": "integer"}}))?;
+    readings.database.reset_copy(&books, &retyped)?;
+
+    let mut records = readings.records()?;
+    assert_eq!((records.last_key("R")?, records.export(&first.path)?), held);
+    // The columns are still noted as held, so a write does not try to add them again.
+    records.insert(&reading("R-008", "next"), T0)?;
+    Ok(())
+}

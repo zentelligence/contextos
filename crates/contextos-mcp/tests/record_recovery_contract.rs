@@ -7,12 +7,13 @@ use std::path::PathBuf;
 
 use contextos_mcp::{ContextOsServer, resolve_for_cli};
 use serde_json::{Value, json};
+use support::record_copy::{COPIED, promote, written};
 use support::record_lost::{
     BASE, FIRST, GARBAGE, SECOND, books, damage, files, findings, lose, noted, rebuild, rebuilt, record_state, resolve,
     text,
 };
-use support::record_notes::{WITHOUT_NOTES, read, server};
-use support::record_vault::{BoxError, READING_BASE, RecordVault, book, call, note, ok, refused};
+use support::record_notes::{NOTES, WITHOUT_NOTES, read, server};
+use support::record_vault::{BoxError, READING_BASE, RecordVault, book, call, note, ok, refused, sidecar};
 
 async fn assert_lost(server: &ContextOsServer, code: &str) -> Result<(), BoxError> {
     assert_eq!(
@@ -447,4 +448,107 @@ fn log_of(vault: &RecordVault) -> Result<String, BoxError> {
         .into_values()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .collect())
+}
+
+const GAMES: &str = "memory/games.base";
+
+/// Declares a base of records without notes at `memory/<name>.base`, over the folder `folder`, holding no id.
+fn declare(vault: &RecordVault, name: &str, folder: &str) -> Result<(), BoxError> {
+    vault.put(
+        &format!("memory/{name}.base"),
+        &READING_BASE.replace("memory/reading", folder),
+    )?;
+    let declared = sidecar(0, WITHOUT_NOTES).replace("reading.base|reading", &format!("{name}.base|{name}"));
+    vault.put(&format!("memory/{name}.md"), &declared)
+}
+
+fn games_book() -> Value {
+    let mut request = book("next");
+    request["path"] = json!(GAMES);
+    request
+}
+
+#[tokio::test]
+async fn a_base_whose_notes_were_never_in_a_database_is_not_rebuilt_from_them() -> Result<(), BoxError> {
+    // With no database at all, and with a sound one that holds another base.
+    for another in [false, true] {
+        let vault = RecordVault::declared(WITHOUT_NOTES)?;
+        // Started before the notes are there, since a start takes them into a database.
+        let server = server(&vault)?;
+        if another {
+            declare(&vault, "games", "memory/games")?;
+            ok(&server, "base_record_create", games_book()).await?;
+        }
+        vault.put(FIRST, &note("BOOK-001", "next"))?;
+
+        assert_refused(&vault, &server, "records/import-incomplete").await?;
+        assert_eq!(vault.database().exists(), another);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_sharing_its_folder_with_another_is_not_rebuilt() -> Result<(), BoxError> {
+    let vault = noted().await?;
+    declare(&vault, "other", "memory/reading")?;
+    lose(&vault)?;
+
+    assert_refused(&vault, &server(&vault)?, "records/folder-shared").await
+}
+
+#[tokio::test]
+async fn a_rebuild_gives_the_refusal_the_base_already_has() -> Result<(), BoxError> {
+    // A new base over the folder of one that has gone, whose records the database still holds.
+    let vault = noted().await?;
+    std::fs::remove_file(vault.path(BASE))?;
+    std::fs::remove_file(vault.path("memory/reading.md"))?;
+    declare(&vault, "fresh", "memory/reading")?;
+    let server = server(&vault)?;
+
+    for dry_run in [true, false] {
+        let outcomes = resolve(&server, json!({"path": "memory/fresh.base", "dry_run": dry_run})).await?;
+
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0]["resolved"], json!(false), "{outcomes:?}");
+        let message = text(&outcomes[0], "message");
+        assert!(message.contains("records/base-unnamed"), "{message}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_whose_promotion_is_unfinished_is_told_so_rather_than_rebuilt() -> Result<(), BoxError> {
+    let vault = RecordVault::declared(COPIED)?;
+    vault.put(FIRST, &written("BOOK-001", "next"))?;
+    // Starting copies the notes.
+    drop(server(&vault)?);
+    vault.put("memory/reading/loose.md", "No frontmatter.\n")?;
+    promote(&vault, "notes")?;
+
+    assert_refused(&vault, &server(&vault)?, "records/import-incomplete").await
+}
+
+#[tokio::test]
+async fn a_rebuild_that_does_not_hold_what_the_notes_say_is_not_kept() -> Result<(), BoxError> {
+    let vault = RecordVault::declared(NOTES)?;
+    declare(&vault, "games", "memory/games")?;
+    let first = server(&vault)?;
+    ok(&first, "base_record_create", games_book()).await?;
+    let older = std::fs::read(vault.database())?;
+    ok(&first, "base_record_create", book("next")).await?;
+    drop(first);
+    std::fs::write(vault.database(), older)?;
+    // What a fault in storing would do, to the table the reading base is about to be given.
+    rusqlite::Connection::open(vault.database())?.execute_batch(
+        "CREATE TRIGGER faulty AFTER INSERT ON exports BEGIN UPDATE records_2 SET _body = 'Other.'; END",
+    )?;
+    let server = server(&vault)?;
+
+    let (resolved, message) = rebuilt(&server).await?;
+
+    assert!(!resolved, "{message}");
+    assert!(message.contains("does not hold it as it is written"), "{message}");
+    let paths: Vec<String> = vault.register()?.into_iter().map(|row| row.path).collect();
+    assert_eq!(paths, [GAMES]);
+    Ok(())
 }
