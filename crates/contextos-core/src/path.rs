@@ -7,7 +7,7 @@ use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ResolvedPath;
+use crate::{ResolvedPath, SealedNames};
 
 /// Identifies an allowed vault root without exposing its filesystem path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -154,16 +154,9 @@ fn is_valid_scheme_token(name: &str) -> bool {
 pub struct VaultSet {
     roots: Vec<VaultRoot>,
     /// Folders that no path of this set may name.
-    sealed: Vec<PathBuf>,
+    pub(crate) sealed: Vec<PathBuf>,
     /// Folders in which every entry whose name begins with the given one is sealed.
-    sealed_names: Vec<SealedNames>,
-}
-
-/// The entries of `folder` whose names begin with `beginning`, and all that lies in them.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SealedNames {
-    pub folder: PathBuf,
-    pub beginning: String,
+    pub(crate) sealed_names: Vec<SealedNames>,
 }
 
 impl TryFrom<Vec<VaultRoot>> for VaultSet {
@@ -198,69 +191,6 @@ impl TryFrom<Vec<VaultRoot>> for VaultSet {
 }
 
 impl VaultSet {
-    /// This set with `folder` sealed: no path at or below it resolves, though the folders around it stay as they are.
-    /// The folder need not exist yet, and one outside every root changes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the folder cannot be resolved.
-    pub fn sealing(mut self, folder: &Path) -> Result<Self, PathError> {
-        self.sealed.push(resolve_with_missing_suffix(folder)?);
-        Ok(self)
-    }
-
-    /// This set with every entry of `folder` whose name begins with `beginning` sealed, along with all that lies in
-    /// one, whether or not any exists yet. The folder itself and its other entries stay open.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the folder cannot be resolved.
-    pub fn sealing_names(mut self, folder: &Path, beginning: &str) -> Result<Self, PathError> {
-        self.sealed_names.push(SealedNames {
-            folder: resolve_with_missing_suffix(folder)?,
-            beginning: beginning.to_lowercase(),
-        });
-        Ok(self)
-    }
-
-    /// Whether the resolved path `path` is sealed or lies in what is.
-    #[must_use]
-    pub fn seals(&self, path: &Path) -> bool {
-        self.sealed.iter().any(|folder| lies_within(path, folder))
-            || self.sealed_names.iter().any(|names| {
-                lies_within(path, &names.folder)
-                    && path
-                        .components()
-                        .nth(names.folder.components().count())
-                        .is_some_and(|name| {
-                            name.as_os_str()
-                                .to_string_lossy()
-                                .to_lowercase()
-                                .starts_with(&names.beginning)
-                        })
-            })
-    }
-
-    /// Whether the resolved path `path` is a folder that holds a sealed one, or is one, so that moving or removing it
-    /// would take the sealed folder too.
-    #[must_use]
-    pub fn holds_sealed(&self, path: &Path) -> bool {
-        self.sealed.iter().any(|folder| lies_within(folder, path))
-            || self.sealed_names.iter().any(|names| lies_within(&names.folder, path))
-    }
-
-    /// The names sealed within a folder.
-    #[must_use]
-    pub fn sealed_names(&self) -> &[SealedNames] {
-        &self.sealed_names
-    }
-
-    /// The sealed folders.
-    #[must_use]
-    pub fn sealed(&self) -> &[PathBuf] {
-        &self.sealed
-    }
-
     /// Returns the number of configured roots.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -357,6 +287,18 @@ impl VaultPath {
     #[must_use]
     pub const fn root_id(&self) -> VaultRootId {
         self.root
+    }
+
+    /// The folder this path lies in, or `None` for a vault root itself. A validated path has its links resolved, so
+    /// the names above its last are the folders it lies in, inside the same root, and nothing sealed: what holds an
+    /// open path is open.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        Some(Self {
+            root: self.root,
+            relative: self.relative.parent()?.to_owned(),
+            absolute: self.absolute.parent()?.to_owned(),
+        })
     }
 
     /// Returns the path relative to its selected vault root.
@@ -606,18 +548,6 @@ impl VaultPath {
             absolute,
         })
     }
-}
-
-/// Whether `path` is `folder` or lies in it, with names compared without regard to case, since a file system that
-/// ignores it would otherwise open a sealed folder under another spelling.
-fn lies_within(path: &Path, folder: &Path) -> bool {
-    let mut names = path.components();
-    folder.components().all(|wanted| {
-        names.next().is_some_and(|name| {
-            let fold = |component: Component<'_>| component.as_os_str().to_string_lossy().to_lowercase();
-            fold(name) == fold(wanted)
-        })
-    })
 }
 
 /// Detects a `{name}://{relative-path}` prefix and looks up the
@@ -975,3 +905,7 @@ impl PathError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "path_test.rs"]
+mod tests;

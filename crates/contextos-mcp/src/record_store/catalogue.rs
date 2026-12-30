@@ -137,6 +137,20 @@ pub(super) struct Catalogue {
     /// How many times the bases have been asked about, for tests of what a walk of a folder costs.
     #[cfg(test)]
     pub(super) refreshes: usize,
+    /// Run once, after the register is read and before the bases are judged, for tests of what happens in between.
+    #[cfg(test)]
+    pub(super) before_judging: Interruption,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct Interruption(pub(super) Option<Box<dyn FnOnce() + Send>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Interruption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("Interruption").field(&self.0.is_some()).finish()
+    }
 }
 
 impl Catalogue {
@@ -175,6 +189,10 @@ impl Catalogue {
             self.find_stranded(vault, rows(&register));
         }
         self.drop_reunited(vault);
+        #[cfg(test)]
+        if let Some(interrupt) = self.before_judging.0.take() {
+            interrupt();
+        }
         self.judge(sources, &register);
         register
     }
@@ -395,3 +413,7 @@ fn versions(vault: DeclaringVault<'_>, base: &str, template: Option<&str>) -> Ve
     };
     [version(base), version(&sidecar_of(base)), template.and_then(version)]
 }
+
+#[cfg(test)]
+#[path = "catalogue_test.rs"]
+mod tests;

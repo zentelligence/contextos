@@ -29,7 +29,7 @@ pub use copy::{CopyChanges, NoteCopy};
 pub use database::{Access, DataVersion, VaultDatabase, database_file};
 pub use error::RecordsError;
 pub use exports::{Export, Exporting};
-pub use folders::{FolderFound, FolderRead};
+pub use folders::{FolderFound, FolderListed, FolderRead, Listed};
 pub use rebuild::{Rebuild, Salvage, SalvagedBase, survey_damaged};
 pub use records::{BaseRecords, Record, RecordEntry, StoredRecord};
 pub use register::{BaseLocation, BaseRole, BaseSummary, Holdings, NewBase, RegisteredBase};

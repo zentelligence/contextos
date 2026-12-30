@@ -17,6 +17,7 @@ use super::catalogue::Concern;
 use super::declaration::{BASE_ID, DeclaringVault, SidecarFacts, SqliteBase, sidecar_of};
 use super::discovery::{discover, exists_exactly, unpaired_notes};
 use super::error::{RecordIssue, Unfit};
+use super::folder::asking;
 use super::ownership::Unusable;
 use super::{VaultRecords, access};
 
@@ -40,6 +41,7 @@ impl VaultRecords {
         let Some(row) = self.registered_row(root, base)? else {
             return operation(None);
         };
+        asking(base);
         self.database(root, &base.base)?
             .with(access(), |database| {
                 let Some((database, _)) = database else {
@@ -335,3 +337,7 @@ pub(super) fn holds(vault: DeclaringVault<'_>, base: &str, id: &BaseId) -> bool 
             read @ SidecarFacts::Read { .. } => read.id() == Some(id),
         })
 }
+
+#[cfg(test)]
+#[path = "identity_test.rs"]
+mod tests;

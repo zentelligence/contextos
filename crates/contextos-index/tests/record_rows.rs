@@ -1,12 +1,14 @@
-//! A managed index of a folder of records takes each row's title and summary from the records read with the folder.
+//! A managed index of a folder of records lists it and takes each row's title and summary from one question of the
+//! store.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use contextos_core::{
-    ContentHash, DeleteMutation, DeleteOutcome, FolderQuery, FolderRecords, HeldRecord, MoveMutation, MoveOutcome,
-    NoSubstrateServices, Origin, RecordContent, RecordEntry, RecordScope, RecordStore, RecordStoreError, RecordText,
-    VaultPath, VaultPathInput, VaultRoot, VaultRootId, VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
+    ContentHash, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, HeldRecord, MoveMutation,
+    MoveOutcome, NoSubstrateServices, Origin, RecordContent, RecordEntry, RecordScope, RecordStanding, RecordStore,
+    RecordStoreError, RecordText, VaultPath, VaultPathInput, VaultRoot, VaultRootId, VaultRootInput, VaultSet,
+    WriteMutation, WriteOutcome,
 };
 use contextos_fs::{
     Filesystem, FilesystemConfig, FilesystemService, FilesystemServiceConfig, FsLimits, default_hidden_patterns,
@@ -27,12 +29,13 @@ impl contextos_core::Clock for FixedClock {
     }
 }
 
-/// One record at `reading/dune.md`, which can only be read with its folder.
+/// One record at `reading/dune.md`, which can only be read with its folder's listing.
 #[derive(Debug, Default)]
 struct OneRecord {
-    /// Whether it says it has nothing in any folder, and how often a folder was read all the same.
-    nothing_anywhere: bool,
+    /// How often a folder's listing, a folder's records, and every record were asked for.
+    listings: AtomicUsize,
     folders: AtomicUsize,
+    everything: AtomicUsize,
 }
 
 fn refusal() -> RecordStoreError {
@@ -63,16 +66,17 @@ impl RecordStore for OneRecord {
         Ok(None)
     }
 
-    fn may_hold_files_in(&self, _folder: &VaultPath) -> bool {
-        !self.nothing_anywhere
+    fn read_folder(&self, _query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
+        self.folders.fetch_add(1, Ordering::SeqCst);
+        Err(refusal())
     }
 
-    fn read_folder(&self, query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
-        self.folders.fetch_add(1, Ordering::SeqCst);
+    fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
         let Value::Object(fields) = json!({"title": "Sand and spice", "summary": "A desert planet."}) else {
             return Err(refusal());
         };
-        Ok(FolderRecords::Read(if query.folder.portable_relative() == "reading" {
+        let records = if folder.portable_relative() == "reading" {
             vec![HeldRecord {
                 entry: entry(),
                 content: RecordContent::Fields {
@@ -82,10 +86,20 @@ impl RecordStore for OneRecord {
             }]
         } else {
             Vec::new()
+        };
+        Ok(Some(FolderContents {
+            records,
+            ..FolderContents::default()
         }))
     }
 
+    /// Said without listing, as a store with an index over its paths says it, so that a missing file asks for none.
+    fn standing(&self, _path: &VaultPath) -> Result<RecordStanding, RecordStoreError> {
+        Ok(RecordStanding::default())
+    }
+
     fn list(&self, _root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {
+        self.everything.fetch_add(1, Ordering::SeqCst);
         Ok(vec![entry()])
     }
 
@@ -173,14 +187,12 @@ fn a_row_for_a_record_takes_its_title_and_summary_from_the_record_read_with_its_
 }
 
 #[test]
-fn a_folder_the_store_has_nothing_in_is_not_asked_for_its_records() -> TestResult {
-    let store = Arc::new(OneRecord {
-        nothing_anywhere: true,
-        ..OneRecord::default()
-    });
+fn a_folder_is_listed_and_its_records_read_by_one_question() -> TestResult {
+    let store = Arc::new(OneRecord::default());
 
     rebuilt(Arc::clone(&store))?;
 
-    assert_eq!(store.folders.load(Ordering::SeqCst), 0);
+    let asked = [&store.listings, &store.folders, &store.everything].map(|count| count.load(Ordering::SeqCst));
+    assert_eq!(asked, [1, 0, 0]);
     Ok(())
 }

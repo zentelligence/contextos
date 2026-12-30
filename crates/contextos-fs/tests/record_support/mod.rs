@@ -8,9 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contextos_core::{
-    Clock, ContentHash, DeleteMode, DeleteMutation, DeleteOutcome, MoveMutation, MoveOutcome, NoteCustody, Origin,
-    RecordEntry, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText, VaultPath, VaultPathInput,
-    VaultRoot, VaultRootId, VaultRootInput, VaultSet, WriteMutation, WriteOutcome,
+    Clock, ContentHash, DeleteMode, DeleteMutation, DeleteOutcome, FolderContents, HeldRecord, MoveMutation,
+    MoveOutcome, NoteCustody, Origin, RecordContent, RecordEntry, RecordScope, RecordStanding, RecordStore,
+    RecordStoreError, RecordText, VaultPath, VaultPathInput, VaultRoot, VaultRootId, VaultRootInput, VaultSet,
+    WriteMutation, WriteOutcome,
 };
 use contextos_fs::{Filesystem, FilesystemConfig, FilesystemService, FilesystemServiceConfig, FsLimits};
 use sha2::{Digest, Sha256};
@@ -37,8 +38,12 @@ struct State {
     /// The file the store says must move along with whatever is moved.
     companion: Option<(VaultPath, VaultPath)>,
     calls: usize,
+    /// How often a folder was asked about as a whole.
+    folder_questions: usize,
     /// How often every record was asked for.
     lists: usize,
+    /// How often one folder's listing was asked for.
+    folder_listings: usize,
     /// Run as a folder's records are about to be removed.
     before_folder_delete: Option<Hook>,
     /// A folder without which the records cannot be told, as when what declares them lies in it.
@@ -153,6 +158,14 @@ impl MemoryRecords {
         self.state().calls
     }
 
+    pub fn folder_questions(&self) -> usize {
+        self.state().folder_questions
+    }
+
+    pub fn folder_listings(&self) -> usize {
+        self.state().folder_listings
+    }
+
     pub fn lists(&self) -> usize {
         self.state().lists
     }
@@ -213,7 +226,8 @@ impl RecordStore for MemoryRecords {
     /// Says as a store does of a folder no record is in or below a scope of.
     fn may_hold_files_in(&self, folder: &VaultPath) -> bool {
         let relative = folder.portable_relative();
-        let state = self.state();
+        let mut state = self.state();
+        state.folder_questions += 1;
         SCOPES
             .iter()
             .any(|scope| relative.starts_with(scope.trim_end_matches('/')))
@@ -228,6 +242,39 @@ impl RecordStore for MemoryRecords {
             return Err(refusal());
         }
         Ok(())
+    }
+
+    fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
+        let relative = folder.portable_relative();
+        let mut state = self.state();
+        state.folder_listings += 1;
+        if state.unusable.as_deref() == Some(relative.as_str()) {
+            return Err(refusal());
+        }
+        let prefix = if relative.is_empty() {
+            String::new()
+        } else {
+            format!("{relative}/")
+        };
+        let mut contents = FolderContents::default();
+        for (path, (content, revision)) in &state.records {
+            let Some(rest) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some((name, _)) = rest.split_once('/') {
+                contents.folders.insert(name.to_owned());
+                continue;
+            }
+            let fields = serde_json::Map::from_iter([("title".to_owned(), content.trim().into())]);
+            contents.records.push(HeldRecord {
+                entry: entry(path, content, *revision),
+                content: RecordContent::Fields {
+                    fields,
+                    body: String::new(),
+                },
+            });
+        }
+        Ok(Some(contents))
     }
 
     fn list(&self, _root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

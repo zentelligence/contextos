@@ -11,6 +11,7 @@ mod projection;
 mod records;
 mod resolved;
 mod routing;
+mod sealing;
 mod tags;
 mod team;
 mod vault;
@@ -28,10 +29,10 @@ pub use team::{
     TeamMemberRecord, TeamRoster, TeamRosterError, TeamRule,
 };
 
-pub use folder_records::{FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm};
+pub use folder_records::{FolderContents, FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm};
 pub use path::{
-    PathError, PortableRelativePath, RESERVED_VAULT_NAMES, SealedNames, VaultChildInput, VaultPath, VaultPathInput,
-    VaultRoot, VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,
+    PathError, PortableRelativePath, RESERVED_VAULT_NAMES, VaultChildInput, VaultPath, VaultPathInput, VaultRoot,
+    VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,
 };
 pub use pipeline::{
     AppendMutation, AppendOutcome, AppliesMutations, Clock, ContentHash, ContentHashError, CreateDirectoryMutation,
@@ -51,6 +52,8 @@ pub use routing::{
     NoSubstrateServices, OperationRoute, OperationRouter, OperationRouterConfig, OperationService, ProjectsDefinitions,
     RecordsEvents, RoutedEvents, RoutesOperations, ScopedService, ScopedWarning, UpdatesSearch, VersionsVault,
 };
+pub use sealing::{EntriesIn, SealedNames};
 pub use vault::{
-    AppendsVault, FolderWalk, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText, WritesVault,
+    AppendsVault, FolderListing, FolderWalk, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText,
+    WritesVault,
 };

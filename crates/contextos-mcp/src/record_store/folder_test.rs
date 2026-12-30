@@ -1,14 +1,15 @@
 //! A folder of records asked for once.
 
 use contextos_core::{
-    FolderQuery, FolderRecords, HeldRecord, Origin, RecordContent, RecordForm, RecordStore, VaultPath, VaultPathInput,
-    WriteContent, WriteMutation,
+    FolderQuery, FolderRecords, HeldRecord, NoSubstrateServices, Origin, RecordContent, RecordForm, RecordStore,
+    VaultPath, VaultPathInput, WriteContent, WriteMutation,
 };
 use contextos_obsidian::FrontmatterDocument;
 
 use std::sync::Arc;
 
 use crate::record_store::DerivedReads;
+use crate::record_store::folder::ASKED;
 use crate::{Config, ContextOsServer};
 
 type BoxError = Box<dyn std::error::Error>;
@@ -16,19 +17,19 @@ type BoxError = Box<dyn std::error::Error>;
 const TEMPLATE: &str =
     "---\ntype: book\ncolumns:\n  state: {type: text}\n  pages: {type: integer}\n  authors: {type: list}\n---\n";
 
-const SIDECAR: &str = "---\nkey_prefix: BOOK\nkey_format: '{key_prefix}-{key_id}'\nkey_prefixes:\n  BOOK: 0\n\
+pub(in crate::record_store) const SIDECAR: &str = "---\nkey_prefix: BOOK\nkey_format: '{key_prefix}-{key_id}'\nkey_prefixes:\n  BOOK: 0\n\
                        last_create: t0\nlast_update: t0\nprimary: sqlite\nsecondary: none\n\
                        template: '[[templates/reading]]'\n---\n";
 
 /// A vault with the base of readings in SQLite.
-struct Vault {
-    directory: tempfile::TempDir,
-    _state: tempfile::TempDir,
-    server: ContextOsServer,
+pub(in crate::record_store) struct Vault {
+    pub(in crate::record_store) directory: tempfile::TempDir,
+    state: tempfile::TempDir,
+    pub(in crate::record_store) server: ContextOsServer,
 }
 
 impl Vault {
-    fn holding(records: &[&str]) -> Result<Self, BoxError> {
+    pub(in crate::record_store) fn holding(records: &[&str]) -> Result<Self, BoxError> {
         let directory = tempfile::Builder::new().prefix("vault").tempdir()?;
         let state = tempfile::tempdir()?;
         for folder in ["templates", "memory"] {
@@ -47,7 +48,7 @@ impl Vault {
         let vault = Self {
             server: ContextOsServer::try_from(config)?,
             directory,
-            _state: state,
+            state,
         };
         for record in records {
             vault.write(record)?;
@@ -55,11 +56,16 @@ impl Vault {
         Ok(vault)
     }
 
-    fn path(&self, relative: &str) -> Result<VaultPath, BoxError> {
+    pub(in crate::record_store) fn path(&self, relative: &str) -> Result<VaultPath, BoxError> {
         Ok(VaultPath::try_from(VaultPathInput {
             roots: &self.server.roots,
             raw: relative,
         })?)
+    }
+
+    /// The file of the vault's database.
+    pub(in crate::record_store) fn database_file(&self) -> std::path::PathBuf {
+        contextos_records::database_file(&self.state.path().join("sqlite"))
     }
 
     fn write(&self, relative: &str) -> Result<(), BoxError> {
@@ -107,7 +113,7 @@ fn paths(records: &[HeldRecord]) -> Vec<&str> {
     records.iter().map(|record| record.entry.path.as_str()).collect()
 }
 
-const ONE: &str = "memory/reading/book-001.md";
+pub(in crate::record_store) const ONE: &str = "memory/reading/book-001.md";
 const TWO: &str = "memory/reading/shelf/book-002.md";
 
 #[test]
@@ -274,5 +280,83 @@ fn the_servers_own_readers_read_a_folder_at_once_too_and_fall_back_to_files_only
         Some("records/column-changed")
     );
     assert_eq!(derived(true).read_folder(&query)?, FolderRecords::ReadSingly);
+    Ok(())
+}
+
+/// A second base, of the shelf beside the readings, with one record.
+const SHELF: &str = "memory/shelf/book-003.md";
+
+fn vault_with_two_bases() -> Result<Vault, BoxError> {
+    let vault = Vault::holding(&[ONE, TWO])?;
+    let memory = vault.directory.path().join("memory");
+    std::fs::write(memory.join("shelf.base"), "filters: file.inFolder(\"memory/shelf\")\n")?;
+    std::fs::write(memory.join("shelf.md"), SIDECAR)?;
+    // Made outside the server, so it is told of it.
+    let root = vault.path("memory")?.root_id();
+    vault.server.records.catalogue(root)?.1.watch("memory/shelf.base");
+    vault.write(SHELF)?;
+    Ok(vault)
+}
+
+#[test]
+fn an_index_refresh_of_a_folder_touches_only_the_bases_that_reach_it_and_each_once() -> Result<(), BoxError> {
+    let vault = vault_with_two_bases()?;
+    let index = vault.server.indexes[0].as_ref().ok_or("no index service")?;
+    let asked = |folder: &str| -> Result<Vec<String>, BoxError> {
+        let folder = vault.path(folder)?;
+        let origin = || Origin::Tool("test".to_owned());
+        // Written first, so that what is counted is the listing and not the search for a missing index.
+        index.rebuild_report(&folder, origin(), false, &NoSubstrateServices)?;
+        ASKED.with_borrow_mut(Vec::clear);
+        index.rebuild_report(&folder, origin(), true, &NoSubstrateServices)?;
+        Ok(ASKED.with_borrow_mut(std::mem::take))
+    };
+
+    assert_eq!(asked("memory/shelf")?, ["memory/shelf.base"]);
+    // The folder itself and the folder below it are each listed once.
+    assert_eq!(asked("memory/reading")?, ["memory/reading.base", "memory/reading.base"]);
+    Ok(())
+}
+
+#[test]
+fn a_listing_takes_the_records_directly_in_the_folder_and_only_names_the_folders_below() -> Result<(), BoxError> {
+    let vault = vault_with_two_bases()?;
+    let listed = |folder: &str| -> Result<(Vec<String>, Vec<String>), BoxError> {
+        let contents = vault
+            .server
+            .records
+            .list_folder(&vault.path(folder)?)?
+            .ok_or("not listed at once")?;
+        let records = contents.records.into_iter().map(|record| record.entry.path).collect();
+        Ok((records, contents.folders.into_iter().collect()))
+    };
+    let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+
+    assert_eq!(listed("memory")?, (Vec::new(), named(&["reading", "shelf"])));
+    assert_eq!(listed("memory/reading")?, (named(&[ONE]), named(&["shelf"])));
+    assert_eq!(listed("memory/shelf")?, (named(&[SHELF]), Vec::new()));
+    assert_eq!(listed("templates")?, (Vec::new(), Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn a_listing_leaves_out_a_base_below_that_cannot_be_served_and_refuses_the_folder_of_one() -> Result<(), BoxError> {
+    let vault = vault_with_two_bases()?;
+    let derived = DerivedReads {
+        records: Arc::clone(&vault.server.records),
+        files_where_refused: false,
+    };
+    std::fs::write(
+        vault.directory.path().join("memory/shelf.md"),
+        SIDECAR.replace("templates/reading", "templates/none"),
+    )?;
+    let above = vault.path("memory")?;
+    let refused = vault.path("memory/shelf")?;
+
+    let contents = vault.server.records.list_folder(&above)?.ok_or("not listed at once")?;
+    assert_eq!(contents.folders.into_iter().collect::<Vec<_>>(), ["reading"]);
+    assert!(vault.server.records.list_folder(&refused).is_err());
+    // The server's own readers then list the folder the ordinary way, which leaves the refused base out.
+    assert_eq!(derived.list_folder(&refused)?, None);
     Ok(())
 }

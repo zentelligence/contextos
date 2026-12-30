@@ -85,13 +85,15 @@ pub trait ReadsVault: Send + Sync {
     fn read_optional_text_in(&self, _walk: &FolderWalk, path: &VaultPath) -> Result<Option<VaultText>, Self::Error> {
         self.read_optional_text(path)
     }
+}
 
-    /// The frontmatter of each record directly in `folder`, by file name, for an adapter that holds records and can
-    /// hand them over together. A file that is not among them is read by itself, which is also how any failure is
-    /// told.
-    fn folder_fields(&self, _folder: &VaultPath) -> HashMap<String, Map<String, Value>> {
-        HashMap::new()
-    }
+/// The direct children of a folder, with what was already read of those among them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FolderListing {
+    pub entries: Vec<VaultEntry>,
+    /// The frontmatter of the records among the entries, by file name. A file that is not among them is read by
+    /// itself, which is also how any failure is told.
+    pub fields: HashMap<String, Map<String, Value>>,
 }
 
 /// Consumer-owned port for direct-child discovery.
@@ -104,6 +106,19 @@ pub trait ListsVault: Send + Sync {
     ///
     /// Returns the adapter's typed discovery error.
     fn list(&self, path: &VaultPath) -> Result<Vec<VaultEntry>, Self::Error>;
+
+    /// As [`ListsVault::list`], together with the fields of the records listed, for an adapter that holds records and
+    /// can hand over both at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`ListsVault::list`].
+    fn list_with_fields(&self, path: &VaultPath) -> Result<FolderListing, Self::Error> {
+        Ok(FolderListing {
+            entries: self.list(path)?,
+            fields: HashMap::new(),
+        })
+    }
 }
 
 /// Consumer-owned port for append-only vault records.

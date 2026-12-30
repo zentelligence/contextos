@@ -119,15 +119,20 @@ impl VaultDatabase {
 
     /// Returns what tells whether another connection, such as another process's, has changed the database.
     ///
+    /// It is asked before an operation, so it waits for a locked database on the same terms as one, and a wait it has
+    /// spent is not spent again.
+    ///
     /// # Errors
     ///
     /// Returns a storage failure.
     pub fn data_version(&self) -> Result<DataVersion, RecordsError> {
+        // A wait that cannot be set leaves the one there was, which is only longer or shorter.
+        let _ = self.connection.busy_timeout(patience::wait_for(&self.file));
         let version = self
             .connection
-            .prepare_cached("PRAGMA data_version")?
-            .query_row([], |row| row.get(0))?;
-        Ok(DataVersion(version))
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get(0)));
+        Ok(DataVersion(patience::heard(&self.file, version)?))
     }
 
     /// Starts a transaction that holds the write lock from the start, so that what it reads is what it writes over. The

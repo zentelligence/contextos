@@ -3,7 +3,7 @@
 mod record_support;
 
 use contextos_core::ReadsVault;
-use contextos_fs::{FsError, ReadTextRequest};
+use contextos_fs::{FsError, ReadManyRequest, ReadTextRequest};
 use record_support::{TestResult, Vault};
 
 const PLAIN: [&str; 3] = ["notes/a.md", "notes/b.md", "notes/c.md"];
@@ -95,5 +95,45 @@ fn a_record_made_between_two_walks_is_read_by_the_second() -> TestResult {
     let second = vault.filesystem.walk_folder(&folder);
 
     assert_eq!(vault.filesystem.read_text_in(&second, &request)?.content, "a record\n");
+    Ok(())
+}
+
+#[test]
+fn a_batch_of_files_asks_about_each_folder_once_and_about_no_file_of_a_folder_without_records() -> TestResult {
+    let vault = vault_of_notes()?;
+    let paths = PLAIN
+        .into_iter()
+        .chain(["notes/deeper/d.md"])
+        .map(|path| vault.path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let asked = (vault.records.calls(), vault.records.folder_questions());
+
+    let read = vault.filesystem.read_many(ReadManyRequest { paths })?;
+
+    assert!(read.iter().all(|item| item.content.as_deref() == Some("on disk\n")));
+    assert_eq!(
+        (vault.records.calls(), vault.records.folder_questions()),
+        (asked.0, asked.1 + 2)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_batch_reads_the_records_of_a_folder_that_has_them() -> TestResult {
+    let vault = vault_of_notes()?;
+    vault.records.seed("notes/a.md", "a record\n");
+    vault.records.seed("notes/only.md", "no file\n");
+    let paths = ["notes/a.md", "notes/b.md", "notes/only.md", "notes/none.md"]
+        .into_iter()
+        .map(|path| vault.path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let read = vault.filesystem.read_many(ReadManyRequest { paths })?;
+
+    let contents: Vec<Option<&str>> = read.iter().map(|item| item.content.as_deref()).collect();
+    assert_eq!(
+        contents,
+        [Some("a record\n"), Some("on disk\n"), Some("no file\n"), None]
+    );
     Ok(())
 }

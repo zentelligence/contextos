@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use contextos_core::{RecordEntry, VaultPath};
+use contextos_core::{FolderContents, RecordEntry, VaultPath};
 
 use crate::record_read::RecordFailure;
 use crate::{DirectoryEntry, EntryKind, Filesystem, FsError};
@@ -64,7 +64,6 @@ impl RecordsBelow {
     }
 
     /// The direct children of `relative`: `disk` with the records and the folders above them added, each name once.
-    /// A record replaces a file of its name; a directory on disk stays, since it holds other things.
     pub(crate) fn merge(&self, relative: &str, disk: Vec<DirectoryEntry>, include_sizes: bool) -> Vec<DirectoryEntry> {
         let mut entries: BTreeMap<String, DirectoryEntry> =
             disk.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
@@ -73,12 +72,9 @@ impl RecordsBelow {
                 Some((folder, _)) => (folder, EntryKind::Directory),
                 None => (rest, EntryKind::File),
             };
-            if entries.get(name).is_some_and(|held| held.kind == EntryKind::Directory) {
-                continue;
-            }
             let file = (kind == EntryKind::File).then_some(record);
-            entries.insert(
-                name.to_owned(),
+            add_child(
+                &mut entries,
                 DirectoryEntry {
                     name: name.to_owned(),
                     kind,
@@ -89,6 +85,44 @@ impl RecordsBelow {
         }
         entries.into_values().collect()
     }
+}
+
+/// Adds what the record store shows to the children found on disk. A record replaces a file of its name; a
+/// directory on disk stays, since it holds other things.
+fn add_child(entries: &mut BTreeMap<String, DirectoryEntry>, child: DirectoryEntry) {
+    if entries
+        .get(&child.name)
+        .is_some_and(|held| held.kind == EntryKind::Directory)
+    {
+        return;
+    }
+    entries.insert(child.name.clone(), child);
+}
+
+/// The direct children of a folder: `disk` with the records directly in it, and the folders records lie in, added.
+pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents) -> Vec<DirectoryEntry> {
+    let mut entries: BTreeMap<String, DirectoryEntry> =
+        disk.into_iter().map(|entry| (entry.name.clone(), entry)).collect();
+    for record in &contents.records {
+        let path = &record.entry.path;
+        let child = DirectoryEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            kind: EntryKind::File,
+            size: None,
+            modified: Some(record.entry.modified),
+        };
+        add_child(&mut entries, child);
+    }
+    for name in &contents.folders {
+        let child = DirectoryEntry {
+            name: name.clone(),
+            kind: EntryKind::Directory,
+            size: None,
+            modified: None,
+        };
+        add_child(&mut entries, child);
+    }
+    entries.into_values().collect()
 }
 
 impl Filesystem {

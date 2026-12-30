@@ -10,8 +10,8 @@ use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::{
-    ContentHash, DeleteMutation, DeleteOutcome, FolderQuery, FolderRecords, MoveMutation, MoveOutcome, VaultPath,
-    VaultRootId, WriteMutation, WriteOutcome,
+    ContentHash, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, MoveMutation, MoveOutcome,
+    VaultPath, VaultRootId, WriteMutation, WriteOutcome,
 };
 
 /// Which store a path belongs to. Two paths of one vault root with equal scopes are held by the same store, so a
@@ -240,6 +240,17 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
     /// Returns why the records of the folder cannot be read, never answering as though there were none.
     fn read_folder(&self, _query: &FolderQuery<'_>) -> Result<FolderRecords, RecordStoreError> {
         Ok(FolderRecords::ReadSingly)
+    }
+
+    /// What a listing of `folder` shows of the store's records, for a reader that asks once for the folder, or
+    /// `None` when the store cannot say at once and its records are listed by [`RecordStore::list`].
+    ///
+    /// # Errors
+    ///
+    /// Returns why the records of the folder cannot be listed. Records below it that cannot be read are left out, as
+    /// [`RecordStore::list`] leaves them out.
+    fn list_folder(&self, _folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
+        Ok(None)
     }
 
     /// Every record of the vault root, in any order.

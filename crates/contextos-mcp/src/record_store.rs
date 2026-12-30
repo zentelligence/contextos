@@ -40,9 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderQuery, FolderRecords, MoveMutation, MoveOutcome,
-    NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError,
-    RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, MoveMutation,
+    MoveOutcome, NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore,
+    RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
 };
 use contextos_fs::Filesystem;
 use contextos_records::{Access, Record, RecordsError, StoredRecord};
@@ -477,6 +477,10 @@ impl RecordStore for VaultRecords {
         Ok(self.records_of_folder(query)?)
     }
 
+    fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
+        Ok(Some(self.listing_of_folder(folder)?))
+    }
+
     fn check_folder(&self, folder: &VaultPath) -> Result<(), RecordStoreError> {
         let relative = folder.portable_relative();
         let root = folder.root_id();
@@ -703,6 +707,11 @@ impl RecordStore for DerivedReads {
             Err(_) if self.files_where_refused => Ok(FolderRecords::ReadSingly),
             read => read,
         }
+    }
+
+    /// A folder refused here is listed the ordinary way, which leaves out the base that cannot be read.
+    fn list_folder(&self, folder: &VaultPath) -> Result<Option<FolderContents>, RecordStoreError> {
+        Ok(self.records.list_folder(folder).unwrap_or_default())
     }
 
     fn list(&self, root: VaultRootId) -> Result<Vec<RecordEntry>, RecordStoreError> {

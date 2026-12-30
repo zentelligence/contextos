@@ -4,7 +4,7 @@ use std::fs::{self, Metadata};
 use std::io::Read;
 use std::path::Path;
 
-use contextos_core::VaultPath;
+use contextos_core::{FolderContents, VaultPath};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use walkdir::WalkDir;
 
 use crate::record_read::RecordFailure;
-use crate::record_view::RecordsBelow;
+use crate::record_view::{RecordsBelow, merged};
 use crate::regular_file::{is_not_regular_file, open_regular_file};
 use crate::{ContentHash, Filesystem, FsError};
 
@@ -129,18 +129,48 @@ impl Filesystem {
     /// Returns a typed error for unauthorised, missing, non-directory, or
     /// unreadable paths.
     pub fn list_directory(&self, request: &ListDirectoryRequest) -> Result<DirectoryListing, FsError> {
-        let path = self.authorise(&request.path)?;
+        self.authorise(&request.path)?;
         let entries = self.listed_entries(&request.path, false)?;
-        let hidden = self.hidden(&request.path)?;
-        let excludes = exclusion_matcher(path, hidden, &[])?;
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| !is_excluded(&excludes, Path::new(&entry.name), entry.kind == EntryKind::Directory))
-            .collect();
+        let entries = self.shown(&request.path, entries)?;
         Ok(DirectoryListing {
             rendered: render_entries(&entries, false),
             entries,
         })
+    }
+
+    /// Those of the direct children of the folder `path` that its vault does not hide from listings.
+    pub(crate) fn shown(&self, path: &VaultPath, entries: Vec<DirectoryEntry>) -> Result<Vec<DirectoryEntry>, FsError> {
+        let excludes = exclusion_matcher(path.into(), self.hidden(path)?, &[])?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !is_excluded(&excludes, Path::new(&entry.name), entry.kind == EntryKind::Directory))
+            .collect())
+    }
+
+    /// The direct children of the folder `path`, already authorised, on disk and among `contents`.
+    pub(crate) fn entries_with(
+        &self,
+        path: &VaultPath,
+        contents: &FolderContents,
+    ) -> Result<Vec<DirectoryEntry>, FsError> {
+        let absolute: &Path = path.into();
+        let has_records = !contents.records.is_empty() || !contents.folders.is_empty();
+        // A folder that exists only for its records has nothing on disk to read.
+        if has_records && matches!(absolute.try_exists(), Ok(false)) {
+            let mut entries = merged(Vec::new(), contents);
+            entries.sort_by(listing_order);
+            return Ok(entries);
+        }
+        if !absolute.is_dir() {
+            self.refuse_record_as_folder(path)?;
+        }
+        let disk = directory_entries(absolute, false)?;
+        if !has_records {
+            return Ok(disk);
+        }
+        let mut entries = merged(disk, contents);
+        entries.sort_by(listing_order);
+        Ok(entries)
     }
 
     /// Lists children with sizes and the requested ordering.
@@ -604,13 +634,18 @@ struct TreeWalk<'a> {
 
 impl TreeWalk<'_> {
     fn node(&self, current: &Path, depth: usize) -> Result<TreeNode, FsError> {
-        let relative = current
-            .strip_prefix(self.root)
-            .map(forward_slash_display)
-            .map_err(|source| FsError::PrefixMismatch {
-                path: current.to_path_buf(),
-                source,
-            })?;
+        // What a record here would be known by, composed only where there are records to look it up among.
+        let relative = if self.records.is_empty() {
+            String::new()
+        } else {
+            current
+                .strip_prefix(self.root)
+                .map(forward_slash_display)
+                .map_err(|source| FsError::PrefixMismatch {
+                    path: current.to_path_buf(),
+                    source,
+                })?
+        };
         let record_folder = self.records.holds_folder(&relative) && matches!(current.try_exists(), Ok(false));
         let kind = if self.records.file(&relative).is_some() && !current.is_dir() {
             EntryKind::File
@@ -678,11 +713,19 @@ fn add_record_files(files: &mut Vec<String>, records: &RecordsBelow, excludes: &
     files.extend(all);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many relative paths this thread has composed, for tests of what a walk costs.
+    static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Renders a relative path using forward slashes regardless of platform,
 /// matching this vault's documented relative-path convention: `to_string_
 /// lossy` alone would leak the native separator (`\` on Windows), which a
 /// caller comparing or storing these strings across platforms must not see.
 fn forward_slash_display(relative: &Path) -> String {
+    #[cfg(test)]
+    COMPOSED.set(COMPOSED.get() + 1);
     relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())

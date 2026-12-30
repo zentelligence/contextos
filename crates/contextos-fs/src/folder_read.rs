@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
-
-use contextos_core::{FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm, VaultPath};
+use contextos_core::{
+    FolderListing, FolderQuery, FolderRecords, HeldRecord, RecordContent, RecordForm, VaultEntry, VaultPath,
+};
 
 use crate::discover::confirm_folder;
 use crate::record_read::RecordFailure;
 use crate::record_view::RecordsBelow;
-use crate::{FsError, SearchFilesRequest};
+use crate::{FsError, ListDirectoryRequest, SearchFilesRequest};
 
 /// The records of one folder, as they stood at one moment, by vault-relative path.
 #[derive(Debug, Default)]
@@ -30,6 +30,10 @@ impl FolderNotes {
         };
         // A single read refuses these, so a reader of many must not be handed them either.
         (record.entry.size <= self.max_read_bytes && !text.contains('\0')).then_some(record)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.records.keys().cloned().collect()
     }
 }
 
@@ -75,26 +79,59 @@ impl crate::Filesystem {
         })
     }
 
-    /// The frontmatter of each record directly in `folder` that a single read would read, by file name. Nothing when
-    /// the records cannot be handed over together: each is then read by itself, which says why if it cannot be.
-    pub(crate) fn record_fields(&self, folder: &VaultPath) -> HashMap<String, Map<String, Value>> {
-        if self.authorise(folder).is_err() {
-            return HashMap::new();
-        }
-        let Ok(Some(mut notes)) = self.read_folder_notes(folder, false) else {
-            return HashMap::new();
+    /// Lists a folder as [`Filesystem::list_directory`](crate::Filesystem::list_directory) does, with the fields of
+    /// each record shown that a single read would read, asking the record store for the folder once. A store that
+    /// cannot say at once lists the folder the ordinary way, and each record is then read by itself.
+    pub(crate) fn listing_with_fields(&self, path: &VaultPath) -> Result<FolderListing, FsError> {
+        self.authorise(path)?;
+        let ordinary = || {
+            let request = ListDirectoryRequest { path: path.clone() };
+            Ok(FolderListing {
+                entries: self
+                    .list_directory(&request)?
+                    .entries
+                    .into_iter()
+                    .map(VaultEntry::from)
+                    .collect(),
+                fields: HashMap::new(),
+            })
         };
-        let paths: Vec<String> = notes.records.keys().cloned().collect();
-        paths
+        let Some(store) = &self.records else {
+            return ordinary();
+        };
+        let Some(contents) = store
+            .list_folder(path)
+            .map_err(|error| FsError::from(RecordFailure { path, error }))?
+        else {
+            return ordinary();
+        };
+        let entries = self.entries_with(path, &contents)?;
+        let entries = self.shown(path, entries)?;
+        let mut notes = self.folder_notes(path, contents.records)?;
+        let fields = notes
+            .paths()
             .into_iter()
             .filter_map(|path| {
                 let RecordContent::Fields { fields, .. } = notes.take(&path)?.content else {
                     return None;
                 };
-                let name = path.rsplit('/').next()?.to_owned();
-                Some((name, fields))
+                Some((path.rsplit('/').next()?.to_owned(), fields))
             })
-            .collect()
+            .collect();
+        Ok(FolderListing {
+            entries: entries.into_iter().map(VaultEntry::from).collect(),
+            fields,
+        })
+    }
+
+    fn folder_notes(&self, folder: &VaultPath, records: Vec<HeldRecord>) -> Result<FolderNotes, FsError> {
+        Ok(FolderNotes {
+            max_read_bytes: self.limits(folder)?.max_read_bytes,
+            records: records
+                .into_iter()
+                .map(|record| (record.entry.path.clone(), record))
+                .collect(),
+        })
     }
 
     /// The records of the folder `path`, already authorised, or `None` when the store cannot hand them over at once.
@@ -112,13 +149,7 @@ impl crate::Filesystem {
             .map_err(|error| FsError::from(RecordFailure { path, error }))?
         {
             FolderRecords::ReadSingly => Ok(None),
-            FolderRecords::Read(records) => Ok(Some(FolderNotes {
-                max_read_bytes: self.limits(path)?.max_read_bytes,
-                records: records
-                    .into_iter()
-                    .map(|record| (record.entry.path.clone(), record))
-                    .collect(),
-            })),
+            FolderRecords::Read(records) => Ok(Some(self.folder_notes(path, records)?)),
         }
     }
 }

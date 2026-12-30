@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -617,12 +617,21 @@ impl Filesystem {
             }
         }
 
+        // Each folder is asked about once, at its first file, and the answer is dropped with the batch.
+        let mut walks: HashMap<VaultPath, FolderWalk> = HashMap::new();
         Ok(request
             .paths
             .into_iter()
             .map(|path| {
                 let display_path = path.portable_relative();
-                match self.read_text(&ReadTextRequest { path, limit: None }) {
+                let walk = match path.parent().filter(|_| self.roots.authorises(&path)) {
+                    Some(folder) => walks
+                        .entry(folder)
+                        .or_insert_with_key(|folder| self.walk_folder(folder))
+                        .clone(),
+                    None => FolderWalk::default(),
+                };
+                match self.read_text_in(&walk, &ReadTextRequest { path, limit: None }) {
                     Ok(result) => ReadManyResult {
                         path: display_path,
                         content: Some(result.content),

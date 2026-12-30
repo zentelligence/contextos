@@ -1,5 +1,7 @@
 //! What a reader of many records in one folder asks a record store for, and what it is handed.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 
 use crate::{RecordEntry, VaultPath};
@@ -47,4 +49,13 @@ pub enum FolderRecords {
     /// Every record asked for, in any order, all from one state of the store. A path that is not among them holds no
     /// record a reader is to be handed this way, and is asked about by itself when there is a file at it.
     Read(Vec<HeldRecord>),
+}
+
+/// What a listing of one folder shows of a store's records, all from one state of the store.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FolderContents {
+    /// The records directly in the folder, their content as [`RecordContent::Fields`].
+    pub records: Vec<HeldRecord>,
+    /// The names of the folders directly in it below which records lie.
+    pub folders: BTreeSet<String>,
 }

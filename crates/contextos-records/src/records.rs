@@ -105,6 +105,20 @@ impl<'a> BaseRecords<'a> {
         }
     }
 
+    /// Returns the paths of the records in the folders below `folder`, in path order, without reading anything else
+    /// of them.
+    pub(crate) fn paths_deeper(&self, folder: &str) -> Result<Vec<String>, RecordsError> {
+        let deeper = "instr(substr(_path, length(?1) + 1), '/') > 0";
+        let order = "ORDER BY _path COLLATE BINARY";
+        let select = format!("SELECT _path COLLATE BINARY FROM {}", self.table);
+        let (from, upto) = range_below(folder);
+        if folder.is_empty() {
+            return self.texts(&format!("{select} WHERE {deeper} {order}"), params![from]);
+        }
+        let within = format!("{} AND {deeper} {order}", below_folder(&self.table));
+        self.texts(&within, params![from, upto])
+    }
+
     /// Returns every record's entry, in path order.
     ///
     /// # Errors

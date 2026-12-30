@@ -68,3 +68,45 @@ fn reading_folders_of_several_bases_takes_the_same_statements_however_many_recor
     assert!(many.last().is_some_and(|sql| sql.starts_with("COMMIT")), "{many:#?}");
     Ok(())
 }
+
+#[test]
+fn a_listing_reads_the_records_directly_in_a_folder_and_only_names_those_deeper() -> TestResult {
+    let mut readings = Readings::new()?;
+    for path in [
+        "memory/readings/one.md",
+        "memory/readings/shelf/two.md",
+        "memory/readings/shelf/top/three.md",
+        "memory/readings-old/four.md",
+    ] {
+        readings.records()?.insert(&reading_at(path, path), T0)?;
+    }
+    let listed = |readings: &mut Readings, folder: &str, includes_subfolders: bool| {
+        let read = FolderRead {
+            id: &readings.id,
+            columns: &readings.columns,
+            folder,
+            includes_subfolders,
+        };
+        let listed = readings.database.list_folders(&[read])?.pop().ok_or("no answer")??;
+        let records: Vec<String> = listed.records.into_iter().map(|stored| stored.record.path).collect();
+        Ok::<_, Box<dyn std::error::Error>>((records, listed.deeper))
+    };
+    let deeper = [
+        "memory/readings/shelf/top/three.md".to_owned(),
+        "memory/readings/shelf/two.md".to_owned(),
+    ];
+
+    assert_eq!(
+        listed(&mut readings, "memory/readings", true)?,
+        (vec!["memory/readings/one.md".to_owned()], deeper.to_vec())
+    );
+    assert_eq!(
+        listed(&mut readings, "memory/readings", false)?,
+        (vec!["memory/readings/one.md".to_owned()], Vec::new())
+    );
+    let (records, below) = listed(&mut readings, "memory", true)?;
+    assert_eq!((records.len(), below.len()), (0, 4));
+    let (records, below) = listed(&mut readings, "", true)?;
+    assert_eq!((records.len(), below.len()), (0, 4));
+    Ok(())
+}

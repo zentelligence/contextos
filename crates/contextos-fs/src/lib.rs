@@ -77,13 +77,6 @@ impl contextos_core::ReadsVault for Filesystem {
         Self::walk_folder(self, folder)
     }
 
-    fn folder_fields(
-        &self,
-        folder: &contextos_core::VaultPath,
-    ) -> std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>> {
-        self.record_fields(folder)
-    }
-
     fn read_optional_text_in(
         &self,
         walk: &contextos_core::FolderWalk,
@@ -108,6 +101,10 @@ impl contextos_core::ReadsVault for Filesystem {
 
 impl contextos_core::ListsVault for Filesystem {
     type Error = FsError;
+
+    fn list_with_fields(&self, path: &contextos_core::VaultPath) -> Result<contextos_core::FolderListing, Self::Error> {
+        self.listing_with_fields(path)
+    }
 
     fn list(&self, path: &contextos_core::VaultPath) -> Result<Vec<contextos_core::VaultEntry>, Self::Error> {
         Ok(self

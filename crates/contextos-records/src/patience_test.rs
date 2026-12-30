@@ -84,3 +84,27 @@ fn a_lock_is_waited_for_once_and_again_only_after_it_has_cleared() -> TestResult
     assert_eq!(wait_for(&file), WAIT);
     Ok(())
 }
+
+/// What is asked before an operation must not spend a wait of its own, or a locked database is waited for twice.
+#[test]
+fn asking_whether_the_database_has_changed_spends_the_one_wait_for_a_lock() -> TestResult {
+    NOW.set(Some(Instant::now()));
+    on_terms(Terms {
+        timeout: WAIT,
+        now: test_clock,
+    });
+    let readings = Readings::new()?;
+    let file = database_file(readings.directory.path());
+    let holder = Connection::open(&file)?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+
+    let refusal = readings.database.data_version().err().map(|error| error.code());
+
+    assert_eq!(refusal, Some("records/database-busy"));
+    assert_eq!(wait_for(&file), Duration::ZERO);
+
+    holder.execute_batch("ROLLBACK")?;
+    readings.database.data_version()?;
+    assert_eq!(wait_for(&file), WAIT);
+    Ok(())
+}
