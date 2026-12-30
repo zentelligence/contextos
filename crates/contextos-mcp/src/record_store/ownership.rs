@@ -126,20 +126,28 @@ impl Judge<'_> {
             && (self.holders(&row.id).any(|holder| holder == recorded) || self.holders(&row.id).nth(1).is_some())
     }
 
-    /// The rows that hold records or counted keys for a base that has gone from the folder of the base at `base`.
-    fn left_in(&self, folder: &Folder) -> Vec<&RegisteredBase> {
+    /// The rows of bases that have gone whose records could lie in the folder of this base, or its own in theirs.
+    /// A row counts when it holds records, or, unless `records_only`, when it has counted keys.
+    fn left_in(&self, stated: &Stated, folder: &Folder, records_only: bool) -> Vec<&RegisteredBase> {
+        let asked = Folder::folded(folder);
+        // A view of notes wider or narrower than a gone base's folder keeps no records, and refusing it would refuse
+        // everything it shows.
+        let keeps_records = !matches!(stated.storage, Storage::Notes | Storage::Unreadable { records: false });
         self.rows()
             .iter()
             .filter(|row| {
                 row.role == BaseRole::Primary
-                    && row.location.folder == folder.path
+                    && {
+                        let held = Folder::folded(&Folder::from(&row.location));
+                        held.path == asked.path || (keeps_records && held.shared_with(&asked).is_some())
+                    }
                     && !exists_exactly(self.vault.root.path(), &row.location.path)
                     && self.holders(&row.id).next().is_none()
                     && !self.stranded.contains(&row.id)
             })
             .filter(|row| {
                 let held = (self.holdings)(&row.id);
-                held.holds_records || held.counted_keys
+                held.holds_records || (!records_only && held.counted_keys)
             })
             .collect()
     }
@@ -171,12 +179,13 @@ impl Judge<'_> {
         let two_answers = by_id.is_some_and(|row| row.location.path != base) && primary_here.is_some_and(holds_records);
         let refused = |issue: RecordIssue| Declaration::Unusable(Arc::new(issue));
         let owned = || base.to_owned();
-        // A row at this path that a renamed base holds is not this base's, so it answers nothing for it.
+        // A row at this path that a renamed base holds is not this base's, so it answers nothing for it, and nor does
+        // one of its own that holds no record.
         let left = stated
             .folder
             .as_ref()
-            .filter(|_| id.is_none() && by_path.is_none())
-            .map(|folder| self.left_in(folder))
+            .filter(|_| id.is_none() && !by_path.is_some_and(holds_records))
+            .map(|folder| self.left_in(stated, folder, by_path.is_some()))
             .unwrap_or_default();
         declared.declaration = match &stated.storage {
             Storage::Refused(issue) => Declaration::Unusable(Arc::clone(issue)),
@@ -193,6 +202,7 @@ impl Judge<'_> {
                 base: owned(),
                 ids: left.iter().map(|row| row.id.as_ref().to_owned()).collect(),
                 gone: left.iter().map(|row| row.location.path.clone()).collect(),
+                own: by_path.map(|row| row.id.as_ref().to_owned()),
             }),
             Storage::Unreadable { records } => {
                 if *records || primary_row {

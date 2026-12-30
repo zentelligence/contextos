@@ -165,7 +165,9 @@ impl Documents {
             return RecordSnapshot::default();
         };
         match source.store.listing(*root_id) {
-            Ok(RecordListing { records, unreadable }) => RecordSnapshot {
+            Ok(RecordListing {
+                records, unreadable, ..
+            }) => RecordSnapshot {
                 records: records.into_iter().map(|entry| (entry.path.clone(), entry)).collect(),
                 unreadable,
                 folders: Mutex::default(),

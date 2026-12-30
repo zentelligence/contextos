@@ -1,6 +1,6 @@
 //! The doctor's record database checks: whether the database of each base that keeps records in SQLite can be read and
 //! is that base's own. Looking changes nothing. A vault with no such base and no record database gets none of these
-//! checks.
+//! checks, unless part of it cannot be searched for a sidecar such a base left behind.
 //!
 //! None is ever auto-fixable. The one `doctor_resolve` can act on, a primary database that is missing or damaged, needs
 //! the operator's approval, which naming the base in its `path` gives.
@@ -95,6 +95,14 @@ fn check(finding: &DatabaseFinding, vault: &str) -> DoctorCheck {
             &RecordIssue::SidecarStranded {
                 sidecar: sidecar.clone(),
             },
+        ),
+        DatabaseFinding::Unsearched { unsearched } => DoctorCheck::pass_advising(
+            DoctorKind::RecordSidecarStranded,
+            format!(
+                "not checked: whether a base of records left its sidecar behind cannot be told, since {unsearched} \
+                 cannot be searched"
+            ),
+            "Let the server list and read it, or move it out of the vault, and run the doctor again.",
         ),
         DatabaseFinding::Unnamed { issue } => refused(DoctorKind::RecordDatabaseUnnamed, issue),
         DatabaseFinding::FolderChanged { base, folder } => refused(

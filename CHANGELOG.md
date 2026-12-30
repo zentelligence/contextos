@@ -14,7 +14,8 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 - `[[vault]] sqlite_directory` sets the folder of `bases.sqlite`. It defaults to `~/.contextos/sqlite/<vault key>`, apart from the state directory, which may be deleted.
 - A base whose records cannot be read is never treated as though it had none. A read of it is refused with a `records/` code. `base_query` over a wider folder names each base it left out in `diagnostics`, `base_record_create` and `frontmatter_link` refuse rather than settle a key, a unique field, or an id without its records, and `vault_index_rebuild` leaves the `index.md` files of its folder as they are, with a warning. `doctor` names each base refused and why.
 - `doctor_resolve` with `path` naming one `.base` file rebuilds a lost or damaged database once you approve what it loses. The rebuild carries across the records that a damaged database still gives up in full, and otherwise uses the base's notes. `dry_run` shows what it would do.
-- `file.mtime` and `file.ctime` in `base_query` are in UTC for records as they are for notes, so that the two sort together.
+- File times of records are in UTC, as they are for files, in `base_query`, `fs_get_file_info`, and folder listings with sizes.
+- `fs_list_directory`, `fs_search_files`, `fs_directory_tree`, and folder resources name in `diagnostics` each base whose records they could not include. The field is left out when there is nothing to say.
 
 ## [0.25.2] - 2026-12-28
 

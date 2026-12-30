@@ -4,12 +4,12 @@ use std::fs::{self, Metadata};
 use std::io::Read;
 use std::path::Path;
 
-use contextos_core::{FolderContents, VaultPath};
+use contextos_core::{FolderContents, LeftOut, VaultPath};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use walkdir::WalkDir;
 
 use crate::record_read::RecordFailure;
@@ -42,6 +42,9 @@ pub struct DirectoryEntry {
 pub struct DirectoryListing {
     pub entries: Vec<DirectoryEntry>,
     pub rendered: String,
+    /// Each base in or below the folder whose records cannot be read, and so may be missing from the entries.
+    #[serde(skip)]
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +79,9 @@ pub struct TreeNode {
     pub kind: EntryKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Self>>,
+    /// At the root of a tree, each base in or below it whose records cannot be read, and so may be missing from it.
+    #[serde(skip)]
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -84,6 +90,13 @@ pub struct SearchFilesRequest {
     pub pattern: String,
     pub exclude_patterns: Vec<String>,
     pub max_results: usize,
+}
+
+/// The paths a search found, with each base whose records could not be among them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FoundPaths {
+    pub paths: Vec<String>,
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Request for every regular file under a directory.
@@ -130,11 +143,12 @@ impl Filesystem {
     /// unreadable paths.
     pub fn list_directory(&self, request: &ListDirectoryRequest) -> Result<DirectoryListing, FsError> {
         self.authorise(&request.path)?;
-        let entries = self.listed_entries(&request.path, false)?;
+        let (entries, left_out) = self.listed_entries(&request.path, false)?;
         let entries = self.shown(&request.path, entries)?;
         Ok(DirectoryListing {
             rendered: render_entries(&entries, false),
             entries,
+            left_out,
         })
     }
 
@@ -185,7 +199,7 @@ impl Filesystem {
         request: &ListDirectoryWithSizesRequest,
     ) -> Result<DirectoryListing, FsError> {
         let path = self.authorise(&request.path)?;
-        let entries = self.listed_entries(&request.path, true)?;
+        let (entries, left_out) = self.listed_entries(&request.path, true)?;
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &[])?;
         let mut entries: Vec<_> = entries
@@ -198,6 +212,7 @@ impl Filesystem {
         Ok(DirectoryListing {
             rendered: render_entries(&entries, true),
             entries,
+            left_out,
         })
     }
 
@@ -211,13 +226,17 @@ impl Filesystem {
         let records = self.folder_records(&request.path)?;
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &request.exclude_patterns)?;
+        let left_out = records.left_out().to_vec();
         let walk = TreeWalk {
             root: path,
             max_depth: request.max_depth,
             excludes,
             records,
         };
-        walk.node(path, 0)
+        Ok(TreeNode {
+            left_out,
+            ..walk.node(path, 0)?
+        })
     }
 
     /// Finds paths by a case-insensitive glob while respecting exclusions.
@@ -226,9 +245,21 @@ impl Filesystem {
     ///
     /// Returns a typed error for invalid patterns or inaccessible paths.
     pub fn search_files(&self, request: &SearchFilesRequest) -> Result<Vec<String>, FsError> {
+        Ok(self.find_paths(request)?.paths)
+    }
+
+    /// As [`Filesystem::search_files`], saying also which bases' records could not be searched.
+    ///
+    /// # Errors
+    ///
+    /// As [`Filesystem::search_files`].
+    pub fn find_paths(&self, request: &SearchFilesRequest) -> Result<FoundPaths, FsError> {
         self.authorise(&request.path)?;
         let records = self.folder_records(&request.path)?;
-        self.search_among(request, &records)
+        Ok(FoundPaths {
+            paths: self.search_among(request, &records)?,
+            left_out: records.left_out().to_vec(),
+        })
     }
 
     /// The search of [`Filesystem::search_files`] over the disk and `records`, those below the folder searched.
@@ -323,10 +354,14 @@ impl Filesystem {
     }
 
     /// The direct children of the folder `path`, already authorised, on disk and in the record store.
-    fn listed_entries(&self, path: &VaultPath, include_sizes: bool) -> Result<Vec<DirectoryEntry>, FsError> {
+    fn listed_entries(
+        &self,
+        path: &VaultPath,
+        include_sizes: bool,
+    ) -> Result<(Vec<DirectoryEntry>, Vec<LeftOut>), FsError> {
         // Without a store the directory read checks the path itself, so nothing is inspected twice.
         if self.records.is_none() {
-            return directory_entries(path.into(), include_sizes);
+            return Ok((directory_entries(path.into(), include_sizes)?, Vec::new()));
         }
         // A store that can say what one folder holds is asked for that alone, so that no base elsewhere is read, and
         // its refusal of the folder is the listing's.
@@ -335,10 +370,12 @@ impl Filesystem {
                 .list_folder(path)
                 .map_err(|error| FsError::from(RecordFailure { path, error }))?
         {
-            return self.entries_with(path, &contents, include_sizes);
+            let entries = self.entries_with(path, &contents, include_sizes)?;
+            return Ok((entries, contents.left_out));
         }
         let records = self.folder_records(path)?;
-        entries_at(path.into(), &records, "", include_sizes)
+        let entries = entries_at(path.into(), &records, "", include_sizes)?;
+        Ok((entries, records.left_out().to_vec()))
     }
 
     /// Whether `path` names an existing regular file inside the vault. A directory and a missing path are not files.
@@ -379,8 +416,9 @@ impl Filesystem {
                 path: request.path.portable_relative(),
                 kind: EntryKind::File,
                 size: record.size,
-                created: Some(record.created),
-                modified: Some(record.modified),
+                // A file's times are in UTC, so a record's are given so too.
+                created: Some(record.created.to_offset(UtcOffset::UTC)),
+                modified: Some(record.modified.to_offset(UtcOffset::UTC)),
                 accessed: None,
                 readonly: false,
                 content_hash: (record.size <= maximum).then_some(record.content_hash),
@@ -686,7 +724,12 @@ impl TreeWalk<'_> {
         } else {
             None
         };
-        Ok(TreeNode { name, kind, children })
+        Ok(TreeNode {
+            name,
+            kind,
+            children,
+            left_out: Vec::new(),
+        })
     }
 }
 

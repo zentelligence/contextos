@@ -50,8 +50,16 @@ struct Wanted {
 }
 
 impl Folder {
+    /// The folder with its path in lower case, for comparing folders as a file system that ignores case would.
+    pub(super) fn folded(&self) -> Self {
+        Self {
+            path: self.path.to_lowercase(),
+            includes_subfolders: self.includes_subfolders,
+        }
+    }
+
     /// The part of the folder `asked` about that a record of a base of this folder can lie in.
-    fn shared_with(&self, asked: &Self) -> Option<Self> {
+    pub(super) fn shared_with(&self, asked: &Self) -> Option<Self> {
         // The vault root is the empty path, which every other path lies below.
         let below = |path: &str, folder: &str| {
             path.strip_prefix(folder)
@@ -116,18 +124,23 @@ impl VaultRecords {
             path: folder.portable_relative(),
             includes_subfolders: true,
         };
-        let reaching = self.reaching(root, &asked, Holder::Refuses)?;
-        // A listing above an unreadable base is not refused and shows only what can be told.
+        let mut reaching = self.reaching(root, &asked, Holder::Refuses)?;
+        let mut left_out = std::mem::take(&mut reaching.left_out);
+        // A listing above an unreadable base is not refused: it shows what can be told and names the rest.
         let found = self.of_each(
             root,
             &reaching,
-            &mut Vec::new(),
+            &mut left_out,
             |_| (&asked.path, true),
             VaultDatabase::list_folders,
         )?;
         let (vault, catalogue) = self.catalogue(root)?;
         let mut sidecars = Sidecars::from(vault.root.path());
-        let mut contents = FolderContents::default();
+        left_out.sort_by(|one, other| one.base.cmp(&other.base));
+        let mut contents = FolderContents {
+            left_out,
+            ..FolderContents::default()
+        };
         for (wanted, listed) in found {
             let base = &wanted.base;
             for stored in listed.records {

@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::resource_support::{ResourceError, path_for_resource_uri, resource_uri, resource_uri_template};
 use crate::server::ContextOsServer;
+use crate::tools::diagnostics::StructuredDiagnosticToolResult;
 use crate::tools::fs_types::EntryKindToolResult;
 
 /// One immediate child in a directory resource's `resources/read` payload:
@@ -41,6 +42,9 @@ struct DirectoryResourceEntry {
 #[derive(Serialize)]
 struct DirectoryResourceListing {
     entries: Vec<DirectoryResourceEntry>,
+    /// Each base of records that could not be read, and so may be missing from the entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<StructuredDiagnosticToolResult>,
 }
 
 #[tool_handler(router = self.effective_catalogue())]
@@ -332,11 +336,17 @@ fn read_vault_resource_directory(
             }
         })
         .collect();
-    let body = serde_json::to_string(&DirectoryResourceListing { entries }).map_err(|source| {
-        ResourceError::DirectoryListingSerialisation {
-            path: <&std::path::Path>::from(path).to_path_buf(),
-            source,
-        }
+    let body = serde_json::to_string(&DirectoryResourceListing {
+        entries,
+        diagnostics: listing
+            .left_out
+            .iter()
+            .map(StructuredDiagnosticToolResult::from)
+            .collect(),
+    })
+    .map_err(|source| ResourceError::DirectoryListingSerialisation {
+        path: <&std::path::Path>::from(path).to_path_buf(),
+        source,
     })?;
     Ok(ReadResourceResult::new(vec![
         ResourceContents::text(body, uri.to_owned()).with_mime_type("application/json".to_owned()),

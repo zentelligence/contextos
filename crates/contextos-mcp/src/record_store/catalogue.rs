@@ -21,7 +21,7 @@ use super::database::{Database, Seen};
 use super::declaration::{
     BASE_ID, BaseToRead, Declaration, DeclaringVault, Folder, HeldId, Stated, Storage, sidecar_of,
 };
-use super::discovery::{discover, exists_exactly, unpaired_notes};
+use super::discovery::{Presence, discover, exists_exactly, presence, unpaired_notes};
 use super::error::RecordIssue;
 use super::ownership::{Declared, Judge, Register, Unusable};
 use super::record_name;
@@ -36,6 +36,8 @@ struct Watched {
     stated: Option<Stated>,
     /// Whether it has been looked at, there or not.
     read: bool,
+    /// Whether its `.base` file could not be looked at when it was last read.
+    unseen: bool,
 }
 
 impl Watched {
@@ -55,6 +57,12 @@ impl Watched {
             return false;
         }
         self.read = true;
+        self.unseen = seen[0].is_none() && presence(vault.root.path(), base) == Presence::Unseen;
+        if self.unseen {
+            self.seen = seen;
+            self.lose_sight();
+            return false;
+        }
         if seen[0].is_none() {
             self.seen = seen;
             return self.gone();
@@ -73,6 +81,20 @@ impl Watched {
                 .is_some_and(|previous| previous.id != HeldId::Absent);
         self.stated = Some(stated);
         id_lost
+    }
+
+    /// Notes that the base is there and cannot be looked at, keeping what was last known of it.
+    fn lose_sight(&mut self) {
+        let known = self.stated.take().unwrap_or_default();
+        // A copy is served from its notes, which lie in another folder than this one may be.
+        let records = matches!(
+            known.storage,
+            Storage::Primary(_) | Storage::Refused(_) | Storage::Unreadable { records: true }
+        );
+        self.stated = Some(Stated {
+            storage: Storage::Unreadable { records },
+            ..known
+        });
     }
 
     /// Notes that there is no such base, returning whether there was one of records.
@@ -169,7 +191,7 @@ impl Catalogue {
         let gone: BTreeSet<String> = rows(&register)
             .iter()
             .map(|row| &row.location.path)
-            .filter(|path| !vault.root.path().join(path).is_file())
+            .filter(|path| presence(vault.root.path(), path) == Presence::Gone)
             .cloned()
             .collect();
         // Looking only, the connection is new each time and cannot tell what others changed.
@@ -179,11 +201,13 @@ impl Catalogue {
         }
         self.seen = seen;
         self.gone = gone;
+        self.watch_registered(vault, rows(&register));
         if self.read_bases(vault, concern) {
             searched = true;
             self.search(vault);
             self.read_bases(vault, concern);
         }
+        self.name_unseen(rows(&register));
         self.read_contested(vault, rows(&register));
         if searched {
             self.find_stranded(vault, rows(&register));
@@ -202,6 +226,32 @@ impl Catalogue {
             self.watch(&base);
         }
         self.discovered = true;
+    }
+
+    /// Watches each base the register has and no search found, as a search passes over a folder it cannot list.
+    fn watch_registered(&mut self, vault: DeclaringVault<'_>, rows: &[RegisteredBase]) {
+        for row in rows.iter().filter(|row| row.role == BaseRole::Primary) {
+            let path = &row.location.path;
+            if !self.bases.contains_key(path) && !self.gone.contains(path) && exists_exactly(vault.root.path(), path) {
+                self.watch(path);
+            }
+        }
+    }
+
+    /// Gives a base that cannot be looked at, and whose id was never read, the id registered at its path, so that no
+    /// other base takes its records for those of a renamed one.
+    fn name_unseen(&mut self, rows: &[RegisteredBase]) {
+        for (base, watched) in &mut self.bases {
+            if let Some(stated) = watched.stated.as_mut()
+                && watched.unseen
+                && stated.id == HeldId::Absent
+                && let Some(row) = rows
+                    .iter()
+                    .find(|row| row.role == BaseRole::Primary && row.location.path == *base)
+            {
+                stated.id = HeldId::Valid(row.id.clone());
+            }
+        }
     }
 
     /// Brings the bases the question concerns up to date, returning whether a base of records has gone.

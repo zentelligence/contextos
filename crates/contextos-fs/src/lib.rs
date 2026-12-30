@@ -27,7 +27,7 @@ mod version;
 pub use contextos_core::ContentHash;
 pub use discover::{
     AllowedDirectory, DirectoryEntry, DirectoryListing, DirectoryTreeRequest, EntryKind, FileInfo, FileInfoRequest,
-    HiddenPaths, HiddenPathsInput, ListDirectoryRequest, ListDirectoryWithSizesRequest, ListFilesRequest,
+    FoundPaths, HiddenPaths, HiddenPathsInput, ListDirectoryRequest, ListDirectoryWithSizesRequest, ListFilesRequest,
     SearchFilesRequest, SortBy, TreeNode, default_hidden_patterns,
 };
 pub use error::{FsError, FsErrorInfo};

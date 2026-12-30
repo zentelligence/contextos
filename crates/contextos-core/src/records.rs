@@ -10,8 +10,8 @@ use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::{
-    ContentHash, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, MoveMutation, MoveOutcome,
-    VaultPath, VaultRootId, WriteMutation, WriteOutcome,
+    ContentHash, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, LeftOut, MoveMutation,
+    MoveOutcome, VaultPath, VaultRootId, WriteMutation, WriteOutcome,
 };
 
 /// Which store a path belongs to. Two paths of one vault root with equal scopes are held by the same store, so a
@@ -110,6 +110,8 @@ pub struct RecordListing {
     pub records: Vec<RecordEntry>,
     /// Where there are records that cannot.
     pub unreadable: Vec<UnreadableRecords>,
+    /// Each base whose records are among those that cannot, for a reader that says which.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// How the records of a vault root stand to one path.
@@ -307,6 +309,7 @@ pub trait RecordStore: std::fmt::Debug + Send + Sync {
         Ok(RecordListing {
             records: self.list(root)?,
             unreadable: Vec::new(),
+            left_out: Vec::new(),
         })
     }
 

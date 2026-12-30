@@ -15,6 +15,7 @@ use contextos_obsidian::{
 use contextos_records::{BaseId, BaseLocation, RecordColumns, RegisteredBase};
 use serde_json::{Map, Value};
 
+use super::discovery::{Presence, presence};
 use super::error::RecordIssue;
 use crate::tools::base_record_template::{TemplateProblem, TemplateReader, TemplateSpec, TemplateVault};
 
@@ -51,7 +52,7 @@ impl DeclaringVault<'_> {
 
     /// What the file at `sidecar` says about where records are kept, or `None` when there is no such file.
     pub(super) fn sidecar_facts(&self, sidecar: &str) -> Option<SidecarFacts> {
-        if !self.root.path().join(sidecar).is_file() {
+        if presence(self.root.path(), sidecar) == Presence::Gone {
             return None;
         }
         let Some((text, exact)) = self.text(sidecar) else {

@@ -40,9 +40,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use contextos_core::{
-    Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, MoveMutation,
-    MoveOutcome, NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore,
-    RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation, WriteOutcome,
+    Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, LeftOut,
+    MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding,
+    RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation,
+    WriteOutcome,
 };
 use contextos_fs::Filesystem;
 use contextos_records::{Access, Record, RecordsError, StoredRecord};
@@ -50,7 +51,7 @@ use contextos_records::{Access, Record, RecordsError, StoredRecord};
 use self::catalogue::{Catalogue, Concern, Sources};
 use self::claims::deepest;
 use self::database::Database;
-use self::declaration::{Declaration, DeclaringVault, SqliteBase};
+use self::declaration::{Declaration, DeclaringVault, HeldId, SqliteBase};
 pub(crate) use self::error::{RecordIssue, Unfit};
 use self::folder::Holder;
 pub(crate) use self::health::{DatabaseFinding, DatabaseReport, Loss, Lost};
@@ -508,7 +509,7 @@ impl RecordStore for VaultRecords {
     fn listing(&self, root: VaultRootId) -> Result<RecordListing, RecordStoreError> {
         let declared = self.declared_bases(root)?;
         let mut listing = RecordListing::default();
-        for (_, folder, declaration) in declared {
+        for (path, folder, declaration) in declared {
             // One base that cannot be read leaves the rest of the vault listed; its own folder refuses.
             let issue = match declaration {
                 Ok(base) => match self.entries_of(root, &base) {
@@ -521,13 +522,22 @@ impl RecordStore for VaultRecords {
                 Err(issue) => RecordIssue::Held(issue),
             };
             tracing::warn!(code = issue.code(), "the records of a base could not be listed");
-            listing.unreadable.push(match folder {
-                Some(folder) => UnreadableRecords::Folder {
-                    path: folder.path,
-                    includes_subfolders: folder.includes_subfolders,
-                },
-                None => UnreadableRecords::Anywhere,
-            });
+            // A base with no folder to tell by and never given an id has no records to be missed.
+            let may_hold = folder.is_some()
+                || self
+                    .catalogue(root)?
+                    .1
+                    .stated(&path)
+                    .is_some_and(|stated| stated.id != HeldId::Absent);
+            let area = folder.map_or(UnreadableRecords::Anywhere, UnreadableRecords::from);
+            if may_hold {
+                listing.left_out.push(LeftOut {
+                    base: path,
+                    area: area.clone(),
+                    error: RecordStoreError::from(&issue),
+                });
+            }
+            listing.unreadable.push(area);
         }
         Ok(listing)
     }

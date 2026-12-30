@@ -2,6 +2,7 @@
 //! starts with a dot are not entered. Serving passes over what cannot be looked at, since no record can be written
 //! into it either; [`search`] also names it, for a question that turns on there being nothing there.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// The most folders below the starting one that are entered.
@@ -25,20 +26,55 @@ pub(super) fn discover(folder: &Path) -> Vec<String> {
 
 /// Every `.md` file below `folder` with no `.base` file of its name beside it, by its path below it.
 pub(super) fn unpaired_notes(folder: &Path) -> Vec<String> {
-    files(folder)
+    unpaired_among(folder, files(folder))
+}
+
+/// Those of `files`, found below `folder`, that are `.md` files with no `.base` file of their name beside them.
+pub(super) fn unpaired_among(folder: &Path, files: Vec<String>) -> Vec<String> {
+    files
         .into_iter()
         .filter(|path| has_extension(path, "md") && !folder.join(path).with_extension("base").is_file())
         .collect()
 }
 
+/// Whether there is a file at a path, as far as this process can tell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Presence {
+    There,
+    Gone,
+    /// It cannot be looked at, as in a folder that may not be entered. It is never taken for gone.
+    Unseen,
+}
+
+pub(super) fn presence(root: &Path, relative: &str) -> Presence {
+    match root.join(relative).metadata() {
+        Ok(metadata) if metadata.is_file() => Presence::There,
+        Ok(_) => Presence::Gone,
+        Err(error) if says_absent(error.kind()) => Presence::Gone,
+        Err(_) => Presence::Unseen,
+    }
+}
+
+/// Whether a failure to look at a path says that nothing can be there, rather than that it could not be told.
+const fn says_absent(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+    )
+}
+
 /// Whether `relative` is a file below `root` under exactly that name, which a file system that ignores case would
-/// otherwise say of a file since renamed only in case. In a folder that can be entered but not listed, the name is
-/// taken as it is spelt, since calling the file gone would give away what it holds.
+/// otherwise say of a file since renamed only in case. In a folder that cannot be listed the name is taken as it is
+/// spelt, and a file that cannot be looked at is taken to be there, since calling it gone would give away what it
+/// holds.
 pub(super) fn exists_exactly(root: &Path, relative: &str) -> bool {
     let mut folder = root.to_path_buf();
     for name in relative.split('/') {
         let named = std::fs::read_dir(&folder).map_or_else(
-            |_| folder.join(name).symlink_metadata().is_ok(),
+            |_| {
+                let looked = folder.join(name).symlink_metadata();
+                !looked.is_err_and(|error| says_absent(error.kind()))
+            },
             |entries| entries.flatten().any(|entry| entry.file_name() == name),
         );
         if !named {
@@ -46,7 +82,7 @@ pub(super) fn exists_exactly(root: &Path, relative: &str) -> bool {
         }
         folder.push(name);
     }
-    folder.is_file()
+    presence(root, relative) != Presence::Gone
 }
 
 fn has_extension(path: &str, wanted: &str) -> bool {

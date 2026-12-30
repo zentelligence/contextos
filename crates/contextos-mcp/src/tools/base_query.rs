@@ -291,11 +291,7 @@ fn scan(
         .collect();
     let mut diagnostics: Vec<_> = missed
         .iter()
-        .map(|base| crate::tools::diagnostics::StructuredDiagnosticToolResult {
-            code: base.error.code().to_owned(),
-            path: base.base.clone(),
-            message: format!("the records of this base are not among these results: {}", base.error),
-        })
+        .map(|base| crate::tools::diagnostics::StructuredDiagnosticToolResult::from(*base))
         .collect();
     for candidate in candidates {
         let relative = format!("{prefix}{candidate}");

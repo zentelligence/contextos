@@ -12,7 +12,7 @@ use super::catalogue::Concern;
 use super::claims::declared_in;
 use super::database::Database;
 use super::declaration::{BaseDefinition, Declaration, DeclaringVault, SqliteBase, Storage, sidecar_of};
-use super::discovery::unpaired_notes;
+use super::discovery::{Presence, Search, presence, search, unpaired_among};
 use super::error::{RecordIssue, Unfit};
 use super::ownership::Register;
 use super::recovery::{own_row, whole};
@@ -69,6 +69,10 @@ pub(crate) enum DatabaseFinding {
     },
     Stranded {
         sidecar: String,
+    },
+    /// There is no database, and a sidecar left behind could not be looked for everywhere.
+    Unsearched {
+        unsearched: String,
     },
     Unnamed {
         issue: Arc<RecordIssue>,
@@ -154,7 +158,7 @@ impl VaultRecords {
                             let id = row.id.as_ref().to_owned();
                             !held.contains(&id)
                                 && !unnamed.contains(&id)
-                                && !vault.root.path().join(&row.location.path).is_file()
+                                && presence(vault.root.path(), &row.location.path) == Presence::Gone
                         })
                         .map(|row| DatabaseFinding::Unused {
                             base: row.location.path.clone(),
@@ -348,9 +352,11 @@ impl VaultRecords {
     }
 }
 
-/// The sidecars declaring SQLite their primary store that have an id and no `.base` file beside them.
+/// The sidecars declaring SQLite their primary store that have an id and no `.base` file beside them, and where
+/// one could not be looked for.
 fn stranded(vault: DeclaringVault<'_>) -> Vec<DatabaseFinding> {
-    unpaired_notes(vault.root.path())
+    let Search { files, unsearched } = search(vault.root.path());
+    unpaired_among(vault.root.path(), files)
         .into_iter()
         .filter(|note| {
             sidecar_of(note) == *note
@@ -359,5 +365,6 @@ fn stranded(vault: DeclaringVault<'_>) -> Vec<DatabaseFinding> {
                     .is_some_and(|facts| facts.is_sqlite() && facts.id().is_some())
         })
         .map(|sidecar| DatabaseFinding::Stranded { sidecar })
+        .chain(unsearched.map(|unsearched| DatabaseFinding::Unsearched { unsearched }))
         .collect()
 }

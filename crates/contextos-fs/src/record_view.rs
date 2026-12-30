@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use contextos_core::{FolderContents, RecordEntry, VaultPath};
+use contextos_core::{FolderContents, LeftOut, RecordEntry, VaultPath};
+use time::UtcOffset;
 
 use crate::record_read::RecordFailure;
 use crate::{DirectoryEntry, EntryKind, Filesystem, FsError};
@@ -12,6 +13,8 @@ use crate::{DirectoryEntry, EntryKind, Filesystem, FsError};
 #[derive(Debug, Default)]
 pub(crate) struct RecordsBelow {
     files: BTreeMap<String, RecordEntry>,
+    /// Each base of the folder whose records cannot be read, and so are not among these.
+    left_out: Vec<LeftOut>,
 }
 
 impl<'a> FromIterator<(&'a str, &'a RecordEntry)> for RecordsBelow {
@@ -21,6 +24,7 @@ impl<'a> FromIterator<(&'a str, &'a RecordEntry)> for RecordsBelow {
                 .into_iter()
                 .map(|(path, entry)| (path.to_owned(), entry.clone()))
                 .collect(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -36,6 +40,11 @@ impl RecordsBelow {
 
     pub(crate) fn files(&self) -> impl Iterator<Item = (&str, &RecordEntry)> {
         self.files.iter().map(|(path, entry)| (path.as_str(), entry))
+    }
+
+    /// Each base of the folder whose records cannot be read.
+    pub(crate) fn left_out(&self) -> &[LeftOut] {
+        &self.left_out
     }
 
     /// Every folder a record lies in, below the folder itself.
@@ -79,7 +88,7 @@ impl RecordsBelow {
                     name: name.to_owned(),
                     kind,
                     size: include_sizes.then(|| file.map_or(0, |record| record.size)),
-                    modified: file.map(|record| record.modified),
+                    modified: file.map(|record| record.modified.to_offset(UtcOffset::UTC)),
                 },
             );
         }
@@ -109,7 +118,7 @@ pub(crate) fn merged(disk: Vec<DirectoryEntry>, contents: &FolderContents, inclu
             name: path.rsplit('/').next().unwrap_or(path).to_owned(),
             kind: EntryKind::File,
             size: include_sizes.then_some(record.entry.size),
-            modified: Some(record.entry.modified),
+            modified: Some(record.entry.modified.to_offset(UtcOffset::UTC)),
         };
         add_child(&mut entries, child);
     }
@@ -137,15 +146,22 @@ impl Filesystem {
         } else {
             format!("{folder}/")
         };
-        let files = store
-            .list(path.root_id())
-            .map_err(|error| FsError::from(RecordFailure { path, error }))?
+        let listing = store
+            .listing(path.root_id())
+            .map_err(|error| FsError::from(RecordFailure { path, error }))?;
+        let files = listing
+            .records
             .into_iter()
             .filter_map(|entry| {
                 let rest = entry.path.strip_prefix(&prefix)?.to_owned();
                 Some((rest, entry))
             })
             .collect();
-        Ok(RecordsBelow { files })
+        let left_out = listing
+            .left_out
+            .into_iter()
+            .filter(|base| base.area.overlaps(&folder, true))
+            .collect();
+        Ok(RecordsBelow { files, left_out })
     }
 }

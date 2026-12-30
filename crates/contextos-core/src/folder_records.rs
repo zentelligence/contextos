@@ -77,4 +77,7 @@ pub struct FolderContents {
     /// Why the records directly in the folder cannot be read, for a reader that goes on without them and must not
     /// take them for gone.
     pub unread: Option<RecordStoreError>,
+    /// Each base in or below the folder whose records cannot be read, so that the records and folders here may not be
+    /// all there are.
+    pub left_out: Vec<LeftOut>,
 }

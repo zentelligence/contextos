@@ -101,13 +101,15 @@ pub(crate) enum RecordIssue {
     #[error("{sidecar} holds a base_id but has no .base file of its name beside it")]
     SidecarStranded { sidecar: String },
     #[error(
-        "{base} holds no base_id, and the vault's database holds records or keys for {}, which is no longer in the vault and had the same records folder",
+        "{base} holds no base_id, and the vault's database holds records or keys for {}, which is no longer in the vault and had a records folder that overlaps this one's",
         .gone.join(" and ")
     )]
     BaseUnnamed {
         base: String,
         ids: Vec<String>,
         gone: Vec<String>,
+        /// The id registered at this base's own path, when one is, which holds no record.
+        own: Option<String>,
     },
     #[error("the filters of {base} no longer name a folder that holds all its records, which are in {folder}")]
     FolderChanged { base: String, folder: String },
@@ -214,7 +216,7 @@ impl RecordIssue {
     /// What to do about it. It names files and ids where the operator needs them.
     pub(crate) fn remediation(&self) -> Cow<'static, str> {
         let text: &'static str = match self {
-            Self::BaseUnnamed { base, ids, .. } => return unnamed_remedy(base, ids).into(),
+            Self::BaseUnnamed { base, ids, own, .. } => return unnamed_remedy(base, ids, own.as_deref()).into(),
             Self::BaseIdChanged { base, own } => return changed_remedy(base, own).into(),
             Self::UnreadableDeclaration { .. } => {
                 "Correct the base's .base file and its .md sidecar so both can be read, and retry."
@@ -294,9 +296,12 @@ impl RecordIssue {
     }
 }
 
-fn unnamed_remedy(base: &str, ids: &[String]) -> String {
+fn unnamed_remedy(base: &str, ids: &[String], own: Option<&str>) -> String {
+    let own = own.map_or_else(String::new, |own| {
+        format!(" To keep the base registered at this path, which holds no record, set base_id: {own} instead.")
+    });
     format!(
-        "In {}, set base_id: {} and primary: sqlite (with secondary: none or notes), and keep or restore the template link; the base then takes up those records and keys. If the sidecar is gone, write it again with those keys and the base's key settings. A new base that is not the one that went needs a records folder of its own.",
+        "In {}, set base_id: {} and primary: sqlite (with secondary: none or notes), keep or restore the template link, and have the filters name the records folder that went; the base then takes up those records and keys. If the sidecar is gone, write it again with those keys and the base's key settings. A new base that is not the one that went needs a records folder that overlaps none of the gone base's.{own}",
         sidecar_of(base),
         ids.join(" or ")
     )
