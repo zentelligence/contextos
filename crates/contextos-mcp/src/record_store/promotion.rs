@@ -109,6 +109,8 @@ impl VaultRecords {
                 records.promote(changes, |records| verify(&base, records, &scanned))
             })
         })?;
+        // A folder the filters have changed to is registered only now that the records are those of its notes.
+        self.claim(root, &base)?;
         // A refusal held for the next write to the base no longer holds.
         self.unreported
             .lock()

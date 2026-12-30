@@ -158,7 +158,26 @@ fn import_check(base: &str, unfit: &Unfit) -> DoctorCheck {
     }
 }
 
+/// A damaged database that still gives up every record of a base, which a rebuild carries across as they are.
+fn whole_check(base: &str, vault: &str) -> DoctorCheck {
+    DoctorCheck::fail(
+        DoctorKind::RecordDatabaseDamaged,
+        format!(
+            "{base}: the database is damaged (records/database-damaged), and every record of this base can still be \
+             read in full"
+        ),
+        format!(
+            "Call doctor_resolve with path \"{vault}://{base}\" and dry_run true to preview, then again without \
+             dry_run: it builds a new database with these records as they are, reading no note, and keeps the damaged \
+             file. Restoring a backup of bases.sqlite instead would lose what changed since it was made."
+        ),
+    )
+}
+
 fn lost_check(base: &str, lost: &Lost, vault: &str) -> DoctorCheck {
+    if lost.whole {
+        return whole_check(base, vault);
+    }
     let (kind, state, code) = match lost.loss {
         Loss::Missing => (
             DoctorKind::RecordDatabaseMissing,

@@ -139,6 +139,11 @@ pub(crate) enum RecordIssue {
     /// A tool may not move a base whose database cannot follow it.
     #[error("{base} was not moved: its record database cannot be used ({code}), so it could not follow the base")]
     Unfollowable { base: String, code: &'static str },
+    /// A new database is not started while the vault cannot be searched for what would show one was lost.
+    #[error(
+        "{base} cannot be given a database: there is none, and whether one was lost cannot be told while {unsearched} cannot be read"
+    )]
+    Unsearched { base: String, unsearched: String },
     /// The standing refusal of a base that cannot be served, shared by every question about its folder.
     #[error(transparent)]
     Held(Arc<RecordIssue>),
@@ -180,6 +185,7 @@ impl RecordIssue {
             Self::SidecarMoveUnsupported { .. } => "records/sidecar-move-unsupported",
             Self::SidecarDeleteUnsupported { .. } => "records/sidecar-delete-unsupported",
             Self::BaseHoldsRecords { .. } => "records/base-holds-records",
+            Self::Unsearched { .. } => "records/database-missing",
             Self::Held(issue) => issue.code(),
             Self::Unavailable { code, .. } | Self::Unfollowable { code, .. } => code,
             Self::Frontmatter(source) => source.code(),
@@ -267,6 +273,9 @@ impl RecordIssue {
             Self::SidecarDeleteUnsupported { .. } => "Delete the records, then the .base file, and the sidecar last.",
             Self::BaseHoldsRecords { .. } => {
                 "Delete the base's records first. To move the base or rename it, move its .base file."
+            }
+            Self::Unsearched { .. } => {
+                "Let the server list and read the folder or file named, or move it out of the vault, and retry."
             }
             Self::Held(issue) => return issue.remediation(),
             Self::Unavailable { code, remediation, .. } => return unavailable_remedy(code, remediation),

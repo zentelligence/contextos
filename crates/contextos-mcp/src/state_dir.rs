@@ -33,7 +33,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use contextos_core::{PathError, VaultRoot, VaultRootInput, VaultSet, resolve_with_missing_suffix};
+use contextos_core::{PathError, VaultRoot, VaultRootInput, VaultSet, lies_within, resolve_with_missing_suffix};
 use contextos_host::HostFolders;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -107,7 +107,7 @@ const DATABASE_NAME: &str = "bases.sqlite";
 fn sealing_databases(mut set: VaultSet, vaults: &[VaultConfig]) -> Result<VaultSet, PathError> {
     for vault in vaults {
         // A folder that cannot be found holds no database, and the server says so when it needs one.
-        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &vault.path) else {
+        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &resolved(&vault.path)) else {
             continue;
         };
         set = set.sealing_names(&directory, DATABASE_NAME)?;
@@ -135,7 +135,9 @@ fn vault_sqlite_directory(app_data_root: &Path, vault_root: &Path) -> PathBuf {
     app_data_root.join("sqlite").join(vault_state_key(vault_root))
 }
 
-/// A path as it is compared with another: resolved as far as it exists, and as given where it cannot be inspected.
+/// A path as it is compared with another: resolved as far as it exists, and as given where it cannot be inspected. A
+/// vault's folders are keyed to its root resolved in this way, so every rule about them starts from it, however the
+/// vault is configured.
 fn resolved(path: &Path) -> PathBuf {
     resolve_with_missing_suffix(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -144,7 +146,7 @@ fn resolved(path: &Path) -> PathBuf {
 fn state_directories_of(vaults: &[VaultConfig]) -> Vec<PathBuf> {
     vaults
         .iter()
-        .filter_map(|vault| resolve_state_directory(vault.state_directory.as_deref(), &vault.path).ok())
+        .filter_map(|vault| resolve_state_directory(vault.state_directory.as_deref(), &resolved(&vault.path)).ok())
         .map(|path| resolved(&path))
         .collect()
 }
@@ -164,7 +166,7 @@ pub(crate) fn vault_directories<'a>(
         .map(|(vault, root)| {
             let state = resolve_state_directory(vault.state_directory.as_deref(), root.path())?;
             let database = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), root.path())?;
-            let exposed = states.iter().any(|state| resolved(&database).starts_with(state));
+            let exposed = states.iter().any(|state| lies_within(&resolved(&database), state));
             Ok(VaultDirectories {
                 state,
                 sqlite: (!exposed).then_some(database),
@@ -182,16 +184,17 @@ pub(crate) fn check_sqlite_directories(vaults: &[VaultConfig]) -> Result<(), Con
     let states = state_directories_of(vaults);
     let mut held: Vec<(PathBuf, &VaultConfig)> = Vec::new();
     for vault in vaults {
-        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &vault.path) else {
+        let Ok(directory) = resolve_sqlite_directory(vault.sqlite_directory.as_deref(), &resolved(&vault.path)) else {
             continue;
         };
         let directory = resolved(&directory);
-        if vault.sqlite_directory.is_some() && states.iter().any(|state| directory.starts_with(state)) {
+        if vault.sqlite_directory.is_some() && states.iter().any(|state| lies_within(&directory, state)) {
             return Err(ConfigError::SqliteDirectoryInState {
                 vault: vault.path.clone(),
             });
         }
-        if let Some((_, other)) = held.iter().find(|(other, _)| *other == directory) {
+        let same = |other: &Path| lies_within(&directory, other) && lies_within(other, &directory);
+        if let Some((_, other)) = held.iter().find(|(other, _)| same(other)) {
             return Err(ConfigError::SqliteDirectoryShared {
                 vault: vault.path.clone(),
                 other: other.path.clone(),

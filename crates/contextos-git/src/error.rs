@@ -34,6 +34,8 @@ pub enum GitError {
     NonUtf8Path { path: PathBuf },
     #[error("Git-managed path is invalid")]
     Path(#[source] contextos_core::PathError),
+    #[error("Git cannot be told to leave out the sealed folder {path:?}, so it takes up nothing")]
+    Unignorable { path: PathBuf },
     #[error("Git operation path belongs to another vault")]
     WrongVault,
     #[error("Git protected restore paths must be non-empty relative paths without traversal")]
@@ -91,6 +93,9 @@ impl GitError {
     pub fn remediation(&self) -> Option<&str> {
         match self {
             Self::ReadRecord(error) => Some(error.remediation()),
+            Self::Unignorable { .. } => Some(
+                "Give the folder a name that is text with no line break, or set [[vault]] sqlite_directory to a folder outside the vault.",
+            ),
             _ => None,
         }
     }
@@ -108,7 +113,8 @@ impl GitError {
             | Self::Repository(_)
             | Self::ReadIgnore { .. }
             | Self::NonUtf8Ignore { .. }
-            | Self::NonUtf8Path { .. } => "git/init",
+            | Self::NonUtf8Path { .. }
+            | Self::Unignorable { .. } => "git/init",
             Self::Commit(_) => "git/commit",
             Self::NotRepository => "git/not-a-repo",
             Self::WrongVault

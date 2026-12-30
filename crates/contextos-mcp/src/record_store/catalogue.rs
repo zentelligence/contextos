@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use contextos_fs::FileVersion;
-use contextos_records::{Access, BaseId, BaseRole, Holdings, RegisteredBase};
+use contextos_records::{Access, BaseId, BaseRole, Holdings, RecordsError, RegisteredBase};
 
 use super::database::{Database, Seen};
 use super::declaration::{
@@ -295,15 +295,10 @@ impl Catalogue {
 
     fn judge(&mut self, sources: Sources<'_>, register: &Register) {
         let record_paths = |id: &BaseId| {
-            sources
-                .database
-                .with(sources.access, |database| {
-                    Ok(database.map(|(database, _)| database.record_paths(id)).transpose()?)
-                })
-                .unwrap_or_else(|issue: RecordIssue| {
-                    tracing::warn!(code = issue.code(), "the records of a base could not be listed");
-                    None
-                })
+            sources.database.with(sources.access, |database| {
+                let (database, _) = database.ok_or(RecordsError::Missing)?;
+                Ok(database.record_paths(id)?)
+            })
         };
         let holdings = |id: &BaseId| {
             sources
@@ -395,7 +390,7 @@ fn read_register(sources: Sources<'_>) -> (Register, Option<Seen>) {
         Err(RecordIssue::Database(error)) => unusable(Unusable::Database(error)),
         Err(issue) => {
             tracing::warn!(code = issue.code(), "the vault's record database could not be read");
-            unusable(Unusable::Database(contextos_records::RecordsError::Damaged))
+            unusable(Unusable::Database(RecordsError::Damaged))
         }
     }
 }

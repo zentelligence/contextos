@@ -109,21 +109,28 @@ pub(super) fn preview(
     // Judging the database opens it, which must leave a journal to be played back where it is.
     let planned = match only_looking(|| records.rebuildable(root, &relative)) {
         Ok(plan) => {
-            let stale = if plan.writes_notes {
-                String::new()
-            } else {
-                format!("; {STALE_NOTES}")
-            };
             let others = others_of(
                 &plan.others,
                 "would be carried across as it was",
                 "cannot be carried, and would be left refused",
             );
-            let message = format!(
-                "would rebuild the records of {relative} from {} notes, keeping whatever is damaged; \
-                 {LOSSES}{stale}{others}",
-                plan.notes
-            );
+            let message = match plan.notes {
+                None => format!(
+                    "would rebuild the database, carrying the records of {relative} across as they are, since they \
+                     can all still be read, and reading no note; whatever is damaged is kept{others}"
+                ),
+                Some(notes) => {
+                    let stale = if plan.writes_notes {
+                        String::new()
+                    } else {
+                        format!("; {STALE_NOTES}")
+                    };
+                    format!(
+                        "would rebuild the records of {relative} from {notes} notes, keeping whatever is damaged; \
+                         {LOSSES}{stale}{others}"
+                    )
+                }
+            };
             outcome(roots, root, kind_of(plan.loss), false, message)
         }
         Err(refused) => refusal(roots, root, &refused),
@@ -153,7 +160,11 @@ pub(super) fn rebuild(
                 kind: OpKind::Modify,
                 paths: vec![base.0.clone()],
                 origin: Origin::Tool("doctor_resolve".to_owned()),
-                summary: format!("Rebuilt a record database from {} notes", rebuilt.records.len()),
+                summary: if rebuilt.carried {
+                    "Rebuilt a record database, carrying its records across".to_owned()
+                } else {
+                    format!("Rebuilt a record database from {} notes", rebuilt.records.len())
+                },
                 at: ServerClock::default().now(),
             })
         },
@@ -206,10 +217,14 @@ fn done(
     rebuilt: Rebuilt,
     logged: &[OperationWarning],
 ) -> DoctorResolveOutcome {
-    let mut message = format!(
-        "rebuilt the records of {relative} from {} notes; {LOSSES}",
-        rebuilt.records.len()
-    );
+    let mut message = if rebuilt.carried {
+        format!("rebuilt the database, carrying the records of {relative} across as they were")
+    } else {
+        format!(
+            "rebuilt the records of {relative} from {} notes; {LOSSES}",
+            rebuilt.records.len()
+        )
+    };
     message.push_str(&others_of(
         &rebuilt.others,
         "was carried across as it was",
@@ -233,7 +248,7 @@ fn done(
             kind: OpKind::Modify,
             paths: rebuilt.records,
             origin: Origin::Internal("record-rebuild".to_owned()),
-            summary: "Rebuilt a record database from its notes".to_owned(),
+            summary: "Rebuilt a record database".to_owned(),
             at: ServerClock::default().now(),
         })
     });

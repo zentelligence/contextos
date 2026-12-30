@@ -75,6 +75,8 @@ where
             });
         }
 
+        // Settled before anything is made: a vault whose sealed folders Git cannot leave out gets no repository.
+        self.sealed_rules()?;
         let _ignore_event = self.maintain_ignore_policy(writer)?;
         let mut options = RepositoryInitOptions::new();
         options.initial_head("main");

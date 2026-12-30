@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use contextos_core::VaultRootId;
-use contextos_records::{BaseRole, DatabaseCondition, inspect_database};
+use contextos_records::{BaseRole, DatabaseCondition, inspect_database, survey_damaged};
 
 use super::VaultRecords;
 use super::catalogue::Concern;
@@ -13,6 +13,7 @@ use super::declaration::{BaseDefinition, Declaration, DeclaringVault, SqliteBase
 use super::discovery::unpaired_notes;
 use super::error::{RecordIssue, Unfit};
 use super::ownership::Register;
+use super::recovery::{own_row, whole};
 
 /// How a base's records are lost.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +34,8 @@ pub(crate) struct Lost {
     pub(crate) unfit: Unfit,
     /// Whether the base has been writing a note for each record.
     pub(crate) writes_notes: bool,
+    /// Whether the damaged database still gives up every record of the base, so that a rebuild needs no note.
+    pub(crate) whole: bool,
 }
 
 /// One thing wrong with the database, or with a base that keeps records.
@@ -136,8 +139,24 @@ impl VaultRecords {
             .and_then(|(_, vault)| vault.database.directory())
             .is_some_and(|directory| inspect_database(directory) == DatabaseCondition::Damaged);
         if damaged {
+            let salvage = self
+                .vault(root)
+                .and_then(|(_, vault)| vault.database.directory())
+                .and_then(|directory| {
+                    survey_damaged(directory, |_| true)
+                        .inspect_err(|error| tracing::warn!(code = error.code(), "a damaged database was not surveyed"))
+                        .ok()
+                });
+            let holders = self.holders(root)?;
             for definition in entries.iter().filter_map(|entry| entry.definition.as_ref()) {
-                report.findings.push(self.lost(root, definition, Loss::Damaged)?);
+                let mut finding = self.lost(root, definition, Loss::Damaged)?;
+                if let DatabaseFinding::Lost { lost, .. } = &mut finding {
+                    lost.whole = salvage
+                        .as_ref()
+                        .and_then(|salvage| own_row(salvage, definition, &holders))
+                        .is_some_and(whole);
+                }
+                report.findings.push(finding);
             }
             return Ok(report);
         }
@@ -262,6 +281,7 @@ impl VaultRecords {
                 notes: scanned.fit.len().saturating_add(scanned.unfit.0.len()),
                 unfit: scanned.unfit,
                 writes_notes: sqlite.notes,
+                whole: false,
             },
         })
     }

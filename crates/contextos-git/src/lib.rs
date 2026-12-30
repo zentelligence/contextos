@@ -125,11 +125,11 @@ impl<C> Git2Vault<C> {
     }
 }
 
-/// `text` as an ignore rule reads it literally.
+/// `text` as an ignore rule reads it literally, given that it holds no line break.
 fn literal(text: &str) -> String {
     text.chars()
         .flat_map(|character| {
-            let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#').then_some('\\');
+            let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#' | '\\').then_some('\\');
             escape.into_iter().chain([character])
         })
         .collect()
@@ -170,23 +170,46 @@ where
     /// Has `repository`, for as long as it is open, ignore what lies in a sealed folder of this vault, so that nothing
     /// there is read or committed.
     pub(crate) fn ignore_sealed(&self, repository: &Repository) -> Result<(), GitError> {
-        let below = |folder: &Path| {
-            let below = folder.strip_prefix(self.root.path()).ok().and_then(Path::to_str)?;
-            Some(literal(&below.replace('\\', "/")))
-        };
-        let folders = self.roots.sealed().iter().filter_map(|folder| {
-            let folder = below(folder)?;
-            Some(format!("/{folder}/"))
-        });
-        let names = self.roots.sealed_names().iter().filter_map(|sealed| {
-            let folder = below(&sealed.folder)?;
-            let separator = if folder.is_empty() { "" } else { "/" };
-            Some(format!("/{folder}{separator}{}*", AnyCase(&sealed.beginning)))
-        });
-        for rule in folders.chain(names) {
+        for rule in self.sealed_rules()? {
             repository.add_ignore_rule(&rule).map_err(GitError::Repository)?;
         }
         Ok(())
+    }
+
+    /// The ignore rules that keep Git from what is sealed in this vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Unignorable`] for a sealed folder no rule can name, so that Git takes up nothing rather than
+    /// take up what is sealed.
+    pub(crate) fn sealed_rules(&self) -> Result<Vec<String>, GitError> {
+        // `None` for a folder outside this vault, which needs no rule.
+        let below = |folder: &Path| -> Result<Option<String>, GitError> {
+            let Ok(below) = folder.strip_prefix(self.root.path()) else {
+                return Ok(None);
+            };
+            // A rule is one line of text.
+            let below = below
+                .to_str()
+                .filter(|below| !below.contains(['\n', '\r']))
+                .ok_or_else(|| GitError::Unignorable {
+                    path: folder.to_path_buf(),
+                })?;
+            Ok(Some(literal(&below.replace(std::path::MAIN_SEPARATOR, "/"))))
+        };
+        let mut rules = Vec::new();
+        for folder in self.roots.sealed() {
+            if let Some(folder) = below(folder)? {
+                rules.push(format!("/{folder}/"));
+            }
+        }
+        for sealed in self.roots.sealed_names() {
+            if let Some(folder) = below(&sealed.folder)? {
+                let separator = if folder.is_empty() { "" } else { "/" };
+                rules.push(format!("/{folder}{separator}{}*", AnyCase(&sealed.beginning)));
+            }
+        }
+        Ok(rules)
     }
 
     /// Reports whether this vault currently contains a Git repository.

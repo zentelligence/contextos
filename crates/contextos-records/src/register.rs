@@ -5,7 +5,7 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::layout::{create_records, records_table};
-use crate::records::held_columns;
+use crate::records::{held_columns, range_below};
 use crate::{BaseId, BaseRecords, CopyChanges, RecordColumns, RecordsError, VaultDatabase};
 
 /// Where a base is, and where its records are.
@@ -276,32 +276,59 @@ impl VaultDatabase {
         Ok(found)
     }
 
-    /// Records where the base with `id` now is, path and folder together, writing nothing when the register already
-    /// says so.
+    /// Records where the base with `id` now is, writing nothing when the register already says so. Its path is always
+    /// taken. Its folder is taken only when every record of the base lies in it, and otherwise stays as registered:
+    /// the registered folder is what tells a reader where records are that the base's filters no longer name. Records
+    /// that damage keeps from being looked at are not shown to lie there, so the folder stays then too.
     ///
     /// # Errors
     ///
     /// Returns [`RecordsError::BaseMissing`] for an unregistered id, and [`RecordsError::Registered`] when another base
     /// is registered at the path.
     pub fn relocate(&mut self, id: &BaseId, location: &BaseLocation) -> Result<(), RecordsError> {
-        let transaction = self.writing()?;
-        if self.row_with_id(id)?.is_none() {
-            return Err(RecordsError::BaseMissing { base_id: id.clone() });
+        match self.relocate_once(id, location, true) {
+            // SQLite writes nothing more in a transaction that has met damage, so the path is recorded in another.
+            Err(RecordsError::Damaged) => self.relocate_once(id, location, false),
+            relocated => relocated,
         }
+    }
+
+    /// [`Self::relocate`] in one transaction, taking a new folder only if `look` asks for the records to be checked.
+    fn relocate_once(&mut self, id: &BaseId, location: &BaseLocation, look: bool) -> Result<(), RecordsError> {
+        let transaction = self.writing()?;
+        let row = self.required_row(id)?;
+        let held = &row.base.location;
+        let unmoved = (&held.folder, held.includes_subfolders) == (&location.folder, location.includes_subfolders);
+        let (folder, includes_subfolders) = if unmoved || (look && self.holds_all(row.number, location)?) {
+            (&location.folder, location.includes_subfolders)
+        } else {
+            (&held.folder, held.includes_subfolders)
+        };
         transaction
             .prepare_cached(
                 "UPDATE bases SET path = ?2, folder = ?3, subfolders = ?4 \
                  WHERE base_id = ?1 AND (path IS NOT ?2 OR folder IS NOT ?3 OR subfolders IS NOT ?4)",
             )?
-            .execute(params![
-                id,
-                location.path,
-                location.folder,
-                location.includes_subfolders
-            ])
+            .execute(params![id, location.path, folder, includes_subfolders])
             .map_err(|source| taken(&location.path, source))?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Whether every record of the base numbered `number` lies in the folder of `location`, read from the records
+    /// themselves and no index of them.
+    fn holds_all(&self, number: i64, location: &BaseLocation) -> Result<bool, RecordsError> {
+        let (below, _) = range_below(&location.folder);
+        let table = records_table(number);
+        let outside: bool = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} NOT INDEXED \
+                 WHERE substr(_path, 1, length(?1)) IS NOT ?1 COLLATE BINARY \
+                 OR (NOT ?2 AND instr(substr(_path, length(?1) + 1), '/') > 0))"
+            ))?
+            .query_row(params![below, location.includes_subfolders], |row| row.get(0))?;
+        Ok(!outside)
     }
 
     /// Empties the copy of a base and gives it the table `columns` declare, for columns the old one cannot hold. Its

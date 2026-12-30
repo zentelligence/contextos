@@ -158,3 +158,70 @@ fn a_default_database_folder_inside_an_overridden_state_directory_is_not_used() 
     assert_eq!(found[1].sqlite, vaults[1].sqlite_directory);
     Ok(())
 }
+
+/// A vault folder under a temporary directory, with a symbolic link to it.
+#[cfg(unix)]
+fn linked_vault(home: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let (real, link) = (home.join("real"), home.join("link"));
+    std::fs::create_dir_all(&real)?;
+    std::os::unix::fs::symlink(&real, &link)?;
+    Ok((real, link))
+}
+
+/// The folders used are keyed to the resolved root, so every rule about them must be too.
+#[cfg(unix)]
+#[test]
+fn a_database_folder_in_the_state_of_a_vault_configured_through_a_link_is_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let (real, link) = linked_vault(home.path())?;
+    let state = resolve_state_directory(None, VaultRoot::try_from(real)?.path())?;
+    let mut vault = VaultConfig::from(link);
+    vault.sqlite_directory = Some(state.join("databases"));
+
+    let refused = check_sqlite_directories(&[vault]);
+
+    assert!(
+        matches!(&refused, Err(ConfigError::SqliteDirectoryInState { .. })),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_database_of_a_vault_configured_through_a_link_is_sealed_where_it_is_kept() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = tempfile::tempdir()?;
+    let (real, link) = linked_vault(home.path())?;
+    let database = resolve_sqlite_directory(None, VaultRoot::try_from(real)?.path())?;
+    let config = Config::try_from(vec![link])?;
+
+    let roots = VaultSet::try_from(&config)?;
+
+    assert!(roots.seals(&resolved(&database).join(DATABASE_NAME)), "{database:?}");
+    Ok(())
+}
+
+/// A file system that ignores case takes two spellings for one folder, so both are taken to be one everywhere.
+#[test]
+fn database_folders_are_compared_without_regard_to_case() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let mut vaults = two_vaults(home.path())?;
+    vaults[0].sqlite_directory = Some(home.path().join("State/One/databases"));
+    let refused = check_sqlite_directories(&vaults);
+    assert!(
+        matches!(&refused, Err(ConfigError::SqliteDirectoryInState { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(directories(&vaults)?[0].sqlite, None);
+
+    vaults[0].sqlite_directory = Some(home.path().join("kept/Data"));
+    vaults[1].sqlite_directory = Some(home.path().join("kept/data"));
+    let refused = check_sqlite_directories(&vaults);
+    assert!(
+        matches!(&refused, Err(ConfigError::SqliteDirectoryShared { .. })),
+        "{refused:?}"
+    );
+    Ok(())
+}

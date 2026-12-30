@@ -52,7 +52,7 @@ pub use routing::{
     NoSubstrateServices, OperationRoute, OperationRouter, OperationRouterConfig, OperationService, ProjectsDefinitions,
     RecordsEvents, RoutedEvents, RoutesOperations, ScopedService, ScopedWarning, UpdatesSearch, VersionsVault,
 };
-pub use sealing::{EntriesIn, SealedNames};
+pub use sealing::{EntriesIn, SealedNames, lies_within};
 pub use vault::{
     AppendsVault, FolderListing, FolderWalk, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText,
     WritesVault,

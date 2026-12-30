@@ -406,7 +406,8 @@ fn entry_is_within(entry: &IndexEntry, path: &Path) -> bool {
     let Some(path) = path.to_str() else {
         return false;
     };
-    let normalised = path.replace('\\', "/");
+    // Only where it is the separator is a backslash one: elsewhere it is part of a name.
+    let normalised = path.replace(std::path::MAIN_SEPARATOR, "/");
     entry.path == normalised.as_bytes() || entry.path.starts_with(format!("{normalised}/").as_bytes())
 }
 

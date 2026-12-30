@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{Seek as _, SeekFrom, Write as _};
 
 use serde_json::json;
 
 use super::*;
 use crate::test_support::{
-    READINGS, Readings, T0, T1, TestResult, code, columns, hash_of, path_of, reading, reading_at, register,
+    READINGS, Readings, T0, T1, TestResult, code, columns, damage, hash_of, path_of, reading, reading_at, register,
 };
 use crate::{BaseRole, CopyChanges, Export, StoredRecord};
 
@@ -46,23 +45,6 @@ fn held(database: &mut VaultDatabase, id: &BaseId, columns: &RecordColumns) -> R
         records.last_key("B")?,
         records.export(&path_of("R-007"))?,
     ))
-}
-
-/// Overwrites the first page of `table` with bytes that are no page.
-fn damage(database: &VaultDatabase, state: &Path, table: &str) -> TestResult {
-    let size: i64 = database
-        .connection
-        .pragma_query_value(None, "page_size", |row| row.get(0))?;
-    let root: i64 = database.connection.query_row(
-        "SELECT rootpage FROM sqlite_schema WHERE name = ?",
-        params![table],
-        |row| row.get(0),
-    )?;
-    let mut file = std::fs::OpenOptions::new().write(true).open(database_file(state))?;
-    file.seek(SeekFrom::Start(u64::try_from((root - 1) * size)?))?;
-    file.write_all(&vec![0xA5; usize::try_from(size)?])?;
-    file.sync_all()?;
-    Ok(())
 }
 
 fn files(folder: &Path) -> Result<BTreeMap<OsString, Vec<u8>>, std::io::Error> {

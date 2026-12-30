@@ -101,8 +101,10 @@ impl VaultSet {
     }
 }
 
-/// Whether `path` is `folder` or lies in it.
-fn lies_within(path: &Path, folder: &Path) -> bool {
+/// Whether the resolved path `path` is `folder` or lies in it, comparing names without regard to case, so that two
+/// spellings a file system would open as one folder are never taken for two.
+#[must_use]
+pub fn lies_within(path: &Path, folder: &Path) -> bool {
     #[cfg(test)]
     COMPARED.set(COMPARED.get() + 1);
     let mut names = path.components();

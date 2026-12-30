@@ -89,6 +89,8 @@ impl VaultRecords {
                 Ok(records.apply_copies(changes)?)
             })
         })?;
+        // A folder the filters have changed to is registered only now that the records are those of its notes.
+        self.claim(root, &base)?;
         self.name_in_sidecar(root, &base)?;
         Ok(scanned.unfit.0)
     }

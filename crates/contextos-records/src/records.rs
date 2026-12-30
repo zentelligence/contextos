@@ -294,7 +294,7 @@ pub(crate) fn unreadable(index: usize, error: Box<dyn std::error::Error + Send +
 }
 
 /// The text every path below `folder` starts with, and the first text past all of them: `0` follows `/`.
-fn range_below(folder: &str) -> (String, String) {
+pub(crate) fn range_below(folder: &str) -> (String, String) {
     if folder.is_empty() {
         (String::new(), String::new())
     } else {

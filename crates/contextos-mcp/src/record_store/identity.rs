@@ -2,6 +2,7 @@
 //! present path in the register at the next write after a rename, and is named in its sidecar.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use contextos_core::{Clock, Origin, VaultRootId, WriteMutation};
@@ -15,7 +16,7 @@ use serde_json::{Map, Value};
 
 use super::catalogue::Concern;
 use super::declaration::{BASE_ID, DeclaringVault, SidecarFacts, SqliteBase, sidecar_of};
-use super::discovery::{discover, exists_exactly, unpaired_notes};
+use super::discovery::{Search, exists_exactly, search};
 use super::error::{RecordIssue, Unfit};
 use super::folder::asking;
 use super::ownership::Unusable;
@@ -220,10 +221,14 @@ impl VaultRecords {
         let Some((vault, _)) = self.vault(root) else {
             return Ok(());
         };
-        if had_records(vault) {
-            return Err(Unusable::Database(RecordsError::Missing).refusing(base));
+        match had_records(vault) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Unusable::Database(RecordsError::Missing).refusing(base)),
+            Err(unsearched) => Err(RecordIssue::Unsearched {
+                base: base.to_owned(),
+                unsearched,
+            }),
         }
-        Ok(())
     }
 
     /// Makes a base ready to take a record: registered, at its present path, and named in its sidecar. The caller
@@ -298,34 +303,57 @@ pub(super) fn make_room(
     let Some(held) = database.base_at(path)?.filter(|held| held.base.id != *id) else {
         return Ok(());
     };
-    let aside = || BaseLocation {
-        path: format!("{path}#{}", held.base.id.as_ref()),
-        ..held.base.location.clone()
-    };
-    let new = holders
-        .get(held.base.id.as_ref())
-        .filter(|location| location.path != path)
-        .cloned()
-        .unwrap_or_else(aside);
-    match database.relocate(&held.base.id, &new) {
+    match database.relocate(&held.base.id, &vacated(path, &held.base, holders)) {
         // Another row is where the base is now, which its next write settles.
-        Err(RecordsError::Registered { .. }) => database.relocate(&held.base.id, &aside()),
+        Err(RecordsError::Registered { .. }) => database.relocate(&held.base.id, &aside(path, &held.base)),
         relocated => relocated,
     }
 }
 
+/// Where the row `held` goes when it has to leave the path `path` to another.
+pub(super) fn vacated(path: &str, held: &RegisteredBase, holders: &Holders) -> BaseLocation {
+    holders
+        .get(held.id.as_ref())
+        .filter(|location| location.path != path)
+        .cloned()
+        .unwrap_or_else(|| aside(path, held))
+}
+
+/// The name no file has under which the row `held`, which no base holds, keeps its records.
+fn aside(path: &str, held: &RegisteredBase) -> BaseLocation {
+    BaseLocation {
+        path: format!("{path}#{}", held.id.as_ref()),
+        ..held.location.clone()
+    }
+}
+
 /// Whether any sidecar of the vault says that a database held its base's records.
-pub(super) fn had_records(vault: DeclaringVault<'_>) -> bool {
+///
+/// # Errors
+///
+/// Returns the folder or file that could not be looked at, when none that could says so.
+pub(super) fn had_records(vault: DeclaringVault<'_>) -> Result<bool, String> {
     let root = vault.root.path();
-    discover(root)
-        .into_iter()
-        .map(|base| sidecar_of(&base))
-        .chain(unpaired_notes(root))
-        .any(|sidecar| {
-            vault.sidecar_facts(&sidecar).is_some_and(|facts| {
-                facts.is_sqlite() && (facts.names_a_base() || matches!(facts, SidecarFacts::Unreadable { .. }))
-            })
-        })
+    let Search { files, mut unsearched } = search(root);
+    for file in files {
+        let path = Path::new(&file);
+        let sidecar = match path.extension().and_then(std::ffi::OsStr::to_str) {
+            Some("base") => sidecar_of(&file),
+            Some("md") if !root.join(path).with_extension("base").is_file() => file,
+            _ => continue,
+        };
+        let Some(facts) = vault.sidecar_facts(&sidecar) else {
+            continue;
+        };
+        if facts.is_sqlite() && (facts.names_a_base() || matches!(facts, SidecarFacts::Unreadable { .. })) {
+            return Ok(true);
+        }
+        // One that cannot be opened may say so.
+        if matches!(facts, SidecarFacts::Unreadable { .. }) && vault.text(&sidecar).is_none() {
+            unsearched.get_or_insert(sidecar);
+        }
+    }
+    unsearched.map_or(Ok(false), Err)
 }
 
 /// Whether there is still a base at `base` whose sidecar holds `id`. A sidecar that cannot be read may hold it, so it

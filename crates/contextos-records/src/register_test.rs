@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::test_support::{
-    READINGS, Readings, T0, TestResult, base_id, code, columns, location, path_of, reading, register,
+    READINGS, Readings, T0, TestResult, base_id, code, columns, damage, location, path_of, reading, register,
 };
 
 #[test]
@@ -83,10 +83,11 @@ fn an_id_and_a_path_are_each_registered_once_and_a_refusal_leaves_no_table() -> 
 fn a_renamed_base_keeps_its_records_under_its_new_path_and_folder() -> TestResult {
     let mut readings = Readings::new()?;
     readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    // Its records are at memory/readings/2026, which the wider folder holds too.
     let moved = BaseLocation {
         path: "moved.base".to_owned(),
-        folder: "moved".to_owned(),
-        includes_subfolders: false,
+        folder: "memory".to_owned(),
+        includes_subfolders: true,
     };
 
     readings.database.relocate(&readings.id, &moved)?;
@@ -198,5 +199,80 @@ fn the_register_alone_is_read_without_looking_into_any_bases_records() -> TestRe
     assert_eq!(statements.len(), 1, "{statements:#?}");
     let held = readings.database.holdings(&readings.id)?;
     assert_eq!((held.holds_records, held.counted_keys), (true, true));
+    Ok(())
+}
+
+#[test]
+fn a_folder_that_does_not_hold_every_record_never_becomes_the_registered_one() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    let held = location(READINGS);
+    let elsewhere = [
+        ("memory/library", true),
+        // A sibling whose name the folder's begins with.
+        ("memory/reading", true),
+        // The records are a level below this one, which it no longer includes.
+        ("memory/readings", false),
+        ("memory/Readings", true),
+    ];
+    for (turn, (folder, includes_subfolders)) in elsewhere.into_iter().enumerate() {
+        let moved = BaseLocation {
+            path: format!("moved-{turn}.base"),
+            folder: folder.to_owned(),
+            includes_subfolders,
+        };
+
+        readings.database.relocate(&readings.id, &moved)?;
+
+        let found = readings
+            .database
+            .base_at(&moved.path)?
+            .ok_or("the path was not recorded")?;
+        assert_eq!(
+            (
+                found.base.location.folder.as_str(),
+                found.base.location.includes_subfolders
+            ),
+            (held.folder.as_str(), held.includes_subfolders),
+            "{folder}"
+        );
+    }
+    // A folder that holds them all is taken, deeper or shallower.
+    let narrower = BaseLocation {
+        path: "narrower.base".to_owned(),
+        folder: "memory/readings/2026".to_owned(),
+        includes_subfolders: false,
+    };
+    readings.database.relocate(&readings.id, &narrower)?;
+    let found = readings.database.base_at("narrower.base")?.ok_or("not found")?;
+    assert_eq!(found.base.location, narrower);
+    Ok(())
+}
+
+#[test]
+fn a_base_whose_record_paths_cannot_be_read_takes_its_new_path_and_keeps_its_folder() -> TestResult {
+    let mut readings = Readings::new()?;
+    readings.records()?.insert(&reading("R-001", "next"), T0)?;
+    let number: i64 = readings
+        .database
+        .connection
+        .query_row("SELECT id FROM bases", [], |row| row.get(0))?;
+    damage(
+        &readings.database,
+        readings.directory.path(),
+        &format!("records_{number}"),
+    )?;
+    let mut database = readings.again()?;
+    let moved = BaseLocation {
+        path: "moved.base".to_owned(),
+        folder: "memory".to_owned(),
+        includes_subfolders: true,
+    };
+
+    database.relocate(&readings.id, &moved)?;
+
+    let found = database.registered()?;
+    assert_eq!(found[0].location.path, "moved.base");
+    assert_eq!(found[0].location.folder, location(READINGS).folder);
     Ok(())
 }

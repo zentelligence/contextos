@@ -1,9 +1,11 @@
 //! What the tests of several modules share: a base of readings, its records, and the database that holds them.
 
 use std::error::Error;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 use contextos_core::ContentHash;
+use rusqlite::params;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -11,7 +13,7 @@ use time::macros::datetime;
 
 use crate::{
     Access, BaseId, BaseLocation, BaseRecords, BaseRole, NewBase, NewBaseId, Record, RecordColumns, RecordsError,
-    VaultDatabase,
+    VaultDatabase, database_file,
 };
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
@@ -144,4 +146,21 @@ pub(crate) fn reading_at(path: &str, id: &str) -> Record {
 
 pub(crate) fn code<T>(result: Result<T, RecordsError>) -> Option<&'static str> {
     result.err().map(|error| error.code())
+}
+
+/// Overwrites the first page of `table` with bytes that are no page.
+pub(crate) fn damage(database: &VaultDatabase, state: &Path, table: &str) -> TestResult {
+    let size: i64 = database
+        .connection
+        .pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let root: i64 = database.connection.query_row(
+        "SELECT rootpage FROM sqlite_schema WHERE name = ?",
+        params![table],
+        |row| row.get(0),
+    )?;
+    let mut file = std::fs::OpenOptions::new().write(true).open(database_file(state))?;
+    file.seek(SeekFrom::Start(u64::try_from((root - 1) * size)?))?;
+    file.write_all(&vec![0xA5; usize::try_from(size)?])?;
+    file.sync_all()?;
+    Ok(())
 }

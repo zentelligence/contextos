@@ -2,11 +2,13 @@
 //! starts a server does it, since a database can look lost when the vault folder has only been moved, and a rebuild
 //! would then put older copies where good records could be had again.
 //!
-//! The notes are scanned, copied, verified, and made primary as when a base first moves to SQLite. A base the sound
-//! database does not have is added to it in one transaction. A missing or damaged database is replaced by one built
-//! apart, holding the named base and every other base a damaged one still gives up, which takes the live name only
-//! once whole. So a rebuild stopped anywhere leaves the bases refused as they were. All of it happens under the
-//! vault's write lock, and whether the records are lost is judged again there.
+//! A base a damaged database still gives up whole, the named one included, is carried across as it is: its rows are
+//! never older than its notes. Only a base that is not there whole is rebuilt from its notes, which are scanned,
+//! copied, verified, and made primary as when a base first moves to SQLite. A base the sound database does not have is
+//! added to it in one transaction. A missing or damaged database is replaced by one built apart, holding the named
+//! base and every other base a damaged one still gives up, which takes the live name only once whole. So a rebuild
+//! stopped anywhere leaves the bases refused as they were. All of it happens under the vault's write lock, and whether
+//! the records are lost is judged again there.
 
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
@@ -14,7 +16,8 @@ use std::sync::{Arc, PoisonError};
 use contextos_core::{Clock, VaultPath, VaultRootId};
 use contextos_records::{
     BaseId, BaseLocation, BaseRecords, BaseRole, CopyChanges, DatabaseCondition, HostFiles, NewBase, NewBaseId,
-    NoteCopy, Rebuild, RecordsError, Salvage, inspect_database, survey_damaged,
+    NoteCopy, Rebuild, RecordsError, RegisteredBase, Salvage, SalvagedBase, VaultDatabase, inspect_database,
+    survey_damaged,
 };
 use thiserror::Error;
 
@@ -23,7 +26,7 @@ use super::catalogue::Concern;
 use super::declaration::{BaseDefinition, SqliteBase, Storage};
 use super::error::{RecordIssue, Unfit};
 use super::health::Loss;
-use super::identity::{had_records, make_room};
+use super::identity::{Holders, had_records, make_room, vacated};
 use super::promotion::verify;
 use super::scan::Scanned;
 
@@ -88,22 +91,31 @@ pub(crate) struct Others {
     pub(crate) register_unreadable: bool,
 }
 
+/// Where a rebuild takes the named base's records from.
+enum Source {
+    /// The damaged database, which still gives up every one of its rows.
+    Database,
+    Notes(Scanned),
+}
+
 /// A rebuild that may be made.
 pub(crate) struct Rebuildable {
     pub(crate) loss: Loss,
-    /// How many notes it would be made from.
-    pub(crate) notes: usize,
+    /// How many notes it would be made from, or `None` when the base's rows are carried across as they are.
+    pub(crate) notes: Option<usize>,
     pub(crate) writes_notes: bool,
     pub(crate) others: Others,
     definition: Arc<BaseDefinition>,
     id: BaseId,
     directory: PathBuf,
-    scanned: Scanned,
+    source: Source,
 }
 
 /// What a rebuild did.
 pub(crate) struct Rebuilt {
     pub(crate) loss: Loss,
+    /// Whether the named base's rows were carried across as they were, rather than rebuilt from its notes.
+    pub(crate) carried: bool,
     /// Where each file that was in the database's place is now kept.
     pub(crate) kept: Vec<PathBuf>,
     pub(crate) others: Others,
@@ -224,49 +236,83 @@ impl VaultRecords {
                     None => Loss::Absent,
                 }
             }
-            _ if had_records(vault) => Loss::Missing,
-            _ => return Err(not_yet()),
+            _ => {
+                let lost = had_records(vault).map_err(|unsearched| RecordIssue::Unsearched {
+                    base: name(),
+                    unsearched,
+                })?;
+                if !lost {
+                    return Err(not_yet());
+                }
+                Loss::Missing
+            }
         };
-        let id = definition.id.clone().unwrap_or_else(|| {
-            BaseId::from(NewBaseId {
-                base: relative,
-                at: self.clock.now(),
-            })
-        });
-        let scanned = self.scan(
-            root,
-            &SqliteBase {
-                definition: Arc::clone(&definition),
-                row: None,
-            },
-        )?;
-        if scanned.unfit != Unfit::default() {
-            return Err(RebuildRefusal::Unfit {
-                base: name(),
-                unfit: scanned.unfit,
-            });
-        }
-        if scanned.fit.is_empty() {
-            return Err(RebuildRefusal::NoNotes { base: name() });
-        }
-        let others = if loss == Loss::Damaged {
-            let salvage = survey_damaged(&directory, |row| row.id != id && row.location.path != relative)
+        let survey = if loss == Loss::Damaged {
+            let salvage = survey_damaged(&directory, |_| true)
                 .map_err(RecordIssue::from)
                 .map_err(|issue| issue.about(relative))?;
-            Others::from(salvage)
+            Some(salvage)
         } else {
-            Others::default()
+            None
         };
+        let holders = self.holders(root)?;
+        let own = survey
+            .as_ref()
+            .and_then(|salvage| own_row(salvage, &definition, &holders));
+        let id = definition
+            .id
+            .clone()
+            .or_else(|| own.map(|own| own.base.id.clone()))
+            .unwrap_or_else(|| {
+                BaseId::from(NewBaseId {
+                    base: relative,
+                    at: self.clock.now(),
+                })
+            });
+        let source = if own.is_some_and(whole) {
+            Source::Database
+        } else {
+            Source::Notes(self.fit_notes(root, &definition)?)
+        };
+        let others = survey
+            .as_ref()
+            .map(|salvage| Others::beside(salvage, &id, relative, &holders))
+            .unwrap_or_default();
         Ok(Rebuildable {
             loss,
-            notes: scanned.fit.len(),
+            notes: match &source {
+                Source::Database => None,
+                Source::Notes(scanned) => Some(scanned.fit.len()),
+            },
             writes_notes: definition.notes,
             others,
             definition,
             id,
             directory,
-            scanned,
+            source,
         })
+    }
+
+    /// The notes of a base to be rebuilt from them, every one of which must fit, and at least one there.
+    fn fit_notes(&self, root: VaultRootId, definition: &Arc<BaseDefinition>) -> Result<Scanned, RebuildRefusal> {
+        let base = definition.base.clone();
+        let scanned = self.scan(
+            root,
+            &SqliteBase {
+                definition: Arc::clone(definition),
+                row: None,
+            },
+        )?;
+        if scanned.unfit != Unfit::default() {
+            return Err(RebuildRefusal::Unfit {
+                base,
+                unfit: scanned.unfit,
+            });
+        }
+        if scanned.fit.is_empty() {
+            return Err(RebuildRefusal::NoNotes { base });
+        }
+        Ok(scanned)
     }
 
     /// Rebuilds the base at `relative`. The caller holds the vault's write lock.
@@ -281,7 +327,7 @@ impl VaultRecords {
             definition,
             id,
             directory,
-            scanned,
+            source,
             mut others,
             ..
         } = self.rebuildable(root, relative)?;
@@ -290,33 +336,45 @@ impl VaultRecords {
         })?;
         let base = SqliteBase { definition, row: None };
         let location = BaseLocation::from(&*base.definition);
-        let adding = Adding {
-            id: &id,
-            location: &location,
-            base: &base,
-            scanned: &scanned,
-        };
         let failed = |error: RecordsError| RecordIssue::from(error).about(relative);
+        let holders = self.holders(root)?;
+        // Room is made first for the named base, so that whatever is registered at its path is kept elsewhere.
+        let put = |database: &mut VaultDatabase| -> Result<(), RecordIssue> {
+            make_room(database, &location.path, &id, &holders)?;
+            match &source {
+                Source::Database => Ok(database.relocate(&id, &location)?),
+                Source::Notes(scanned) => self.add(
+                    database,
+                    &Adding {
+                        id: &id,
+                        location: &location,
+                        base: &base,
+                        scanned,
+                    },
+                ),
+            }
+        };
+        let carried = matches!(source, Source::Database);
         let mut kept = Vec::new();
+        let mut held = Vec::new();
         if loss == Loss::Absent {
-            let holders = self.holders(root)?;
             self.database(root, relative)?
                 .with(super::access(), |database| {
                     let Some((database, _)) = database else {
                         return Err(RecordsError::Missing.into());
                     };
-                    make_room(database, &location.path, &id, &holders)?;
-                    self.add(database, &adding)
+                    put(database)
                 })
                 .map_err(|issue| issue.about(relative))?;
         } else {
             let mut rebuild = Rebuild::begin(&directory).map_err(failed)?;
-            self.add(rebuild.database(), &adding)?;
             if loss == Loss::Damaged {
-                let salvage = rebuild
-                    .carry(|row| row.id != id && row.location.path != relative)
-                    .map_err(failed)?;
-                others = Others::from(salvage);
+                let salvage = rebuild.carry(|row| carried || row.id != id).map_err(failed)?;
+                others = Others::beside(&salvage, &id, relative, &holders);
+            }
+            put(rebuild.database())?;
+            if carried {
+                held = rebuild.database().record_paths(&id).map_err(failed)?;
             }
             kept = rebuild.install(&HostFiles, &id, self.clock.now()).map_err(failed)?;
         }
@@ -325,17 +383,17 @@ impl VaultRecords {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(held_root, held_base, _)| *held_root != root || *held_base != base.base);
-        tracing::info!("a base's lost records were rebuilt from its notes");
+        tracing::info!("a base's lost records were rebuilt");
         // A sidecar that lost the id is put right. The records are in place already, so a failure is one to report,
         // and the next write to the base tries again.
         let unstamped = self.stamp(root, relative, &id).err().map(|issue| issue.code());
-        let records = scanned
-            .fit
-            .iter()
-            .filter_map(|note| vault.path(&note.record.path))
-            .collect();
+        if let Source::Notes(scanned) = &source {
+            held = scanned.fit.iter().map(|note| note.record.path.clone()).collect();
+        }
+        let records = held.iter().filter_map(|path| vault.path(path)).collect();
         Ok(Rebuilt {
             loss,
+            carried,
             kept,
             others,
             records,
@@ -344,7 +402,7 @@ impl VaultRecords {
     }
 
     /// Adds a base to a database, filled from its notes and verified, as its primary store.
-    fn add(&self, database: &mut contextos_records::VaultDatabase, adding: &Adding<'_>) -> Result<(), RecordIssue> {
+    fn add(&self, database: &mut VaultDatabase, adding: &Adding<'_>) -> Result<(), RecordIssue> {
         let Adding {
             id,
             location,
@@ -379,22 +437,62 @@ impl VaultRecords {
     }
 }
 
-impl From<Salvage> for Others {
-    fn from(salvage: Salvage) -> Self {
+/// The row of a damaged database that is the named base's own: the one with the id its sidecar holds, or, when it
+/// holds none, the one at its path that no other base holds.
+pub(super) fn own_row<'a>(
+    salvage: &'a Salvage,
+    definition: &BaseDefinition,
+    holders: &Holders,
+) -> Option<&'a SalvagedBase> {
+    let Salvage::Bases(bases) = salvage else {
+        return None;
+    };
+    let at_its_path = |row: &RegisteredBase| {
+        row.location.path == definition.base
+            && holders
+                .get(row.id.as_ref())
+                .is_none_or(|holder| holder.path == definition.base)
+    };
+    bases.iter().find(|salvaged| match &definition.id {
+        Some(id) => salvaged.base.id == *id,
+        None => at_its_path(&salvaged.base),
+    })
+}
+
+/// Whether a base's records can all be carried across and are the database's own, not a copy of notes.
+pub(super) fn whole(salvaged: &SalvagedBase) -> bool {
+    salvaged.carried && salvaged.base.role == BaseRole::Primary
+}
+
+impl Others {
+    /// What `salvage` holds besides the base `named`, each by the path it will be registered at: one at the named
+    /// base's path, `relative`, leaves it.
+    fn beside(salvage: &Salvage, named: &BaseId, relative: &str, holders: &Holders) -> Self {
         let Salvage::Bases(bases) = salvage else {
             return Self {
                 register_unreadable: true,
                 ..Self::default()
             };
         };
-        let (carried, left): (Vec<_>, Vec<_>) = bases.into_iter().partition(|salvaged| salvaged.carried);
-        let paths = |bases: Vec<contextos_records::SalvagedBase>| {
-            bases.into_iter().map(|salvaged| salvaged.base.location.path).collect()
-        };
-        Self {
-            carried: paths(carried),
-            left: paths(left),
-            register_unreadable: false,
+        let mut others = Self::default();
+        for salvaged in bases.iter().filter(|salvaged| salvaged.base.id != *named) {
+            let row = &salvaged.base;
+            let path = if row.location.path != relative {
+                row.location.path.clone()
+            } else if holders
+                .get(row.id.as_ref())
+                .is_some_and(|holder| holder.path != relative)
+            {
+                vacated(relative, row, holders).path
+            } else {
+                format!("the records under base_id {}, which no base holds", row.id.as_ref())
+            };
+            if salvaged.carried {
+                others.carried.push(path);
+            } else {
+                others.left.push(path);
+            }
         }
+        others
     }
 }

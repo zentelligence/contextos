@@ -64,8 +64,8 @@ pub(super) struct Judge<'a> {
     pub(super) register: &'a Register,
     /// Every base there is, by the path of its `.base` file.
     pub(super) bases: BTreeMap<&'a str, &'a Stated>,
-    /// The paths of every record of a row, or `None` when they cannot be read.
-    pub(super) record_paths: &'a dyn Fn(&BaseId) -> Option<Vec<String>>,
+    /// The paths of every record of a row, or why they cannot be read.
+    pub(super) record_paths: &'a dyn Fn(&BaseId) -> Result<Vec<String>, RecordIssue>,
     /// What a row holds, asked only where a refusal turns on it.
     pub(super) holdings: &'a dyn Fn(&BaseId) -> Holdings,
     /// The ids held by a sidecar that has no `.base` file beside it.
@@ -132,7 +132,7 @@ impl Judge<'_> {
             .iter()
             .filter(|row| {
                 row.role == BaseRole::Primary
-                    && Folder::from(&row.location) == *folder
+                    && row.location.folder == folder.path
                     && !exists_exactly(self.vault.root.path(), &row.location.path)
                     && self.holders(&row.id).next().is_none()
                     && !self.stranded.contains(&row.id)
@@ -171,10 +171,11 @@ impl Judge<'_> {
         let two_answers = by_id.is_some_and(|row| row.location.path != base) && primary_here.is_some_and(holds_records);
         let refused = |issue: RecordIssue| Declaration::Unusable(Arc::new(issue));
         let owned = || base.to_owned();
+        // A row at this path that a renamed base holds is not this base's, so it answers nothing for it.
         let left = stated
             .folder
             .as_ref()
-            .filter(|_| id.is_none() && self.row_at(base).is_none())
+            .filter(|_| id.is_none() && by_path.is_none())
             .map(|folder| self.left_in(folder))
             .unwrap_or_default();
         declared.declaration = match &stated.storage {
@@ -274,15 +275,21 @@ impl Judge<'_> {
         if let Some(row) = &declared.row
             && row.role == BaseRole::Primary
             && Folder::from(&row.location) != definition.folder
-            && (self.record_paths)(&row.id).is_some_and(|paths| paths.iter().any(|path| !definition.folder.holds(path)))
         {
             let folder = Folder::from(&row.location);
-            let issue = RecordIssue::FolderChanged {
-                base: base.to_owned(),
-                folder: folder.path.clone(),
+            // Another folder is accepted only when it is seen to hold every record, never on a failure to look.
+            let issue = match (self.record_paths)(&row.id) {
+                Ok(paths) if paths.iter().all(|path| definition.folder.holds(path)) => None,
+                Ok(_) => Some(RecordIssue::FolderChanged {
+                    base: base.to_owned(),
+                    folder: folder.path.clone(),
+                }),
+                Err(issue) => Some(issue.about(base)),
             };
-            declared.folder = Some(folder);
-            return refused(issue);
+            if let Some(issue) = issue {
+                declared.folder = Some(folder);
+                return refused(issue);
+            }
         }
         Declaration::Sqlite(Arc::new(SqliteBase {
             definition: Arc::clone(definition),
