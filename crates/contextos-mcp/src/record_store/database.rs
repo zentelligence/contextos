@@ -159,3 +159,7 @@ impl Database {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "database_test.rs"]
+mod tests;

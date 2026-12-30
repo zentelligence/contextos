@@ -277,3 +277,7 @@ fn row_of<'a>(register: &'a Register, id: &str) -> Option<&'a RegisteredBase> {
 fn has_extension(path: &str, wanted: &str) -> bool {
     Path::new(path).extension().is_some_and(|extension| extension == wanted)
 }
+
+#[cfg(test)]
+#[path = "base_files_test.rs"]
+mod tests;

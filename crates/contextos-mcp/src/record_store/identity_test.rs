@@ -1,11 +1,20 @@
 //! A row whose contents cannot be told is taken to hold records, so nothing is removed on the strength of a failure.
 
-use contextos_core::{DeleteMode, DeleteMutation, Origin, RecordStore, RecordStoreError};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use contextos_core::{
+    DeleteMode, DeleteMutation, DeleteOutcome, Origin, PipelineResult, RecordStore, RecordStoreError, RestoreMutation,
+    WriteMutation, WriteOutcome, WritesVault,
+};
+use contextos_fs::FsError;
 use contextos_records::{BaseId, NewBaseId};
 use rusqlite::Connection;
 use time::macros::datetime;
 
-use super::super::folder::tests::{ONE, Vault};
+use super::super::folder::tests::{ONE, SIDECAR, Vault};
+use crate::record_store::{VaultDirectories, VaultRecords, VaultRecordsConfig};
+use crate::server::RoutedMutationService;
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -60,5 +69,64 @@ fn a_row_that_is_not_there_to_be_asked_about_is_taken_to_hold_records() -> Resul
     assert!(vault.server.records.holds_records(root, &unregistered));
     std::fs::remove_file(vault.database_file())?;
     assert!(vault.server.records.holds_records(root, &unregistered));
+    Ok(())
+}
+
+/// Saves the sidecar from outside just before each write reaches the pipeline, so that the change falls between the
+/// server's read of the sidecar and its write, without depending on timing.
+struct SavedMeanwhile {
+    inner: Arc<RoutedMutationService>,
+    sidecar: PathBuf,
+    saved: String,
+}
+
+impl WritesVault for SavedMeanwhile {
+    type Error = FsError;
+
+    fn persist(&self, request: &WriteMutation) -> Result<PipelineResult<WriteOutcome>, FsError> {
+        std::fs::write(&self.sidecar, &self.saved).map_err(|source| FsError::PersistTemporary {
+            path: self.sidecar.clone(),
+            source,
+        })?;
+        self.inner.persist(request)
+    }
+
+    fn restore(&self, request: &RestoreMutation) -> Result<PipelineResult<WriteOutcome>, FsError> {
+        self.inner.restore(request)
+    }
+
+    fn delete(&self, request: &DeleteMutation) -> Result<PipelineResult<DeleteOutcome>, FsError> {
+        self.inner.delete(request)
+    }
+}
+
+#[test]
+fn an_id_is_not_stamped_over_a_sidecar_saved_since_it_was_read() -> Result<(), BoxError> {
+    let vault = Vault::holding(&[])?;
+    let store = &vault.server.records;
+    let records = VaultRecords::from(VaultRecordsConfig {
+        roots: store.roots.clone(),
+        files: store.files.clone(),
+        directories: vec![VaultDirectories::default()],
+        clock: store.clock.clone(),
+    });
+    let sidecar = vault.directory.path().join("memory/reading.md");
+    let saved = format!("{SIDECAR}Saved meanwhile.\n");
+    let writer = Arc::new(SavedMeanwhile {
+        inner: Arc::clone(&vault.server.mutations),
+        sidecar: sidecar.clone(),
+        saved: saved.clone(),
+    });
+    records.write_through(&writer);
+    let id = BaseId::from(NewBaseId {
+        base: "memory/reading.base",
+        at: datetime!(2026-12-30 10:00 +11),
+    });
+    let root = vault.path("memory/reading.base")?.root_id();
+
+    let refused = records.stamp(root, "memory/reading.base", &id);
+
+    assert_eq!(refused.err().map(|issue| issue.code()), Some("records/stamp-failed"));
+    assert_eq!(std::fs::read_to_string(sidecar)?, saved);
     Ok(())
 }

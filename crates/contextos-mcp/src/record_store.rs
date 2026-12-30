@@ -43,9 +43,9 @@ use contextos_core::{
     Clock, DeleteMode, DeleteMutation, DeleteOutcome, FolderContents, FolderQuery, FolderRecords, LeftOut,
     MoveMutation, MoveOutcome, NoteCustody, Origin, RecordEntry, RecordListing, RecordScope, RecordStanding,
     RecordStore, RecordStoreError, RecordText, UnreadableRecords, VaultPath, VaultRootId, VaultSet, WriteMutation,
-    WriteOutcome,
+    WriteOutcome, WritesVault,
 };
-use contextos_fs::Filesystem;
+use contextos_fs::{Filesystem, FsError};
 use contextos_records::{Access, Record, RecordsError, StoredRecord};
 
 use self::catalogue::{Catalogue, Concern, Sources};
@@ -59,7 +59,7 @@ use self::note::{CheckedRecord, RecordFields, RenderedNote, SubmittedNote};
 use self::ownership::{Register, Unusable};
 pub(crate) use self::recovery::{Others, RebuildRefusal, Rebuilt};
 pub(crate) use self::router::NoteRouter;
-use crate::server::{RoutedMutationService, VaultClock};
+use crate::server::VaultClock;
 
 /// What the record store is built from.
 pub(crate) struct VaultRecordsConfig {
@@ -97,7 +97,7 @@ pub(crate) struct VaultRecords {
     /// The notes last found unfit for the copy of each base, so that each is reported once unless a change names it.
     reported: Mutex<Reported>,
     /// The write pipeline, which the sidecar stamp goes through. Weak, since the pipeline reads through this store.
-    writer: OnceLock<Weak<RoutedMutationService>>,
+    writer: OnceLock<Weak<dyn WritesVault<Error = FsError>>>,
 }
 
 /// By vault and base, the path and reason of each note that could not be copied.
@@ -137,9 +137,13 @@ impl From<VaultRecordsConfig> for VaultRecords {
 
 impl VaultRecords {
     /// Gives the store the write pipeline, once it has been composed over the store.
-    pub(crate) fn write_through(&self, writer: &Arc<RoutedMutationService>) {
+    pub(crate) fn write_through<W>(&self, writer: &Arc<W>)
+    where
+        W: WritesVault<Error = FsError> + 'static,
+    {
         // Set once, as the server is composed.
-        let _ = self.writer.set(Arc::downgrade(writer));
+        let writer: Weak<W> = Arc::downgrade(writer);
+        let _ = self.writer.set(writer);
     }
 
     /// Refuses a base whose declaration cannot be served, whatever paths it holds.

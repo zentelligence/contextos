@@ -274,7 +274,7 @@ impl VaultRecords {
         }
         document.merge_frontmatter(Map::from_iter([(BASE_ID.to_owned(), id)]));
         let result = writer
-            .write_file(&WriteMutation {
+            .persist(&WriteMutation {
                 path,
                 content: String::try_from(&document)?.into(),
                 expected_hash: Some(source.content_hash),

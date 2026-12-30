@@ -425,3 +425,21 @@ async fn a_promoted_record_keeps_its_times_and_its_note_is_rewritten_only_when_i
     assert_eq!(vault.file(TWO)?, notes()[1].1);
     Ok(())
 }
+
+/// The notes of a folder two bases name belong to neither, so no write to one of them may take them.
+#[tokio::test]
+async fn neither_of_two_bases_over_one_folder_takes_its_notes() -> Result<(), BoxError> {
+    let vault = books(SQLITE, 7)?;
+    vault.put("memory/other.base", &vault.file("memory/reading.base")?)?;
+    vault.put(
+        "memory/other.md",
+        &sidecar(0, SQLITE).replace("reading.base|reading", "other.base|other"),
+    )?;
+    let server = server(&vault)?;
+
+    let code = refused(&server, "base_record_create", book("next")).await?;
+
+    assert_eq!(code, "records/folder-shared");
+    assert_eq!(vault.register()?, []);
+    assert_files_untouched(&vault)
+}

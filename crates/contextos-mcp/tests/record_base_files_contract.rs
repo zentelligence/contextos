@@ -5,6 +5,7 @@ mod support;
 
 use contextos_mcp::ContextOsServer;
 use serde_json::{Value, json};
+use support::record_marked::Fault;
 use support::record_notes::server;
 use support::record_vault::{BoxError, READING_BASE, RecordVault, book, call, ok, refused, sidecar};
 
@@ -252,5 +253,141 @@ async fn the_files_of_a_base_of_notes_are_moved_and_deleted_as_any_files() -> Re
     let result = call(&server, "fs_delete_file", deleting("memory/books.base")).await?;
     assert_eq!(result.is_error, Some(false), "{result:?}");
     assert!(vault.path(FIRST).is_file());
+    Ok(())
+}
+
+/// Both ways of carrying a base across vaults: its own file, and a folder holding it with its records.
+#[tokio::test]
+async fn a_base_of_records_is_not_moved_to_another_vault() -> Result<(), BoxError> {
+    let (vault, _) = one_shelved_book().await?;
+    let other = RecordVault::empty()?;
+    let mut config = vault.configured()?;
+    let mut second = RecordVault::config(other.vault.path(), other.state.path(), other.sqlite.path())?;
+    config.vaults.append(&mut second.vaults);
+    let server = ContextOsServer::try_from(config)?;
+    let elsewhere = other.path("library");
+
+    let between = |source: &str, destination: std::path::PathBuf| {
+        moving(&vault.path(source).to_string_lossy(), &destination.to_string_lossy())
+    };
+    let file = between("library/reading.base", other.path("reading.base"));
+    let base = refused(&server, "fs_move_file", file).await?;
+    let folder = refused(&server, "fs_move_file", between("library", elsewhere.clone())).await?;
+
+    assert_eq!(base, "records/base-move-unsupported");
+    assert_eq!(folder, "records/base-move-unsupported");
+    assert!(vault.path("library/reading.base").is_file());
+    assert!(vault.path("library/reading.md").is_file());
+    assert!(!elsewhere.exists());
+    Ok(())
+}
+
+/// Where the records of a base that cannot be served are is not told, so its own folder stays with them wherever they
+/// lie.
+#[tokio::test]
+async fn a_folder_holding_an_unusable_base_that_has_records_is_not_moved() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    for extension in ["base", "md"] {
+        vault.rename(
+            &format!("memory/reading.{extension}"),
+            &format!("bases/reading.{extension}"),
+        )?;
+    }
+    std::fs::remove_file(vault.path("templates/reading.md"))?;
+
+    let code = refused(&server, "fs_move_file", moving("bases", "archive")).await?;
+
+    assert_eq!(code, "records/base-move-unsupported");
+    assert!(vault.path("bases/reading.base").is_file());
+    assert!(!vault.path("archive").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_base_whose_database_cannot_be_used_is_not_deleted() -> Result<(), BoxError> {
+    for fault in [Fault::Damaged, Fault::Locked] {
+        let (vault, server) = one_book().await?;
+        let holder = fault.put(&vault.database())?;
+
+        let code = refused(&server, "fs_delete_file", deleting("memory/reading.base")).await?;
+
+        assert_eq!(code, fault.code(), "{fault:?}");
+        assert!(vault.path("memory/reading.base").is_file(), "{fault:?}");
+        drop(holder);
+    }
+    Ok(())
+}
+
+/// An id the database has no row for may be that of records in an older or newer copy of it.
+#[tokio::test]
+async fn a_base_the_database_does_not_have_is_not_deleted() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    let id = vault.base_id("memory/reading.md")?;
+    let held = vault.file("memory/reading.md")?;
+    vault.put(
+        "memory/reading.md",
+        &held.replace(&id, "0123456789abcdef0123456789abcdef"),
+    )?;
+
+    let code = refused(&server, "fs_delete_file", deleting("memory/reading.base")).await?;
+
+    assert_eq!(code, "records/base-missing");
+    assert!(vault.path("memory/reading.base").is_file());
+    Ok(())
+}
+
+/// Copies the reading base and its sidecar, which leaves both naming the original's records folder and id.
+fn copy_the_base(vault: &RecordVault) -> Result<(), BoxError> {
+    vault.put("memory/copy.base", &vault.file("memory/reading.base")?)?;
+    vault.put("memory/copy.md", &vault.file("memory/reading.md")?)
+}
+
+/// The path the one row of the register records.
+fn registered_at(vault: &RecordVault) -> Result<Vec<String>, BoxError> {
+    Ok(vault.register()?.into_iter().map(|row| row.path).collect())
+}
+
+#[tokio::test]
+async fn moving_a_copy_of_a_base_leaves_the_originals_row_where_it_is() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    copy_the_base(&vault)?;
+
+    ok(&server, "fs_move_file", moving("memory/copy.base", "memory/moved.base")).await?;
+
+    assert_eq!(registered_at(&vault)?, ["memory/reading.base"]);
+    ok(&server, "base_record_create", book("next")).await?;
+    Ok(())
+}
+
+/// A sidecar that cannot be read may hold the id still, so its base is not taken to have given the row up.
+#[tokio::test]
+async fn an_original_whose_sidecar_cannot_be_read_keeps_its_row_when_a_copy_is_moved() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    copy_the_base(&vault)?;
+    vault.put("memory/reading.md", "---\nprimary: sqlite\nbase_id: [\n---\n")?;
+
+    // The move is made, warning that the unreadable sidecar could not be read.
+    let request = moving("memory/copy.base", "memory/moved.base");
+    let moved = call(&server, "fs_move_file", request).await?;
+
+    assert_eq!(moved.is_error, Some(false), "{moved:?}");
+    assert_eq!(registered_at(&vault)?, ["memory/reading.base"]);
+    Ok(())
+}
+
+/// A file renamed to be a base beside a sidecar that is waiting for one is followed in the register like any base. No
+/// database could be asked before the move, so it is put back afterwards.
+#[tokio::test]
+async fn a_file_made_a_base_by_a_move_is_put_back_when_the_register_cannot_follow() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    vault.rename("memory/reading.base", "memory/books.txt")?;
+    vault.rename("memory/reading.md", "memory/books.md")?;
+    Fault::Damaged.put(&vault.database())?;
+
+    let code = refused(&server, "fs_move_file", moving("memory/books.txt", "memory/books.base")).await?;
+
+    assert_eq!(code, "records/database-damaged");
+    assert!(vault.path("memory/books.txt").is_file());
+    assert!(!vault.path("memory/books.base").exists());
     Ok(())
 }

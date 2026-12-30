@@ -292,3 +292,35 @@ async fn a_base_the_sound_database_lacks_is_added_from_its_notes_and_nothing_els
     );
     Ok(())
 }
+
+/// The row belongs to a base that is still there, whose sidecar has lost its id, so it is not left behind by one that
+/// has gone and a view of notes over the folder is not refused for it.
+#[tokio::test]
+async fn a_view_of_notes_is_not_refused_for_a_row_whose_base_is_still_there() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    ok(&vault.server()?, "base_record_create", book("next")).await?;
+    vault.put("memory/reading.md", &sidecar(0, SQLITE))?;
+    vault.put("memory/view.base", &vault.file(READING)?)?;
+    let server = vault.server()?;
+
+    ok(&server, "base_query", json!({"path": "memory/view.base"})).await?;
+    Ok(())
+}
+
+/// Taking `primary` out of a copy's sidecar does not make its id any less another base's.
+#[tokio::test]
+async fn a_copy_of_a_base_declared_as_notes_is_refused() -> Result<(), BoxError> {
+    let vault = RecordVault::sqlite()?;
+    ok(&vault.server()?, "base_record_create", book("next")).await?;
+    let held = vault.file("memory/reading.md")?.replace(SQLITE, "");
+    vault.put("memory/copy.md", &held)?;
+    vault.put("memory/copy.base", &vault.file(READING)?)?;
+    let server = vault.server()?;
+    let mut request = book("next");
+    request["path"] = json!("memory/copy.base");
+
+    let code = refused(&server, "base_record_create", request).await?;
+
+    assert_eq!(code, "records/base-copied");
+    Ok(())
+}

@@ -459,3 +459,7 @@ fn failed(path: &str, reason: &str) -> String {
 fn not_ours(path: &str) -> String {
     format!("the file at {path} was not generated from a record, so it was left as it is")
 }
+
+#[cfg(test)]
+#[path = "notes_test.rs"]
+mod tests;

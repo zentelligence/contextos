@@ -70,7 +70,7 @@ impl Vault {
         contextos_records::database_file(&self.state.path().join("sqlite"))
     }
 
-    fn write(&self, relative: &str) -> Result<(), BoxError> {
+    pub(in crate::record_store) fn write(&self, relative: &str) -> Result<(), BoxError> {
         let stem = relative.rsplit('/').next().unwrap_or(relative).trim_end_matches(".md");
         let note =
             format!("---\npages: 12\nid: {stem}\nstate: next\nauthors:\n- '[[{stem}]]'\n---\nBody of {stem} #tag.\n");

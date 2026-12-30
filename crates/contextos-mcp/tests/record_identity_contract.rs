@@ -520,3 +520,77 @@ async fn filters_may_change_to_any_folder_that_holds_every_record() -> Result<()
     assert_eq!(created["path"], json!("library/book-002.md"));
     Ok(())
 }
+
+/// Each base takes a path the register still records for the other, so neither row can simply follow its own.
+#[tokio::test]
+async fn two_bases_that_swapped_names_are_each_still_written() -> Result<(), BoxError> {
+    let (vault, first) = one_book().await?;
+    vault.put("memory/games.base", "filters: file.inFolder(\"memory/games\")\n")?;
+    vault.put(
+        "memory/games.md",
+        &sidecar(0, SQLITE).replace("reading.base|reading", "games.base|games"),
+    )?;
+    ok(&first, "base_record_create", book_in("memory/games.base")).await?;
+    for file in ["base", "md"] {
+        vault.rename(&format!("memory/reading.{file}"), &format!("memory/held.{file}"))?;
+        vault.rename(&format!("memory/games.{file}"), &format!("memory/reading.{file}"))?;
+        vault.rename(&format!("memory/held.{file}"), &format!("memory/games.{file}"))?;
+    }
+    let server = server(&vault)?;
+
+    for base in ["memory/games.base", "memory/reading.base"] {
+        let created = ok(&server, "base_record_create", book_in(base)).await?;
+        assert_eq!(created["key"], json!("BOOK-002"), "{base}");
+    }
+
+    let paths: Vec<String> = vault.register()?.into_iter().map(|row| row.path).collect();
+    assert_eq!(paths, ["memory/games.base", "memory/reading.base"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_a_record_of_a_renamed_base_records_its_new_path() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    rename_both(&vault)?;
+
+    ok(&server, "fs_delete_file", json!({"path": FIRST})).await?;
+
+    let paths: Vec<String> = vault.register()?.into_iter().map(|row| row.path).collect();
+    assert_eq!(paths, ["memory/books.base"]);
+    Ok(())
+}
+
+/// A sidecar too broken to give up its id still says that a database held its records, so none is made in its place.
+#[tokio::test]
+async fn a_sidecar_that_cannot_be_read_still_tells_of_a_lost_database() -> Result<(), BoxError> {
+    let (vault, _) = one_book().await?;
+    std::fs::remove_file(vault.database())?;
+    vault.put("memory/reading.md", "---\nprimary: sqlite\nbase_id: [\n---\n")?;
+    vault.put("memory/games.base", "filters: file.inFolder(\"memory/games\")\n")?;
+    vault.put(
+        "memory/games.md",
+        &sidecar(0, SQLITE).replace("reading.base|reading", "games.base|games"),
+    )?;
+    let server = server(&vault)?;
+
+    let code = refused(&server, "base_record_create", book_in("memory/games.base")).await?;
+
+    assert_eq!(code, "records/database-missing");
+    assert!(!vault.database().exists());
+    Ok(())
+}
+
+/// With the original's files gone, its copy is the renamed base, even to a question that concerns the copy alone.
+#[tokio::test]
+async fn a_copy_is_served_once_the_original_has_gone() -> Result<(), BoxError> {
+    let (vault, server) = one_book().await?;
+    copy_both(&vault, "memory/reading", "memory/books")?;
+    assert_copied(&server, "memory/books.base").await?;
+
+    std::fs::remove_file(vault.path("memory/reading.base"))?;
+    std::fs::remove_file(vault.path("memory/reading.md"))?;
+
+    let created = ok(&server, "base_record_create", book_in("memory/books.base")).await?;
+    assert_eq!(created["key"], json!("BOOK-002"));
+    Ok(())
+}

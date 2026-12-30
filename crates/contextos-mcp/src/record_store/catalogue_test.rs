@@ -6,6 +6,7 @@ use contextos_core::{DeleteMode, DeleteMutation, Origin, RecordStore};
 use rusqlite::Connection;
 
 use super::super::folder::tests::{ONE, SIDECAR, Vault};
+use crate::record_store::catalogue::Concern;
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -69,5 +70,26 @@ fn a_refusal_made_while_the_database_was_locked_for_a_moment_does_not_outlast_th
         .execute_batch("COMMIT")?;
 
     assert_eq!(refusal(&vault)?, None);
+    Ok(())
+}
+
+/// A base renamed by hand is looked for as soon as its registered file is seen to have gone, even by a question that
+/// concerns neither name.
+#[test]
+fn a_registered_base_that_has_gone_is_searched_for_by_any_question() -> Result<(), BoxError> {
+    let vault = Vault::holding(&[ONE])?;
+    let root = vault.path(FOLDER)?.root_id();
+    let elsewhere = Concern::Path("notes/other.md");
+    drop(vault.server.records.judged(root, elsewhere)?);
+    for extension in ["base", "md"] {
+        std::fs::rename(
+            vault.directory.path().join(format!("memory/reading.{extension}")),
+            vault.directory.path().join(format!("memory/books.{extension}")),
+        )?;
+    }
+
+    let (_, catalogue) = vault.server.records.judged(root, elsewhere)?;
+
+    assert!(catalogue.declared("memory/books.base").is_some());
     Ok(())
 }

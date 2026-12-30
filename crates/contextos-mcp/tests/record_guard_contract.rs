@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use support::record_lost::noted;
 use support::record_marked::{Fault, SIDECAR, strip};
 use support::record_notes::server;
-use support::record_vault::{BoxError, RecordVault, book, call, ok};
+use support::record_vault::{BoxError, RecordVault, SQLITE, book, call, ok, sidecar};
 
 /// The code and remediation of a call that must be refused.
 async fn refusal(server: &ContextOsServer, name: &'static str, arguments: Value) -> Result<(String, String), BoxError> {
@@ -170,5 +170,122 @@ async fn restoring_an_earlier_sidecar_over_a_lost_database_is_refused() -> Resul
 
     assert_eq!(code, "records/base-id-changed");
     assert_eq!(vault.file(SIDECAR)?, held);
+    Ok(())
+}
+
+const OTHER_SIDECAR: &str = "memory/games.md";
+const UNKNOWN_ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// Beside the reading base, which holds records, a second base of records that is registered and holds none.
+async fn with_an_empty_base() -> Result<(RecordVault, ContextOsServer), BoxError> {
+    let vault = noted().await?;
+    vault.put("memory/games.base", "filters: file.inFolder(\"memory/games\")\n")?;
+    vault.put(
+        OTHER_SIDECAR,
+        &sidecar(0, SQLITE).replace("reading.base|reading", "games.base|games"),
+    )?;
+    let server = server(&vault)?;
+    let mut game = book("next");
+    game["path"] = json!("memory/games.base");
+    let created = ok(&server, "base_record_create", game).await?;
+    ok(&server, "fs_delete_file", json!({"path": created["path"]})).await?;
+    Ok((vault, server))
+}
+
+/// Has the sidecar at `path` hold `to` where it held `from`, as anything outside the server would.
+fn rename_id(vault: &RecordVault, path: &str, from: &str, to: &str) -> Result<(), BoxError> {
+    let held = vault.file(path)?;
+    assert!(held.contains(from), "{held}");
+    vault.put(path, &held.replace(from, to))
+}
+
+async fn id_refusal(server: &ContextOsServer, path: &str, id: Value) -> Result<String, BoxError> {
+    let request = json!({"path": path, "patch": {"base_id": id}});
+    Ok(refusal(server, "frontmatter_update", request).await?.0)
+}
+
+/// The row still says the database holds the records, whatever the sidecar has since stopped saying.
+#[tokio::test]
+async fn the_id_is_kept_by_a_sidecar_that_no_longer_says_its_records_are_in_the_database() -> Result<(), BoxError> {
+    let vault = noted().await?;
+    let id = vault.base_id(SIDECAR)?;
+    strip(&vault, SIDECAR, "primary")?;
+    let server = server(&vault)?;
+
+    let code = id_refusal(&server, SIDECAR, Value::Null).await?;
+
+    assert_eq!(code, "records/base-id-changed");
+    assert_eq!(vault.base_id(SIDECAR)?, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_id_is_kept_by_a_sidecar_left_without_its_base_file() -> Result<(), BoxError> {
+    let vault = noted().await?;
+    let id = vault.base_id(SIDECAR)?;
+    std::fs::remove_file(vault.path("memory/reading.base"))?;
+    let server = server(&vault)?;
+
+    let code = id_refusal(&server, SIDECAR, Value::Null).await?;
+
+    assert_eq!(code, "records/base-id-changed");
+    assert_eq!(vault.base_id(SIDECAR)?, id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_naming_no_base_is_given_only_the_id_recorded_at_its_own_path() -> Result<(), BoxError> {
+    let (vault, server) = with_an_empty_base().await?;
+    let own = vault.base_id(SIDECAR)?;
+    let anothers = vault.base_id(OTHER_SIDECAR)?;
+    rename_id(&vault, SIDECAR, &own, UNKNOWN_ID)?;
+
+    let code = id_refusal(&server, SIDECAR, json!(anothers)).await?;
+
+    assert_eq!(code, "records/base-id-changed");
+    assert_eq!(vault.base_id(SIDECAR)?, UNKNOWN_ID);
+    ok(
+        &server,
+        "frontmatter_update",
+        json!({"path": SIDECAR, "patch": {"base_id": own}}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// A base renamed onto a path where an empty row is recorded keeps its own id: taking that row's would leave its
+/// records behind.
+#[tokio::test]
+async fn a_renamed_base_does_not_trade_its_id_for_that_of_an_empty_row_at_its_new_path() -> Result<(), BoxError> {
+    let (vault, server) = with_an_empty_base().await?;
+    let own = vault.base_id(SIDECAR)?;
+    let empty = vault.base_id(OTHER_SIDECAR)?;
+    std::fs::remove_file(vault.path("memory/games.base"))?;
+    std::fs::remove_file(vault.path(OTHER_SIDECAR))?;
+    vault.rename("memory/reading.base", "memory/games.base")?;
+    vault.rename(SIDECAR, OTHER_SIDECAR)?;
+
+    let code = id_refusal(&server, OTHER_SIDECAR, json!(empty)).await?;
+
+    assert_eq!(code, "records/base-id-changed");
+    assert_eq!(vault.base_id(OTHER_SIDECAR)?, own);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sidecar_holding_the_id_of_a_base_still_in_place_can_be_given_its_own_back() -> Result<(), BoxError> {
+    let (vault, server) = with_an_empty_base().await?;
+    let readings = vault.base_id(SIDECAR)?;
+    let own = vault.base_id(OTHER_SIDECAR)?;
+    rename_id(&vault, OTHER_SIDECAR, &own, &readings)?;
+
+    ok(
+        &server,
+        "frontmatter_update",
+        json!({"path": OTHER_SIDECAR, "patch": {"base_id": own}}),
+    )
+    .await?;
+
+    assert_eq!(vault.base_id(OTHER_SIDECAR)?, own);
     Ok(())
 }

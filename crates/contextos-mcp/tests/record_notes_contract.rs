@@ -4,8 +4,9 @@
 mod support;
 
 use serde_json::{Value, json};
+use support::record_copy::{base_id, columns, database, stored};
 use support::record_notes::{FIRST, NOTES, SECOND, WITHOUT_NOTES, paged, read, redeclare, server, warned};
-use support::record_vault::{BoxError, READING_BASE, RecordVault, book, note, ok, refused};
+use support::record_vault::{BoxError, READING_BASE, RecordVault, book, note, ok, refused, sidecar};
 
 fn notes_vault() -> Result<RecordVault, BoxError> {
     RecordVault::declared(NOTES)
@@ -433,5 +434,46 @@ async fn a_record_a_narrower_base_has_taken_over_gets_no_note_from_the_wider_one
 
     assert!(vault.path(FIRST).exists());
     assert!(!vault.path(shelved).exists());
+    Ok(())
+}
+
+/// A removal left to do, as a server stopped after its delete would leave it, must not reach the note another base has
+/// since written for a record of its own at that path.
+#[tokio::test]
+async fn a_note_left_to_remove_is_given_up_to_the_base_that_has_taken_its_path() -> Result<(), BoxError> {
+    let vault = notes_vault()?;
+    let server = server(&vault)?;
+    let path = "memory/reading/shelf/dune.md";
+    ok(
+        &server,
+        "fs_write_file",
+        json!({"path": path, "content": note("dune", "a")}),
+    )
+    .await?;
+    let held = stored(&vault, path)?.record.content_hash;
+    database(&vault)?
+        .records_of(&base_id(&vault)?, &columns()?)?
+        .delete(path, &held)?;
+    std::fs::remove_file(vault.path(path))?;
+    vault.put(
+        "memory/shelf.base",
+        &READING_BASE.replace("memory/reading", "memory/reading/shelf"),
+    )?;
+    vault.put(
+        "memory/shelf.md",
+        &sidecar(0, NOTES).replace("reading.base|reading", "shelf.base|shelf"),
+    )?;
+    ok(
+        &server,
+        "fs_write_file",
+        json!({"path": path, "content": note("dune", "b")}),
+    )
+    .await?;
+    let taken = vault.file(path)?;
+
+    // Any write to the first base looks at what it has left to do.
+    ok(&server, "base_record_create", book("next")).await?;
+
+    assert_eq!(vault.file(path)?, taken);
     Ok(())
 }
