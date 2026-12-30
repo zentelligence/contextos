@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::layout::records_table;
+use crate::relative::{Folder, Reach, reading};
 use crate::values::json_value;
 use crate::{ColumnType, RecordColumns, RecordsError};
 
@@ -78,9 +79,13 @@ impl<'a> BaseRecords<'a> {
     ///
     /// Returns [`RecordsError::NotFound`] when there is none.
     pub fn get(&self, path: &str) -> Result<StoredRecord, RecordsError> {
-        self.stored("WHERE _path = ?", params![path])?
-            .pop()
-            .ok_or_else(|| self.not_found(path))
+        self.reading(|folder| {
+            let found = match folder.looked_up(path) {
+                Some(stored) => self.stored(folder, "WHERE _path = ?", params![stored])?.pop(),
+                None => None,
+            };
+            found.ok_or_else(|| self.not_found(path))
+        })
     }
 
     /// Returns every record below the folder `folder`, with those of its subfolders when asked, in path order. All of
@@ -91,32 +96,47 @@ impl<'a> BaseRecords<'a> {
     ///
     /// Returns a storage failure.
     pub fn records_under(&self, folder: &str, includes_subfolders: bool) -> Result<Vec<StoredRecord>, RecordsError> {
-        // The empty folder starts every path, and nothing lies past them all, so the root has no range.
-        let (from, upto) = range_below(folder);
-        let range = "_path >= ?1 AND _path < ?2 AND substr(_path, 1, length(?1)) = ?1 COLLATE BINARY";
-        let direct = "instr(substr(_path, length(?1) + 1), '/') = 0";
-        let order = "ORDER BY _path COLLATE BINARY";
-        // Only the parameters a clause mentions may be bound to it.
-        match (folder.is_empty(), includes_subfolders) {
-            (true, true) => self.stored(order, params![]),
-            (true, false) => self.stored(&format!("WHERE {direct} {order}"), params![from]),
-            (false, true) => self.stored(&format!("WHERE {range} {order}"), params![from, upto]),
-            (false, false) => self.stored(&format!("WHERE {range} AND {direct} {order}"), params![from, upto]),
-        }
+        self.reading(|own| {
+            let below = match own.reach(folder) {
+                Reach::Within(below) => below,
+                // Every record is deeper than a folder above the records folder.
+                Reach::Above if includes_subfolders => "",
+                Reach::Above | Reach::Apart => return Ok(Vec::new()),
+            };
+            // The empty folder starts every path, and nothing lies past them all, so it has no range.
+            let (from, upto) = range_below(below);
+            let range = "_path >= ?1 AND _path < ?2 AND substr(_path, 1, length(?1)) = ?1 COLLATE BINARY";
+            let direct = "instr(substr(_path, length(?1) + 1), '/') = 0";
+            let order = "ORDER BY _path COLLATE BINARY";
+            // Only the parameters a clause mentions may be bound to it.
+            match (below.is_empty(), includes_subfolders) {
+                (true, true) => self.stored(own, order, params![]),
+                (true, false) => self.stored(own, &format!("WHERE {direct} {order}"), params![from]),
+                (false, true) => self.stored(own, &format!("WHERE {range} {order}"), params![from, upto]),
+                (false, false) => self.stored(own, &format!("WHERE {range} AND {direct} {order}"), params![from, upto]),
+            }
+        })
     }
 
     /// Returns the paths of the records in the folders below `folder`, in path order, without reading anything else
     /// of them.
     pub(crate) fn paths_deeper(&self, folder: &str) -> Result<Vec<String>, RecordsError> {
-        let deeper = "instr(substr(_path, length(?1) + 1), '/') > 0";
-        let order = "ORDER BY _path COLLATE BINARY";
-        let select = format!("SELECT _path COLLATE BINARY FROM {}", self.table);
-        let (from, upto) = range_below(folder);
-        if folder.is_empty() {
-            return self.texts(&format!("{select} WHERE {deeper} {order}"), params![from]);
-        }
-        let within = format!("{} AND {deeper} {order}", below_folder(&self.table));
-        self.texts(&within, params![from, upto])
+        self.reading(|own| {
+            let order = "ORDER BY _path COLLATE BINARY";
+            let select = format!("SELECT _path COLLATE BINARY FROM {}", self.table);
+            let below = match own.reach(folder) {
+                Reach::Within(below) => below,
+                Reach::Above => return self.paths(own, &format!("{select} {order}"), params![]),
+                Reach::Apart => return Ok(Vec::new()),
+            };
+            let deeper = "instr(substr(_path, length(?1) + 1), '/') > 0";
+            let (from, upto) = range_below(below);
+            if below.is_empty() {
+                return self.paths(own, &format!("{select} WHERE {deeper} {order}"), params![from]);
+            }
+            let within = format!("{} AND {deeper} {order}", below_folder(&self.table));
+            self.paths(own, &within, params![from, upto])
+        })
     }
 
     /// Returns every record's entry, in path order.
@@ -125,15 +145,17 @@ impl<'a> BaseRecords<'a> {
     ///
     /// Returns a storage failure.
     pub fn entries(&self) -> Result<Vec<RecordEntry>, RecordsError> {
-        let entries = self
-            .connection
-            .prepare_cached(&format!(
-                "SELECT {ENTRY} FROM {} ORDER BY _path COLLATE BINARY",
-                self.table
-            ))?
-            .query_map([], read_entry)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(entries)
+        self.reading(|folder| {
+            let entries = self
+                .connection
+                .prepare_cached(&format!(
+                    "SELECT {ENTRY} FROM {} ORDER BY _path COLLATE BINARY",
+                    self.table
+                ))?
+                .query_map([], |row| read_entry(row, folder))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(entries)
+        })
     }
 
     /// Returns the highest number any record of the base has ever been stored under as `<prefix>-<number>`, compared
@@ -159,28 +181,38 @@ impl<'a> BaseRecords<'a> {
     ///
     /// Returns a storage failure.
     pub fn paths_around(&self, path: &str) -> Result<Vec<String>, RecordsError> {
-        let at = at_path(&self.table);
-        let mut found = Vec::new();
-        // The path itself and each folder above it, where a record would stand in the way.
-        for (end, _) in path.match_indices('/').chain([(path.len(), "")]) {
-            found.extend(self.texts(&at, params![&path[..end]])?);
-        }
-        found.extend(if path.is_empty() {
-            self.texts(&format!("SELECT _path COLLATE BINARY FROM {}", self.table), params![])?
-        } else {
-            let (from, upto) = range_below(path);
-            self.texts(&below_folder(&self.table), params![from, upto])?
-        });
-        Ok(found)
+        self.reading(|folder| {
+            let every = format!("SELECT _path COLLATE BINARY FROM {}", self.table);
+            let below = match folder.reach(path) {
+                Reach::Within("") | Reach::Above => return self.paths(folder, &every, params![]),
+                Reach::Within(below) => below,
+                Reach::Apart => return Ok(Vec::new()),
+            };
+            let at = at_path(&self.table);
+            let mut found = Vec::new();
+            // The path itself and each folder above it, where a record would stand in the way.
+            for (end, _) in below.match_indices('/').chain([(below.len(), "")]) {
+                found.extend(self.paths(folder, &at, params![&below[..end]])?);
+            }
+            let (from, upto) = range_below(below);
+            found.extend(self.paths(folder, &below_folder(&self.table), params![from, upto])?);
+            Ok(found)
+        })
     }
 
-    pub(crate) fn texts(&self, sql: &str, values: impl Params) -> Result<Vec<String>, RecordsError> {
-        let texts = self
+    /// Runs `read` with the base's records folder, as [`reading`] does.
+    pub(crate) fn reading<T>(&self, read: impl FnOnce(&Folder) -> Result<T, RecordsError>) -> Result<T, RecordsError> {
+        reading(self.connection, self.number, read)
+    }
+
+    /// The vault paths of the stored paths `sql` selects.
+    pub(crate) fn paths(&self, folder: &Folder, sql: &str, values: impl Params) -> Result<Vec<String>, RecordsError> {
+        let paths = self
             .connection
             .prepare_cached(sql)?
-            .query_map(values, |row| row.get(0))?
+            .query_map(values, |row| row.get(0).map(|stored| folder.join(stored)))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(texts)
+        Ok(paths)
     }
 
     pub(crate) fn not_found(&self, path: &str) -> RecordsError {
@@ -196,7 +228,7 @@ impl<'a> BaseRecords<'a> {
         format!("SELECT {ENTRY}, * FROM {} {clause}", self.table)
     }
 
-    fn stored(&self, clause: &str, values: impl Params) -> Result<Vec<StoredRecord>, RecordsError> {
+    fn stored(&self, folder: &Folder, clause: &str, values: impl Params) -> Result<Vec<StoredRecord>, RecordsError> {
         let mut statement = self.connection.prepare_cached(&self.selecting(clause))?;
         let mut rows = statement.query(values)?;
         let mut places = None;
@@ -207,7 +239,7 @@ impl<'a> BaseRecords<'a> {
                 // Looked up once a row has come, when the statement is sure to be compiled for the table as it is.
                 None => places.insert(Places::try_from((row.as_ref(), self.columns))?),
             };
-            records.push(places.read(row)?);
+            records.push(places.read(row, folder)?);
         }
         Ok(records)
     }
@@ -239,7 +271,7 @@ impl<'a> TryFrom<(&Statement<'_>, &'a RecordColumns)> for Places<'a> {
 }
 
 impl Places<'_> {
-    fn read(&self, row: &Row<'_>) -> rusqlite::Result<StoredRecord> {
+    fn read(&self, row: &Row<'_>, folder: &Folder) -> rusqlite::Result<StoredRecord> {
         let RecordEntry {
             path,
             content_hash,
@@ -247,7 +279,7 @@ impl Places<'_> {
             created,
             modified,
             revision,
-        } = read_entry(row)?;
+        } = read_entry(row, folder)?;
         let mut frontmatter = Map::new();
         for (name, column_type, index) in &self.fields {
             if let Some(value) = json_value(row, *index, *column_type)? {
@@ -272,14 +304,14 @@ impl Places<'_> {
 /// The columns [`read_entry`] reads, in its order.
 const ENTRY: &str = "_path, _content_hash, _size, _created, _modified, _revision";
 
-fn read_entry(row: &Row<'_>) -> rusqlite::Result<RecordEntry> {
+fn read_entry(row: &Row<'_>, folder: &Folder) -> rusqlite::Result<RecordEntry> {
     let hash: String = row.get(1)?;
     let time = |index: usize| -> rusqlite::Result<OffsetDateTime> {
         let text: String = row.get(index)?;
         OffsetDateTime::parse(&text, &Rfc3339).map_err(|error| unreadable(index, Box::new(error)))
     };
     Ok(RecordEntry {
-        path: row.get(0)?,
+        path: folder.join(row.get(0)?),
         content_hash: ContentHash::try_from(hash).map_err(|error| unreadable(1, Box::new(error)))?,
         size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or_default(),
         created: time(3)?,

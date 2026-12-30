@@ -103,6 +103,17 @@ impl Readings {
         })
     }
 
+    /// As [`Self::new`], with the whole vault as the base's folder, for records placed anywhere in it.
+    pub(crate) fn at_root() -> Result<Self, Box<dyn Error>> {
+        let mut readings = Self::new()?;
+        let root = BaseLocation {
+            folder: String::new(),
+            ..location(READINGS)
+        };
+        readings.database.relocate(&readings.id, &root)?;
+        Ok(readings)
+    }
+
     pub(crate) fn records(&mut self) -> Result<BaseRecords<'_>, RecordsError> {
         self.database.records_of(&self.id, &self.columns)
     }

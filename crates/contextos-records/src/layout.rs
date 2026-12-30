@@ -7,7 +7,7 @@ use crate::values::{quoted, sql_type};
 use crate::{ColumnType, RecordColumns};
 
 /// The layout of the tables below, kept in `user_version`.
-pub(crate) const LAYOUT: i64 = 3;
+pub(crate) const LAYOUT: i64 = 4;
 
 /// The tables every database has, whatever bases it holds.
 pub(crate) const SHARED_TABLES: [&str; 4] = ["bases", "columns", "counters", "exports"];
@@ -51,6 +51,8 @@ pub(crate) fn create_records(connection: &Connection, number: i64, columns: &Rec
             format!("{} {}{rule}", quoted(name), sql_type(column_type))
         })
         .collect();
+    // `_path`, like the path of a generated note, holds only what lies below the base's folder, which the register
+    // holds once.
     // Paths are unique without regard to case, but a note's row is matched to its record exactly, which the primary
     // key's index cannot answer, hence the second index on them.
     connection.execute_batch(&format!(

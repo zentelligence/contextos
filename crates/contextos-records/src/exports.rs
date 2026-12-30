@@ -9,7 +9,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::connection::time_text;
-use crate::records::unreadable;
+use crate::database::writing;
+use crate::records::{range_below, unreadable};
+use crate::relative::{Folder, Reach, folder_of};
 use crate::{BaseRecords, RecordsError};
 
 /// What was last written to one generated note.
@@ -40,7 +42,7 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn pending_exports(&self, exporting: Exporting) -> Result<Vec<String>, RecordsError> {
-        self.texts(&pending_sql(&self.table, exporting), params![self.number])
+        self.reading(|folder| self.paths(folder, &pending_sql(&self.table, exporting), params![self.number]))
     }
 
     /// Returns every path below the folder `folder` that holds a record or has a row, in path order.
@@ -49,13 +51,19 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn paths_below(&self, folder: &str) -> Result<Vec<String>, RecordsError> {
-        let below = format!("{folder}/");
-        let sql = format!(
-            "SELECT _path COLLATE BINARY AS path FROM {} WHERE substr(_path, 1, length(?1)) = ?1 COLLATE BINARY \
-             UNION SELECT path FROM exports WHERE base = ?2 AND substr(path, 1, length(?1)) = ?1 ORDER BY path",
-            self.table
-        );
-        self.texts(&sql, params![below, self.number])
+        self.reading(|own| {
+            let below = match own.reach(folder) {
+                Reach::Within(below) => range_below(below).0,
+                Reach::Above => String::new(),
+                Reach::Apart => return Ok(Vec::new()),
+            };
+            let sql = format!(
+                "SELECT _path COLLATE BINARY AS path FROM {} WHERE substr(_path, 1, length(?1)) = ?1 COLLATE BINARY \
+                 UNION SELECT path FROM exports WHERE base = ?2 AND substr(path, 1, length(?1)) = ?1 ORDER BY path",
+                self.table
+            );
+            self.paths(own, &sql, params![below, self.number])
+        })
     }
 
     /// Returns the row for the note at exactly `path`.
@@ -64,21 +72,26 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn export(&self, path: &str) -> Result<Option<Export>, RecordsError> {
-        let export = self
-            .connection
-            .prepare_cached("SELECT revision, hash, exported FROM exports WHERE base = ? AND path = ?")?
-            .query_row(params![self.number, path], |row| {
-                let exported: String = row.get(2)?;
-                Ok(Export {
-                    revision: row.get(0)?,
-                    hash: ContentHash::try_from(row.get::<_, String>(1)?)
-                        .map_err(|error| unreadable(1, Box::new(error)))?,
-                    exported: OffsetDateTime::parse(&exported, &Rfc3339)
-                        .map_err(|error| unreadable(2, Box::new(error)))?,
+        self.reading(|folder| {
+            let Some(stored) = folder.below(path) else {
+                return Ok(None);
+            };
+            let export = self
+                .connection
+                .prepare_cached("SELECT revision, hash, exported FROM exports WHERE base = ? AND path = ?")?
+                .query_row(params![self.number, stored], |row| {
+                    let exported: String = row.get(2)?;
+                    Ok(Export {
+                        revision: row.get(0)?,
+                        hash: ContentHash::try_from(row.get::<_, String>(1)?)
+                            .map_err(|error| unreadable(1, Box::new(error)))?,
+                        exported: OffsetDateTime::parse(&exported, &Rfc3339)
+                            .map_err(|error| unreadable(2, Box::new(error)))?,
+                    })
                 })
-            })
-            .optional()?;
-        Ok(export)
+                .optional()?;
+            Ok(export)
+        })
     }
 
     /// Stores what was written to the note at `path`, replacing any earlier row.
@@ -87,7 +100,10 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn record_export(&mut self, path: &str, export: &Export) -> Result<(), RecordsError> {
-        self.put_export(path, export)
+        let transaction = writing(self.connection)?;
+        self.put_export(&folder_of(self.connection, self.number)?, path, export)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Removes the row for the note at `path`, if there is one.
@@ -96,17 +112,21 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn forget_export(&mut self, path: &str) -> Result<(), RecordsError> {
-        self.remove_export(path)
+        let transaction = writing(self.connection)?;
+        self.remove_export(&folder_of(self.connection, self.number)?, path)?;
+        transaction.commit()?;
+        Ok(())
     }
 
-    pub(crate) fn put_export(&self, path: &str, export: &Export) -> Result<(), RecordsError> {
+    pub(crate) fn put_export(&self, folder: &Folder, path: &str, export: &Export) -> Result<(), RecordsError> {
+        let stored = self.stored_path(folder, path)?;
         self.connection
             .prepare_cached(
                 "INSERT OR REPLACE INTO exports (base, path, revision, hash, exported) VALUES (?, ?, ?, ?, ?)",
             )?
             .execute(params![
                 self.number,
-                path,
+                stored,
                 export.revision,
                 <&str>::from(&export.hash),
                 time_text(export.exported)
@@ -114,18 +134,25 @@ impl BaseRecords<'_> {
         Ok(())
     }
 
-    pub(crate) fn remove_export(&self, path: &str) -> Result<(), RecordsError> {
+    pub(crate) fn remove_export(&self, folder: &Folder, path: &str) -> Result<(), RecordsError> {
+        let Some(stored) = folder.below(path) else {
+            return Ok(());
+        };
         self.connection
             .prepare_cached("DELETE FROM exports WHERE base = ? AND path = ?")?
-            .execute(params![self.number, path])?;
+            .execute(params![self.number, stored])?;
         Ok(())
     }
 
     /// Moves the row of a moved note, taking the place of any row already at the new path.
-    pub(crate) fn move_export(&self, from: &str, to: &str) -> Result<(), RecordsError> {
+    pub(crate) fn move_export(&self, folder: &Folder, from: &str, to: &str) -> Result<(), RecordsError> {
+        let Some(held) = folder.below(from) else {
+            return Ok(());
+        };
+        let stored = self.stored_path(folder, to)?;
         self.connection
             .prepare_cached("UPDATE OR REPLACE exports SET path = ? WHERE base = ? AND path = ?")?
-            .execute(params![to, self.number, from])?;
+            .execute(params![stored, self.number, held])?;
         Ok(())
     }
 }

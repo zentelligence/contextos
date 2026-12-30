@@ -132,6 +132,7 @@ fn a_copy_whose_last_note_is_refused_leaves_everything_as_it_was() -> TestResult
         stale: &[],
         notes: &[note(&one, &source), note(&two, &source)],
         counts: &[("BOOK".to_owned(), 4)],
+        folder: None,
     })?;
     let held = (records.copies()?, records.entries()?, records.last_key("BOOK")?);
     assert_eq!(held.2, 4);
@@ -142,6 +143,7 @@ fn a_copy_whose_last_note_is_refused_leaves_everything_as_it_was() -> TestResult
         stale: std::slice::from_ref(&one.path),
         notes: &[note(&three, &source), note(&taken, &source)],
         counts: &[("BOOK".to_owned(), 90)],
+        folder: None,
     });
 
     assert_eq!(refused.err().map(|error| error.code()), Some("records/duplicate-id"));

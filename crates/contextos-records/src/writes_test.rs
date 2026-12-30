@@ -9,7 +9,7 @@ fn paths(records: &BaseRecords<'_>) -> Result<Vec<String>, RecordsError> {
 
 #[test]
 fn an_id_and_a_path_are_each_taken_once_whatever_their_case() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     records.insert(&reading("R-001", "next"), T0)?;
 
@@ -100,7 +100,7 @@ fn every_write_gives_a_record_a_new_revision_even_when_it_restores_earlier_conte
 
 #[test]
 fn every_change_to_a_record_raises_the_revision_of_its_base_and_a_refused_one_does_not() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let revision = |readings: &Readings| -> Result<i64, RecordsError> {
         let found = readings.database.base_with_id(&readings.id)?;
         Ok(found.map_or(-1, |summary| summary.base.revision))
@@ -180,7 +180,7 @@ fn moving_a_record_changes_only_its_path() -> TestResult {
 
 #[test]
 fn moving_a_folder_moves_every_record_below_it_and_nothing_beside_it_or_nothing_at_all() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     for (id, path) in [
         ("R-001", "a/x_1/r-001.md"),

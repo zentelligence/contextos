@@ -218,3 +218,26 @@ fn a_base_is_added_to_a_sound_database_and_the_others_are_left_alone() -> TestRe
     assert_eq!(bases(&readings.database)?.len(), 3);
     Ok(())
 }
+
+#[test]
+fn a_carried_base_keeps_its_folder_and_takes_another_that_holds_its_records() -> TestResult {
+    let (readings, _, _) = vault()?;
+    let before = readings.database.record_paths(&readings.id)?;
+    damage(&readings.database, readings.directory.path(), "records_2")?;
+
+    let mut rebuild = Rebuild::begin(readings.directory.path())?;
+    rebuild.carry(|_| true)?;
+    assert_eq!(rebuild.database().record_paths(&readings.id)?, before);
+    let wider = crate::BaseLocation {
+        folder: "memory".to_owned(),
+        ..crate::test_support::location(READINGS)
+    };
+    rebuild.database().relocate(&readings.id, &wider)?;
+    rebuild.install(&HostFiles, &readings.id, T1)?;
+
+    let mut live = readings.again()?;
+    assert_eq!(live.record_paths(&readings.id)?, before);
+    let records = live.records_of(&readings.id, &readings.columns)?;
+    assert!(records.export(&path_of("R-007"))?.is_some());
+    Ok(())
+}

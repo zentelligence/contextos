@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 
 use contextos_core::{ContentHash, VaultPath, VaultRootId};
-use contextos_records::{BaseRecords, BaseRole};
+use contextos_records::{BaseRecords, BaseRole, Record};
 
 use super::declaration::{Folder, SqliteBase};
 use super::discovery::unpaired_notes;
@@ -109,8 +109,6 @@ impl VaultRecords {
                 records.promote(changes, |records| verify(&base, records, &scanned))
             })
         })?;
-        // A folder the filters have changed to is registered only now that the records are those of its notes.
-        self.claim(root, &base)?;
         // A refusal held for the next write to the base no longer holds.
         self.unreported
             .lock()
@@ -154,13 +152,19 @@ fn reaches(folder: &Folder, relative: &str) -> bool {
 /// nothing else.
 pub(super) fn verify(base: &SqliteBase, records: &BaseRecords<'_>, scanned: &Scanned) -> Result<(), RecordIssue> {
     let mut copies: BTreeMap<String, Option<ContentHash>> = records.copies()?;
+    // Read by one statement, rather than one for each note.
+    let stored: BTreeMap<String, Record> = records
+        .records_under(&base.folder.path, true)?
+        .into_iter()
+        .map(|stored| (stored.record.path.clone(), stored.record))
+        .collect();
     let mut unfit = Vec::new();
     for note in &scanned.fit {
         let path = &note.record.path;
-        let held = copies.remove(path).flatten().as_ref() == Some(&note.source) && {
-            let stored = records.get(path)?.record;
-            stored.path == *path && stored.frontmatter == note.record.frontmatter && stored.body == note.record.body
-        };
+        let held = copies.remove(path).flatten().as_ref() == Some(&note.source)
+            && stored
+                .get(path)
+                .is_some_and(|stored| stored.frontmatter == note.record.frontmatter && stored.body == note.record.body);
         if !held {
             unfit.push((
                 path.clone(),

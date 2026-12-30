@@ -25,7 +25,7 @@ fn export(records: &BaseRecords<'_>, path: &str, at: OffsetDateTime) -> Result<E
 
 #[test]
 fn what_is_left_to_export_is_the_records_ahead_of_their_rows_and_the_rows_without_records() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     records.insert(&record("memory/a/done.md", "a", "1"), T0)?;
     records.insert(&record("memory/a/ahead.md", "b", "1"), T0)?;
@@ -48,7 +48,7 @@ fn what_is_left_to_export_is_the_records_ahead_of_their_rows_and_the_rows_withou
 
 #[test]
 fn an_export_changes_nothing_about_its_record_and_outlives_it() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     records.insert(&record("memory/a/one.md", "a", "1"), T0)?;
     let before = records.get("memory/a/one.md")?;
@@ -67,7 +67,7 @@ fn an_export_changes_nothing_about_its_record_and_outlives_it() -> TestResult {
 
 #[test]
 fn rows_go_with_their_records_when_they_move() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     records.insert(&record("memory/a/old/one.md", "a", "1"), T0)?;
     let row = export(&records, "memory/a/old/one.md", T1)?;
@@ -108,7 +108,7 @@ fn what_each_write_asks_of_the_rows_is_answered_from_indexes_the_database_keeps(
 
 #[test]
 fn a_moved_folder_takes_the_rows_of_notes_whose_records_are_gone() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     records.insert(&record("memory/a/old/kept.md", "a", "1"), T0)?;
     records.insert(&record("memory/a/old/gone.md", "b", "1"), T0)?;

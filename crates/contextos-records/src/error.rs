@@ -35,6 +35,9 @@ pub enum RecordsError {
     NotFound { base: String, path: String },
     #[error("{base} already has a record with the id of {path}")]
     DuplicateId { base: String, path: String },
+    /// A path that cannot be stored, since only the part below the registered folder is.
+    #[error("{path} is not in the folder {base} is registered to keep its records in")]
+    OutsideFolder { base: String, path: String },
     #[error("{base} already has a record at {path}")]
     DuplicatePath { base: String, path: String },
     #[error("the record at {path} changed since it was read")]
@@ -92,6 +95,7 @@ impl RecordsError {
             Self::NotFound { .. } => "records/not-found",
             Self::DuplicateId { .. } => "records/duplicate-id",
             Self::DuplicatePath { .. } => "records/duplicate-path",
+            Self::OutsideFolder { .. } => "records/outside-folder",
             Self::Conflict { .. } => "io/conflict",
             Self::Columns(error) => error.code(),
             Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => "records/storage",
@@ -119,6 +123,7 @@ impl RecordsError {
             Self::NotFound { .. } => "Check the path, and retry.",
             Self::DuplicateId { .. } => "Use another id, or update the existing record.",
             Self::DuplicatePath { .. } => "Use another path, or update the existing record.",
+            Self::OutsideFolder { .. } => "Use a path in the folder the base's filters name, and retry.",
             Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
             Self::Columns(error) => error.remediation(),
             Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => {

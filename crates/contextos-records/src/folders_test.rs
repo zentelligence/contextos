@@ -71,7 +71,7 @@ fn reading_folders_of_several_bases_takes_the_same_statements_however_many_recor
 
 #[test]
 fn a_listing_reads_the_records_directly_in_a_folder_and_only_names_those_deeper() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     for path in [
         "memory/readings/one.md",
         "memory/readings/shelf/two.md",

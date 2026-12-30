@@ -6,10 +6,10 @@ use rusqlite::{StatementStatus, params_from_iter};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::BaseRole;
 use crate::test_support::{
-    READINGS, Readings, T0, T1, TestResult, code, columns, hash_of, path_of, reading, reading_at, register,
+    READINGS, Readings, T0, T1, TestResult, code, columns, hash_of, location, path_of, reading, reading_at, register,
 };
+use crate::{BaseLocation, BaseRole};
 
 #[test]
 fn a_record_comes_back_from_a_reopened_database_with_every_value_and_type_it_was_given() -> TestResult {
@@ -79,7 +79,7 @@ fn records_are_listed_by_path_without_reading_their_bodies() -> TestResult {
 
 #[test]
 fn a_folder_is_read_with_or_without_its_subfolders_and_nothing_beside_it() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     let mut records = readings.records()?;
     // `%` and `_` stand for other characters in a pattern, and only for themselves in a path.
     for (id, path) in [
@@ -116,20 +116,33 @@ fn a_folder_of_records_is_read_by_one_statement_however_many_it_holds() -> TestR
             .insert(&reading(&format!("R-{number}"), "next"), T0)?;
     }
     let run = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&run);
+    let of_records = Arc::new(AtomicUsize::new(0));
+    let (counted, counted_of_records) = (Arc::clone(&run), Arc::clone(&of_records));
     readings.database.connection.trace_v2(
         TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(move |_: TraceEvent<'_>| {
+        Some(move |event: TraceEvent<'_>| {
             counted.fetch_add(1, Ordering::SeqCst);
+            if matches!(event, TraceEvent::Stmt(_, sql) if sql.contains("FROM records_")) {
+                counted_of_records.fetch_add(1, Ordering::SeqCst);
+            }
         }),
     )?;
     let records = readings.records()?;
     for subfolders in [true, false] {
         run.store(0, Ordering::SeqCst);
+        of_records.store(0, Ordering::SeqCst);
 
         let found = records.records_under("memory/readings/2026", subfolders)?;
 
-        assert_eq!((found.len(), run.load(Ordering::SeqCst)), (50, 1));
+        // Besides the records: the folder, and the transaction that reads both from one state.
+        assert_eq!(
+            (
+                found.len(),
+                of_records.load(Ordering::SeqCst),
+                run.load(Ordering::SeqCst)
+            ),
+            (50, 1, 4)
+        );
     }
     Ok(())
 }
@@ -276,10 +289,15 @@ fn the_records_around_a_path_are_searched_for_rather_than_scanned() -> TestResul
 
 #[test]
 fn one_base_never_reads_or_changes_the_records_of_another() -> TestResult {
-    let mut readings = Readings::new()?;
+    let mut readings = Readings::at_root()?;
     // The second base has the same folder, paths, ids, and prefixes, and a column of its own.
     let other_columns = columns(&json!({"state": {"type": "text"}, "shelf": {"type": "text"}}))?;
     let other = register(&mut readings.database, "other.base", &other_columns, BaseRole::Primary)?;
+    let root = BaseLocation {
+        folder: String::new(),
+        ..location("other.base")
+    };
+    readings.database.relocate(&other, &root)?;
     let first = reading("R-007", "next");
     readings.records()?.insert(&first, T0)?;
     let export = crate::Export {

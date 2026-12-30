@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, hash_map::Entry};
 use std::sync::{Arc, PoisonError};
 
 use contextos_core::{Clock, VaultRootId};
-use contextos_records::{BaseRecords, BaseRole, CopyChanges, NoteCopy, RecordsError};
+use contextos_records::{BaseLocation, BaseRecords, BaseRole, CopyChanges, NoteCopy, RecordsError};
 
 use super::VaultRecords;
 use super::declaration::{CopyBase, SqliteBase};
@@ -89,8 +89,6 @@ impl VaultRecords {
                 Ok(records.apply_copies(changes)?)
             })
         })?;
-        // A folder the filters have changed to is registered only now that the records are those of its notes.
-        self.claim(root, &base)?;
         self.name_in_sidecar(root, &base)?;
         Ok(scanned.unfit.0)
     }
@@ -134,7 +132,8 @@ impl VaultRecords {
     }
 
     /// Hands `apply` the changes that leave the records holding exactly the fit notes, with every count at least the
-    /// sidecar's and the highest key copied.
+    /// sidecar's and the highest key copied. A folder the filters have changed to is taken in the same transaction,
+    /// since the notes scanned there can only be stored under it.
     pub(super) fn fill<T>(
         &self,
         records: &mut BaseRecords<'_>,
@@ -172,6 +171,7 @@ impl VaultRecords {
                 stale: &stale,
                 notes: &notes,
                 counts: &base.numbers,
+                folder: Some(&BaseLocation::from(&*base.definition)),
             },
         )
     }

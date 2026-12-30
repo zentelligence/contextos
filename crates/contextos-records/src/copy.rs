@@ -10,7 +10,8 @@ use rusqlite::params;
 use time::OffsetDateTime;
 
 use crate::database::writing;
-use crate::{BaseRecords, BaseRole, Export, Record, RecordsError};
+use crate::relative::{folder_of, take_folder};
+use crate::{BaseLocation, BaseRecords, BaseRole, Export, Record, RecordsError};
 
 /// A record as copied from a note, with the times the note's file had.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,10 @@ pub struct CopyChanges<'a> {
     pub notes: &'a [NoteCopy<'a>],
     /// Each prefix with a number to count as used under it. A count is only ever raised.
     pub counts: &'a [(String, u64)],
+    /// Where the base now is, when its records' folder may have changed with its notes. The folder is taken after
+    /// what is stale has gone and before any note is stored, if every record left lies in it. The path is not taken
+    /// here; [`crate::VaultDatabase::relocate`] records that.
+    pub folder: Option<&'a BaseLocation>,
 }
 
 impl BaseRecords<'_> {
@@ -93,7 +98,8 @@ impl BaseRecords<'_> {
 
     /// Stores `changes` within the caller's transaction, unless the base is primary.
     pub(crate) fn apply_within(&self, changes: CopyChanges<'_>) -> Result<(), RecordsError> {
-        if changes.stale.is_empty() && changes.notes.is_empty() && changes.counts.is_empty() {
+        let unchanged = changes.stale.is_empty() && changes.notes.is_empty() && changes.counts.is_empty();
+        if unchanged && changes.folder.is_none() {
             return Ok(());
         }
         if self.role()? == BaseRole::Primary {
@@ -101,22 +107,28 @@ impl BaseRecords<'_> {
                 base: self.base.clone(),
             });
         }
+        let mut folder = folder_of(self.connection, self.number)?;
         for path in changes.stale {
-            self.remove(path)?;
-            self.remove_export(path)?;
+            self.remove(&folder, path)?;
+            self.remove_export(&folder, path)?;
+        }
+        // Once what the old folder alone held has gone, and before any note of the new one is stored.
+        if let Some(location) = changes.folder {
+            take_folder(self.connection, self.number, location)?;
+            folder = folder_of(self.connection, self.number)?;
         }
         if !changes.notes.is_empty() {
             self.add_new_columns()?;
         }
         for note in changes.notes {
             let path = note.record.path.as_str();
-            self.remove(path)?;
+            self.remove(&folder, path)?;
             let export = Export {
-                revision: self.insert_within(note.record, note.created, note.modified)?,
+                revision: self.insert_within(&folder, note.record, note.created, note.modified)?,
                 hash: note.source.clone(),
                 exported: note.copied,
             };
-            self.put_export(path, &export)?;
+            self.put_export(&folder, path, &export)?;
         }
         for (prefix, number) in changes.counts {
             let number = i64::try_from(*number).unwrap_or(i64::MAX);
@@ -134,18 +146,20 @@ impl BaseRecords<'_> {
     ///
     /// Returns a storage failure.
     pub fn copies(&self) -> Result<BTreeMap<String, Option<ContentHash>>, RecordsError> {
-        let copies = self
-            .connection
-            .prepare_cached(&copies_sql(&self.table))?
-            .query_map(params![self.number], |row| {
-                let hash: Option<String> = row.get(1)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    hash.and_then(|hash| ContentHash::try_from(hash).ok()),
-                ))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        Ok(copies)
+        self.reading(|folder| {
+            let copies = self
+                .connection
+                .prepare_cached(&copies_sql(&self.table))?
+                .query_map(params![self.number], |row| {
+                    let hash: Option<String> = row.get(1)?;
+                    Ok((
+                        folder.join(row.get(0)?),
+                        hash.and_then(|hash| ContentHash::try_from(hash).ok()),
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            Ok(copies)
+        })
     }
 }
 

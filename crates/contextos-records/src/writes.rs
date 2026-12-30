@@ -11,7 +11,8 @@ use crate::columns::ID;
 use crate::connection::time_text;
 use crate::database::writing;
 use crate::layout::declare;
-use crate::records::{below_folder, held_columns};
+use crate::records::held_columns;
+use crate::relative::{Folder, folder_of};
 use crate::values::{quoted, sql_type, sql_value};
 use crate::{BaseRecords, Record, RecordColumnsError, RecordsError};
 
@@ -25,7 +26,7 @@ impl BaseRecords<'_> {
         self.check(record)?;
         let transaction = writing(self.connection)?;
         self.add_new_columns()?;
-        self.insert_within(record, now, now)?;
+        self.insert_within(&folder_of(self.connection, self.number)?, record, now, now)?;
         transaction.commit()?;
         Ok(())
     }
@@ -39,6 +40,11 @@ impl BaseRecords<'_> {
     pub fn update(&mut self, record: &Record, expected: &ContentHash, now: OffsetDateTime) -> Result<(), RecordsError> {
         self.check(record)?;
         let transaction = writing(self.connection)?;
+        let folder = folder_of(self.connection, self.number)?;
+        if folder.looked_up(&record.path).is_none() {
+            return Err(self.not_found(&record.path));
+        }
+        let stored = self.stored_path(&folder, &record.path)?;
         self.add_new_columns()?;
         let revision = self.next_revision()?;
         let assignments: Vec<String> = self.stored_names().iter().map(|name| format!("{name} = ?")).collect();
@@ -47,8 +53,8 @@ impl BaseRecords<'_> {
             self.table,
             assignments.join(", ")
         );
-        let mut values = self.stored_values(record, now, revision);
-        values.push(SqlValue::Text(record.path.clone()));
+        let mut values = self.stored_values(record, stored, now, revision);
+        values.push(SqlValue::Text(stored.to_owned()));
         values.push(SqlValue::Text(<&str>::from(expected).to_owned()));
         let changed = self
             .connection
@@ -73,13 +79,17 @@ impl BaseRecords<'_> {
     /// [`RecordsError::NotFound`] when there is none.
     pub fn delete(&mut self, path: &str, expected: &ContentHash) -> Result<(), RecordsError> {
         let transaction = writing(self.connection)?;
+        let folder = folder_of(self.connection, self.number)?;
+        let Some(stored) = folder.looked_up(path) else {
+            return Err(self.not_found(path));
+        };
         let changed = self
             .connection
             .prepare_cached(&format!(
                 "DELETE FROM {} WHERE _path = ? AND _content_hash = ?",
                 self.table
             ))?
-            .execute(params![path, <&str>::from(expected)])?;
+            .execute(params![stored, <&str>::from(expected)])?;
         if changed == 0 {
             drop(transaction);
             return Err(self.why_unchanged(path));
@@ -96,9 +106,10 @@ impl BaseRecords<'_> {
     /// Returns a storage failure.
     pub fn delete_paths(&mut self, paths: &[String]) -> Result<(), RecordsError> {
         let transaction = writing(self.connection)?;
+        let folder = folder_of(self.connection, self.number)?;
         let mut removed = 0;
         for path in paths {
-            removed += self.remove(path)?;
+            removed += self.remove(&folder, path)?;
         }
         if removed > 0 {
             self.next_revision()?;
@@ -115,11 +126,12 @@ impl BaseRecords<'_> {
     /// another.
     pub fn move_record(&mut self, from: &str, to: &str) -> Result<(), RecordsError> {
         let transaction = writing(self.connection)?;
-        if self.rename(from, to)? == 0 {
+        let folder = folder_of(self.connection, self.number)?;
+        if self.rename(&folder, from, to)? == 0 {
             drop(transaction);
             return Err(self.not_found(from));
         }
-        self.move_export(from, to)?;
+        self.move_export(&folder, from, to)?;
         self.next_revision()?;
         transaction.commit()?;
         Ok(())
@@ -134,14 +146,17 @@ impl BaseRecords<'_> {
         let below = format!("{from}/");
         let target = |path: &str| format!("{to}/{}", &path[below.len()..]);
         let transaction = writing(self.connection)?;
-        let moved = self.texts(&below_folder(&self.table), params![below, format!("{from}0")])?;
+        let folder = folder_of(self.connection, self.number)?;
         let noted = self.paths_below(from)?;
+        let mut moved = self.paths_around(from)?;
+        // Only what lies below the folder moves, not a record standing at it or above it.
+        moved.retain(|path| path.starts_with(&below));
         for path in &moved {
-            self.rename(path, &target(path))?;
+            self.rename(&folder, path, &target(path))?;
         }
         // Notes left without records lie in the folder too, and their rows go where the folder takes them.
         for path in &noted {
-            self.move_export(path, &target(path))?;
+            self.move_export(&folder, path, &target(path))?;
         }
         if !moved.is_empty() {
             self.next_revision()?;
@@ -163,15 +178,17 @@ impl BaseRecords<'_> {
     /// revision it was given.
     pub(crate) fn insert_within(
         &self,
+        folder: &Folder,
         record: &Record,
         created: OffsetDateTime,
         modified: OffsetDateTime,
     ) -> Result<i64, RecordsError> {
         self.check(record)?;
+        let stored = self.stored_path(folder, &record.path)?;
         let revision = self.next_revision()?;
         let mut names = self.stored_names();
         names.push("_created".to_owned());
-        let mut values = self.stored_values(record, modified, revision);
+        let mut values = self.stored_values(record, stored, modified, revision);
         values.push(SqlValue::Text(time_text(created)));
         let slots = vec!["?"; names.len()].join(", ");
         let sql = format!("INSERT INTO {} ({}) VALUES ({slots})", self.table, names.join(", "));
@@ -184,18 +201,26 @@ impl BaseRecords<'_> {
     }
 
     /// Removes the record at `path`, if there is one, within the caller's transaction.
-    pub(crate) fn remove(&self, path: &str) -> Result<usize, RecordsError> {
+    pub(crate) fn remove(&self, folder: &Folder, path: &str) -> Result<usize, RecordsError> {
+        let Some(stored) = folder.looked_up(path) else {
+            return Ok(0);
+        };
         let removed = self
             .connection
             .prepare_cached(&format!("DELETE FROM {} WHERE _path = ?", self.table))?
-            .execute(params![path])?;
+            .execute(params![stored])?;
         Ok(removed)
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<usize, RecordsError> {
+    /// Stores the record at `from` as being at `to`, returning how many there were at `from`.
+    fn rename(&self, folder: &Folder, from: &str, to: &str) -> Result<usize, RecordsError> {
+        let Some(held) = folder.looked_up(from) else {
+            return Ok(0);
+        };
+        let stored = self.stored_path(folder, to)?;
         self.connection
             .prepare_cached(&format!("UPDATE {} SET _path = ? WHERE _path = ?", self.table))?
-            .execute(params![to, from])
+            .execute(params![stored, held])
             .map_err(|source| self.write_error(to, source))
     }
 
@@ -269,12 +294,12 @@ impl BaseRecords<'_> {
             .collect()
     }
 
-    fn stored_values(&self, record: &Record, modified: OffsetDateTime, revision: i64) -> Vec<SqlValue> {
+    fn stored_values(&self, record: &Record, path: &str, modified: OffsetDateTime, revision: i64) -> Vec<SqlValue> {
         self.columns
             .fields()
             .map(|(name, _)| record.frontmatter.get(name).map_or(SqlValue::Null, sql_value))
             .chain([
-                SqlValue::Text(record.path.clone()),
+                SqlValue::Text(path.to_owned()),
                 SqlValue::Text(record.body.clone()),
                 SqlValue::Text(<&str>::from(&record.content_hash).to_owned()),
                 SqlValue::Integer(i64::try_from(record.size).unwrap_or(i64::MAX)),

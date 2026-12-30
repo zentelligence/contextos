@@ -431,6 +431,7 @@ impl VaultRecords {
                 stale: &[],
                 notes: &notes,
                 counts: &base.numbers,
+                folder: None,
             },
             |records: &BaseRecords<'_>| verify(base, records, scanned),
         )

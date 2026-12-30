@@ -15,6 +15,7 @@ mod patience;
 mod rebuild;
 mod records;
 mod register;
+mod relative;
 mod replace;
 mod values;
 mod writes;
