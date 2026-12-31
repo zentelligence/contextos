@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Entries summarise each change; `docs/` holds the detail of current behaviour. The record starts at 0.20.1, and every user-visible change belongs in `[Unreleased]` until it ships in a tagged release.
 
-## [Unreleased]
+## [0.26.0] - 2026-12-31
 
 ### Added
 
