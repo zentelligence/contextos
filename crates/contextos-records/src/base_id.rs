@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::connection::time_text;
 
@@ -64,7 +64,8 @@ impl From<NewBaseId<'_>> for BaseId {
         digest.update(value.base.as_bytes());
         // No path holds a NUL, so the two parts cannot run into each other.
         digest.update([0]);
-        digest.update(time_text(value.at).as_bytes());
+        // In UTC, so that an id does not depend on the time zone of the machine that registers the base.
+        digest.update(time_text(value.at.to_offset(UtcOffset::UTC)).as_bytes());
         let mut id = String::with_capacity(ID_DIGITS);
         for byte in digest.finalize().iter().take(ID_DIGITS / 2) {
             let _ = write!(id, "{byte:02x}");
