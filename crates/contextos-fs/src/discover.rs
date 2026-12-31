@@ -1,16 +1,19 @@
 use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata};
 use std::io::Read;
 use std::path::Path;
 
-use contextos_core::VaultPath;
+use contextos_core::{FolderContents, LeftOut, VaultPath};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use walkdir::WalkDir;
 
+use crate::record_read::RecordFailure;
+use crate::record_view::{RecordsBelow, merged};
 use crate::regular_file::{is_not_regular_file, open_regular_file};
 use crate::{ContentHash, Filesystem, FsError};
 
@@ -39,6 +42,9 @@ pub struct DirectoryEntry {
 pub struct DirectoryListing {
     pub entries: Vec<DirectoryEntry>,
     pub rendered: String,
+    /// Each base in or below the folder whose records cannot be read, and so may be missing from the entries.
+    #[serde(skip)]
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +79,9 @@ pub struct TreeNode {
     pub kind: EntryKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub children: Option<Vec<Self>>,
+    /// At the root of a tree, each base in or below it whose records cannot be read, and so may be missing from it.
+    #[serde(skip)]
+    pub left_out: Vec<LeftOut>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +90,13 @@ pub struct SearchFilesRequest {
     pub pattern: String,
     pub exclude_patterns: Vec<String>,
     pub max_results: usize,
+}
+
+/// The paths a search found, with each base whose records could not be among them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FoundPaths {
+    pub paths: Vec<String>,
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Request for every regular file under a directory.
@@ -126,18 +142,50 @@ impl Filesystem {
     /// Returns a typed error for unauthorised, missing, non-directory, or
     /// unreadable paths.
     pub fn list_directory(&self, request: &ListDirectoryRequest) -> Result<DirectoryListing, FsError> {
-        let path = self.authorise(&request.path)?;
-        let entries = directory_entries(path, false)?;
-        let hidden = self.hidden(&request.path)?;
-        let excludes = exclusion_matcher(path, hidden, &[])?;
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| !is_excluded(&excludes, Path::new(&entry.name), entry.kind == EntryKind::Directory))
-            .collect();
+        self.authorise(&request.path)?;
+        let (entries, left_out) = self.listed_entries(&request.path, false)?;
+        let entries = self.shown(&request.path, entries)?;
         Ok(DirectoryListing {
             rendered: render_entries(&entries, false),
             entries,
+            left_out,
         })
+    }
+
+    /// Those of the direct children of the folder `path` that its vault does not hide from listings.
+    pub(crate) fn shown(&self, path: &VaultPath, entries: Vec<DirectoryEntry>) -> Result<Vec<DirectoryEntry>, FsError> {
+        let excludes = exclusion_matcher(path.into(), self.hidden(path)?, &[])?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !is_excluded(&excludes, Path::new(&entry.name), entry.kind == EntryKind::Directory))
+            .collect())
+    }
+
+    /// The direct children of the folder `path`, already authorised, on disk and among `contents`.
+    pub(crate) fn entries_with(
+        &self,
+        path: &VaultPath,
+        contents: &FolderContents,
+        include_sizes: bool,
+    ) -> Result<Vec<DirectoryEntry>, FsError> {
+        let absolute: &Path = path.into();
+        let has_records = !contents.records.is_empty() || !contents.folders.is_empty();
+        // A folder that exists only for its records has nothing on disk to read.
+        if has_records && matches!(absolute.try_exists(), Ok(false)) {
+            let mut entries = merged(Vec::new(), contents, include_sizes);
+            entries.sort_by(listing_order);
+            return Ok(entries);
+        }
+        if !absolute.is_dir() {
+            self.refuse_record_as_folder(path)?;
+        }
+        let disk = directory_entries(absolute, include_sizes)?;
+        if !has_records {
+            return Ok(disk);
+        }
+        let mut entries = merged(disk, contents, include_sizes);
+        entries.sort_by(listing_order);
+        Ok(entries)
     }
 
     /// Lists children with sizes and the requested ordering.
@@ -151,7 +199,7 @@ impl Filesystem {
         request: &ListDirectoryWithSizesRequest,
     ) -> Result<DirectoryListing, FsError> {
         let path = self.authorise(&request.path)?;
-        let entries = directory_entries(path, true)?;
+        let (entries, left_out) = self.listed_entries(&request.path, true)?;
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &[])?;
         let mut entries: Vec<_> = entries
@@ -164,6 +212,7 @@ impl Filesystem {
         Ok(DirectoryListing {
             rendered: render_entries(&entries, true),
             entries,
+            left_out,
         })
     }
 
@@ -174,10 +223,20 @@ impl Filesystem {
     /// Returns a typed error for invalid patterns or inaccessible paths.
     pub fn directory_tree(&self, request: &DirectoryTreeRequest) -> Result<TreeNode, FsError> {
         let path = self.authorise(&request.path)?;
-        ensure_directory(path)?;
+        let records = self.folder_records(&request.path)?;
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &request.exclude_patterns)?;
-        tree_node(path, path, 0, request.max_depth, &excludes)
+        let left_out = records.left_out().to_vec();
+        let walk = TreeWalk {
+            root: path,
+            max_depth: request.max_depth,
+            excludes,
+            records,
+        };
+        Ok(TreeNode {
+            left_out,
+            ..walk.node(path, 0)?
+        })
     }
 
     /// Finds paths by a case-insensitive glob while respecting exclusions.
@@ -186,8 +245,30 @@ impl Filesystem {
     ///
     /// Returns a typed error for invalid patterns or inaccessible paths.
     pub fn search_files(&self, request: &SearchFilesRequest) -> Result<Vec<String>, FsError> {
+        Ok(self.find_paths(request)?.paths)
+    }
+
+    /// As [`Filesystem::search_files`], saying also which bases' records could not be searched.
+    ///
+    /// # Errors
+    ///
+    /// As [`Filesystem::search_files`].
+    pub fn find_paths(&self, request: &SearchFilesRequest) -> Result<FoundPaths, FsError> {
+        self.authorise(&request.path)?;
+        let records = self.folder_records(&request.path)?;
+        Ok(FoundPaths {
+            paths: self.search_among(request, &records)?,
+            left_out: records.left_out().to_vec(),
+        })
+    }
+
+    /// The search of [`Filesystem::search_files`] over the disk and `records`, those below the folder searched.
+    pub(crate) fn search_among(
+        &self,
+        request: &SearchFilesRequest,
+        records: &RecordsBelow,
+    ) -> Result<Vec<String>, FsError> {
         let path = self.authorise(&request.path)?;
-        ensure_directory(path)?;
         let matcher = GlobBuilder::new(&request.pattern)
             .case_insensitive(true)
             .build()
@@ -198,7 +279,15 @@ impl Filesystem {
             .compile_matcher();
         let hidden = self.hidden(&request.path)?;
         let excludes = exclusion_matcher(path, hidden, &request.exclude_patterns)?;
-        search_walk(path, request.max_results, &matcher, &excludes)
+        let mut found = if records.is_empty() || path.is_dir() {
+            search_walk(path, &matcher, &excludes, self.passes_over_unentered)?
+        } else {
+            Vec::new()
+        };
+        add_record_matches(&mut found, records, &matcher, &excludes);
+        found.sort_by_key(|value| value.to_lowercase());
+        found.truncate(request.max_results);
+        Ok(found)
     }
 
     /// Lists every regular file under a directory as a sorted, `/`-separated path relative to it. Directories, symlinks,
@@ -211,9 +300,21 @@ impl Filesystem {
     /// `max_files`.
     pub fn list_files(&self, request: &ListFilesRequest) -> Result<Vec<String>, FsError> {
         let path = self.authorise(&request.path)?;
-        ensure_directory(path)?;
+        let records = self.folder_records(&request.path)?;
         let excludes = exclusion_matcher(path, self.hidden(&request.path)?, &[])?;
-        file_walk(path, request.max_files, &excludes)
+        let mut files = if records.is_empty() || path.is_dir() {
+            file_walk(path, request.max_files, &excludes)?
+        } else {
+            Vec::new()
+        };
+        add_record_files(&mut files, &records, &excludes);
+        if files.len() > request.max_files {
+            return Err(FsError::TooManyFiles {
+                path: path.to_path_buf(),
+                maximum: request.max_files,
+            });
+        }
+        Ok(files)
     }
 
     /// Confirms `path` names an existing directory inside the vault, reading no content and listing nothing.
@@ -223,7 +324,58 @@ impl Filesystem {
     /// Returns [`FsError::NotFound`] for a missing path, [`FsError::NotDirectory`] for one that is not a directory,
     /// and [`FsError::OutsideRoot`] for one outside the configured roots.
     pub fn require_directory(&self, path: &VaultPath) -> Result<(), FsError> {
-        ensure_directory(self.authorise(path)?)
+        self.authorise(path)?;
+        self.folder_records(path).map(|_| ())
+    }
+
+    /// Confirms `path`, already authorised, is a directory on disk or a folder records lie below, and returns the
+    /// records below it.
+    fn folder_records(&self, path: &VaultPath) -> Result<RecordsBelow, FsError> {
+        self.refuse_record_as_folder(path)?;
+        if let Some(store) = &self.records {
+            store
+                .check_folder(path)
+                .map_err(|error| FsError::from(RecordFailure { path, error }))?;
+        }
+        let records = self.records_below(path)?;
+        confirm_folder(path, &records)?;
+        Ok(records)
+    }
+
+    /// Refuses a record, which is a file, where a folder was asked for.
+    pub(crate) fn refuse_record_as_folder(&self, path: &VaultPath) -> Result<(), FsError> {
+        let absolute: &Path = path.into();
+        if self.record_entry(path)?.is_some() && !absolute.is_dir() {
+            return Err(FsError::NotDirectory {
+                path: absolute.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The direct children of the folder `path`, already authorised, on disk and in the record store.
+    fn listed_entries(
+        &self,
+        path: &VaultPath,
+        include_sizes: bool,
+    ) -> Result<(Vec<DirectoryEntry>, Vec<LeftOut>), FsError> {
+        // Without a store the directory read checks the path itself, so nothing is inspected twice.
+        if self.records.is_none() {
+            return Ok((directory_entries(path.into(), include_sizes)?, Vec::new()));
+        }
+        // A store that can say what one folder holds is asked for that alone, so that no base elsewhere is read, and
+        // its refusal of the folder is the listing's.
+        if let Some(store) = &self.records
+            && let Some(contents) = store
+                .list_folder(path)
+                .map_err(|error| FsError::from(RecordFailure { path, error }))?
+        {
+            let entries = self.entries_with(path, &contents, include_sizes)?;
+            return Ok((entries, contents.left_out));
+        }
+        let records = self.folder_records(path)?;
+        let entries = entries_at(path.into(), &records, "", include_sizes)?;
+        Ok((entries, records.left_out().to_vec()))
     }
 
     /// Whether `path` names an existing regular file inside the vault. A directory and a missing path are not files.
@@ -237,6 +389,9 @@ impl Filesystem {
         let absolute: &Path = path.into();
         if !self.roots.authorises(path) {
             return Ok(false);
+        }
+        if self.record_entry(path)?.is_some() {
+            return Ok(true);
         }
         match absolute.metadata() {
             Ok(metadata) => Ok(metadata.is_file()),
@@ -255,6 +410,32 @@ impl Filesystem {
     /// Returns a typed error for an unauthorised, missing, or unreadable path.
     pub fn file_info(&self, request: &FileInfoRequest) -> Result<FileInfo, FsError> {
         let path = self.authorise(&request.path)?;
+        if let Some(record) = self.record_entry(&request.path)? {
+            let maximum = self.limits(&request.path)?.max_read_bytes;
+            return Ok(FileInfo {
+                path: request.path.portable_relative(),
+                kind: EntryKind::File,
+                size: record.size,
+                // A file's times are in UTC, so a record's are given so too.
+                created: Some(record.created.to_offset(UtcOffset::UTC)),
+                modified: Some(record.modified.to_offset(UtcOffset::UTC)),
+                accessed: None,
+                readonly: false,
+                content_hash: (record.size <= maximum).then_some(record.content_hash),
+            });
+        }
+        if self.is_record_folder(&request.path)? {
+            return Ok(FileInfo {
+                path: request.path.portable_relative(),
+                kind: EntryKind::Directory,
+                size: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                readonly: false,
+                content_hash: None,
+            });
+        }
         let file_metadata = metadata(path)?;
         let kind = if file_metadata.is_dir() {
             EntryKind::Directory
@@ -354,11 +535,46 @@ fn directory_entries(path: &Path, include_sizes: bool) -> Result<Vec<DirectoryEn
             modified: item_metadata.modified().ok().map(OffsetDateTime::from),
         });
     }
-    entries.sort_by(|left, right| match (left.kind, right.kind) {
+    entries.sort_by(listing_order);
+    Ok(entries)
+}
+
+/// Confirms `path` is a directory on disk, unless `records` lie below it and nothing is on disk there.
+pub(crate) fn confirm_folder(path: &VaultPath, records: &RecordsBelow) -> Result<(), FsError> {
+    let absolute: &Path = path.into();
+    if records.is_empty() || !matches!(absolute.try_exists(), Ok(false)) {
+        ensure_directory(absolute)?;
+    }
+    Ok(())
+}
+
+/// Directories before files, each by name.
+fn listing_order(left: &DirectoryEntry, right: &DirectoryEntry) -> Ordering {
+    match (left.kind, right.kind) {
         (EntryKind::Directory, EntryKind::File) => Ordering::Less,
         (EntryKind::File, EntryKind::Directory) => Ordering::Greater,
         _ => left.name.cmp(&right.name),
-    });
+    }
+}
+
+/// The direct children of `directory`, which lies at `relative` within the folder `records` were listed below. A
+/// folder that exists only for its records has nothing on disk to read.
+fn entries_at(
+    directory: &Path,
+    records: &RecordsBelow,
+    relative: &str,
+    include_sizes: bool,
+) -> Result<Vec<DirectoryEntry>, FsError> {
+    if records.is_empty() {
+        return directory_entries(directory, include_sizes);
+    }
+    let disk = if records.holds_folder(relative) && matches!(directory.try_exists(), Ok(false)) {
+        Vec::new()
+    } else {
+        directory_entries(directory, include_sizes)?
+    };
+    let mut entries = records.merge(relative, disk, include_sizes);
+    entries.sort_by(listing_order);
     Ok(entries)
 }
 
@@ -423,7 +639,7 @@ impl HiddenPaths {
     }
 }
 
-fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Result<Gitignore, FsError> {
+pub(crate) fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Result<Gitignore, FsError> {
     let mut builder = GitignoreBuilder::new(root);
     for fixed in hidden {
         builder
@@ -447,7 +663,7 @@ fn exclusion_matcher(root: &Path, hidden: &[String], patterns: &[String]) -> Res
     })
 }
 
-fn is_excluded(excludes: &Gitignore, relative: &Path, is_directory: bool) -> bool {
+pub(crate) fn is_excluded(excludes: &Gitignore, relative: &Path, is_directory: bool) -> bool {
     let direct = excludes.matched_path_or_any_parents(relative, is_directory).is_ignore();
     direct
         || (is_directory
@@ -456,47 +672,113 @@ fn is_excluded(excludes: &Gitignore, relative: &Path, is_directory: bool) -> boo
                 .is_ignore())
 }
 
-fn tree_node(
-    root: &Path,
-    current: &Path,
-    depth: usize,
+/// One tree request's fixed inputs.
+struct TreeWalk<'a> {
+    root: &'a Path,
     max_depth: usize,
-    excludes: &Gitignore,
-) -> Result<TreeNode, FsError> {
-    let current_metadata = metadata(current)?;
-    let kind = if current_metadata.is_dir() {
-        EntryKind::Directory
-    } else {
-        EntryKind::File
-    };
-    let name = current.file_name().map_or_else(
-        || current.to_string_lossy().into_owned(),
-        |value| value.to_string_lossy().into_owned(),
-    );
-    let children = if kind == EntryKind::Directory && depth < max_depth {
-        let mut nodes = Vec::new();
-        for entry in directory_entries(current, false)? {
-            let child = current.join(&entry.name);
-            let relative = child.strip_prefix(root).map_err(|source| FsError::PrefixMismatch {
-                path: child.clone(),
-                source,
-            })?;
-            if !is_excluded(excludes, relative, entry.kind == EntryKind::Directory) {
-                nodes.push(tree_node(root, &child, depth + 1, max_depth, excludes)?);
+    excludes: Gitignore,
+    records: RecordsBelow,
+}
+
+impl TreeWalk<'_> {
+    fn node(&self, current: &Path, depth: usize) -> Result<TreeNode, FsError> {
+        // What a record here would be known by, composed only where there are records to look it up among.
+        let relative = if self.records.is_empty() {
+            String::new()
+        } else {
+            current
+                .strip_prefix(self.root)
+                .map(forward_slash_display)
+                .map_err(|source| FsError::PrefixMismatch {
+                    path: current.to_path_buf(),
+                    source,
+                })?
+        };
+        let record_folder = self.records.holds_folder(&relative) && matches!(current.try_exists(), Ok(false));
+        let kind = if self.records.file(&relative).is_some() && !current.is_dir() {
+            EntryKind::File
+        } else if record_folder || metadata(current)?.is_dir() {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        };
+        let name = current.file_name().map_or_else(
+            || current.to_string_lossy().into_owned(),
+            |value| value.to_string_lossy().into_owned(),
+        );
+        let children = if kind == EntryKind::Directory && depth < self.max_depth {
+            let mut nodes = Vec::new();
+            for entry in entries_at(current, &self.records, &relative, false)? {
+                let child = current.join(&entry.name);
+                let relative = child
+                    .strip_prefix(self.root)
+                    .map_err(|source| FsError::PrefixMismatch {
+                        path: child.clone(),
+                        source,
+                    })?;
+                if !is_excluded(&self.excludes, relative, entry.kind == EntryKind::Directory) {
+                    nodes.push(self.node(&child, depth + 1)?);
+                }
             }
-        }
-        Some(nodes)
-    } else {
-        None
-    };
-    Ok(TreeNode { name, kind, children })
+            Some(nodes)
+        } else {
+            None
+        };
+        Ok(TreeNode {
+            name,
+            kind,
+            children,
+            left_out: Vec::new(),
+        })
+    }
+}
+
+/// Adds the records, and the folders above them, that match and are not already among `found`.
+fn add_record_matches(found: &mut Vec<String>, records: &RecordsBelow, matcher: &GlobMatcher, excludes: &Gitignore) {
+    if records.is_empty() {
+        return;
+    }
+    let held: HashSet<&str> = found.iter().map(String::as_str).collect();
+    let files = records.files().map(|(path, _)| (path, false));
+    let folders = records.folders().into_iter().map(|path| (path, true));
+    let added: Vec<String> = files
+        .chain(folders)
+        .filter(|(path, is_directory)| {
+            !held.contains(path) && !is_excluded(excludes, Path::new(path), *is_directory) && matcher.is_match(path)
+        })
+        .map(|(path, _)| path.to_owned())
+        .collect();
+    found.extend(added);
+}
+
+/// Adds the records that are not already among `files`, keeping the whole sorted.
+fn add_record_files(files: &mut Vec<String>, records: &RecordsBelow, excludes: &Gitignore) {
+    if records.is_empty() {
+        return;
+    }
+    let mut all: BTreeSet<String> = std::mem::take(files).into_iter().collect();
+    all.extend(
+        records
+            .files()
+            .filter(|(path, _)| !is_excluded(excludes, Path::new(path), false))
+            .map(|(path, _)| path.to_owned()),
+    );
+    files.extend(all);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many relative paths this thread has composed, for tests of what a walk costs.
+    static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Renders a relative path using forward slashes regardless of platform,
 /// matching this vault's documented relative-path convention: `to_string_
 /// lossy` alone would leak the native separator (`\` on Windows), which a
 /// caller comparing or storing these strings across platforms must not see.
-fn forward_slash_display(relative: &Path) -> String {
+pub(crate) fn forward_slash_display(relative: &Path) -> String {
+    #[cfg(test)]
+    COMPOSED.set(COMPOSED.get() + 1);
     relative
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -506,16 +788,24 @@ fn forward_slash_display(relative: &Path) -> String {
 
 fn search_walk(
     root: &Path,
-    maximum: usize,
     matcher: &GlobMatcher,
     excludes: &Gitignore,
+    passes_over_unentered: bool,
 ) -> Result<Vec<String>, FsError> {
     let mut found_paths = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false).into_iter().skip(1) {
-        let entry = entry.map_err(|source| FsError::WalkDirectory {
-            path: root.to_path_buf(),
-            source,
-        })?;
+    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
+        let entry = match entry {
+            Ok(entry) if entry.depth() == 0 => continue,
+            Ok(entry) => entry,
+            Err(source) if passes_over_unentered && is_unseen(&source) => continue,
+            Err(source) => {
+                return Err(FsError::WalkDirectory {
+                    path: root.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let relative = entry
             .path()
             .strip_prefix(root)
@@ -524,15 +814,27 @@ fn search_walk(
                 source,
             })?;
         if is_excluded(excludes, relative, entry.file_type().is_dir()) {
+            // A folder nothing is read from is one whose permissions do not matter.
+            if passes_over_unentered && entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
             continue;
         }
         if matcher.is_match(relative) {
             found_paths.push(forward_slash_display(relative));
         }
     }
-    found_paths.sort_by_key(|value| value.to_lowercase());
-    found_paths.truncate(maximum);
     Ok(found_paths)
+}
+
+/// Whether a walk failed only at a directory that may not be read, or an entry removed while it was under way.
+fn is_unseen(failure: &walkdir::Error) -> bool {
+    failure.io_error().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 fn file_walk(root: &Path, maximum: usize, excludes: &Gitignore) -> Result<Vec<String>, FsError> {
@@ -543,16 +845,7 @@ fn file_walk(root: &Path, maximum: usize, excludes: &Gitignore) -> Result<Vec<St
             Ok(entry) => entry,
             // A directory that may not be read, or an entry removed while the walk was under way, is left out of the
             // listing. It is not a reason to fail the whole vault.
-            Err(source)
-                if source.io_error().is_some_and(|error| {
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-                    )
-                }) =>
-            {
-                continue;
-            }
+            Err(source) if is_unseen(&source) => continue,
             Err(source) => {
                 return Err(FsError::WalkDirectory {
                     path: root.to_path_buf(),

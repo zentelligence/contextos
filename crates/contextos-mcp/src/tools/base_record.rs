@@ -14,6 +14,7 @@ use contextos_obsidian::{
 };
 use serde_json::{Map, Value};
 
+use crate::record_store::VaultRecords;
 use crate::server::WarningMessages;
 use crate::tool_error::ToolError;
 use crate::tools::base_record_template::{EVERY_SERIES, TemplateReader, TemplateSpec, TemplateVault};
@@ -35,6 +36,8 @@ pub(crate) struct RecordCreateRequest<'a> {
     /// Fields whose values together must not already be held by a record in the base's scope.
     pub(crate) unique_fields: Option<UniqueFields>,
     pub(crate) timestamp: &'a str,
+    /// The records of SQLite bases.
+    pub(crate) records: &'a VaultRecords,
 }
 
 /// The most fields one uniqueness key may name.
@@ -292,7 +295,12 @@ fn query_scope(
         ),
     );
     let definition = QueryDefinition::from_inline(&definition)?;
-    base_query::run(filesystem, roots, root_id, &definition, QueryFormat::Json, &[])
+    let outcome = base_query::run(filesystem, roots, root_id, &definition, QueryFormat::Json, &[])?;
+    // What is settled here (a key, an id, a unique field) is settled over every record or not at all.
+    match outcome.left_out {
+        Some(error) => Err(error.into()),
+        None => Ok(outcome),
+    }
 }
 
 /// Whether `id` already exists anywhere within `base_document`'s own declared scope. `id` uniqueness is otherwise
@@ -487,6 +495,19 @@ fn settle_key(
     })
 }
 
+/// Refuses a record path something already holds.
+pub(crate) fn refuse_existing(filesystem: &Filesystem, note_path: &VaultPath) -> Result<(), ToolError> {
+    match filesystem.file_info(&FileInfoRequest {
+        path: note_path.clone(),
+    }) {
+        Ok(_) => Err(ToolError::Invalid(
+            "base_record_create will not overwrite an existing note; choose a different filename",
+        )),
+        Err(FsError::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// How many times a reservation is attempted against a sidecar another process keeps changing before the call
 /// gives up with the conflict.
 const RESERVATION_ATTEMPTS: usize = 3;
@@ -650,18 +671,9 @@ fn reserve_key<W: WritesVault<Error = FsError>>(
         } = settle_key(filesystem, request, target.base_document, sidecar)?;
         let note_filename = resolve_filename(request.filename, key.as_deref())?;
         let note_path = note_path_in(request, target.folder, &note_filename)?;
+        request.records.check_placement(&request.base_path, &note_path)?;
         // Refused before anything is reserved, so the commonest reason a note cannot be written leaves no gap.
-        match filesystem.file_info(&FileInfoRequest {
-            path: note_path.clone(),
-        }) {
-            Ok(_) => {
-                return Err(ToolError::Invalid(
-                    "base_record_create will not overwrite an existing note; choose a different filename",
-                ));
-            }
-            Err(FsError::NotFound { .. }) => {}
-            Err(error) => return Err(error.into()),
-        }
+        refuse_existing(filesystem, &note_path)?;
 
         let frontmatter = stamp_fixed_fields(filesystem, request, &sidecar, target.sidecar_path)?;
         let entity = entities.entity_of(&note_path);
@@ -730,6 +742,12 @@ pub(crate) fn create_record<W: WritesVault<Error = FsError>>(
     writes: &W,
     request: &RecordCreateRequest<'_>,
 ) -> Result<RecordCreateOutcome, ToolError> {
+    // Under the write lock: a base that has come to declare SQLite takes its notes before a key is assigned.
+    request
+        .records
+        .settle_base(&request.base_path)
+        .map_err(contextos_core::RecordStoreError::from)?;
+    request.records.check_base(&request.base_path)?;
     let base_source = filesystem.read_text(&contextos_fs::ReadTextRequest {
         path: request.base_path.clone(),
         limit: None,
@@ -755,23 +773,23 @@ pub(crate) fn create_record<W: WritesVault<Error = FsError>>(
         )?;
     }
 
+    let target = ReservationTarget {
+        base_document: &base_document,
+        folder: &folder,
+        sidecar_path: &sidecar_path,
+        base_stem,
+        base_stamp: base_stamp.as_deref(),
+    };
+    // A base that keeps its records in SQLite has its keys counted there, so its sidecar is not advanced.
+    if request.records.keeps_in_sqlite(&request.base_path)? {
+        return base_record_stored::create(filesystem, writes, request, &target);
+    }
     let Reservation {
         key,
         note_path,
         note,
         sidecar_warnings,
-    } = reserve_key(
-        filesystem,
-        writes,
-        request,
-        &ReservationTarget {
-            base_document: &base_document,
-            folder: &folder,
-            sidecar_path: &sidecar_path,
-            base_stem,
-            base_stamp: base_stamp.as_deref(),
-        },
-    )?;
+    } = reserve_key(filesystem, writes, request, &target)?;
 
     let note_result = writes
         .persist(&WriteMutation {
@@ -796,6 +814,9 @@ pub(crate) fn create_record<W: WritesVault<Error = FsError>>(
         sidecar_warnings,
     })
 }
+
+#[path = "base_record_stored.rs"]
+mod base_record_stored;
 
 #[cfg(test)]
 #[path = "base_record_test.rs"]

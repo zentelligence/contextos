@@ -1,14 +1,16 @@
 use std::path::Path;
 
 use contextos_core::{
-    Clock, ENTITIES_PATH, EntitiesFile, EntityRoster, ListsVault, MaintainsIndexes, MoveMutation, MovesVault,
-    NoCreationReports, OperationEvent, OperationWarning, Origin, ReadsVault, ReportsCreation, RoutesOperations,
-    SystemClock, VaultChildInput, VaultEntry, VaultEntryKind, VaultPath, VaultPathInput, VaultRoot, VaultRootId,
-    VaultSet, WriteMutation, WritesVault, frontmatter_timestamp,
+    Clock, ENTITIES_PATH, EntitiesFile, EntityRoster, EntriesIn, FolderListing, FolderWalk, ListsVault,
+    MaintainsIndexes, MoveMutation, MovesVault, NoCreationReports, OperationEvent, OperationWarning, Origin,
+    ReadsVault, ReportsCreation, RoutesOperations, SystemClock, VaultChildInput, VaultEntry, VaultEntryKind, VaultPath,
+    VaultPathInput, VaultRoot, VaultRootId, VaultSet, WriteMutation, WritesVault, frontmatter_timestamp,
 };
 
 use crate::document::{IndexDocument, IndexReconcileInput};
-use crate::entry::{IndexEntry, IndexEntryKind, IndexSummary, IndexSummaryInput, IndexTitle, IndexTitleInput};
+use crate::entry::{
+    EntryFields, IndexEntry, IndexEntryKind, IndexSummary, IndexSummaryInput, IndexTitle, IndexTitleInput,
+};
 use crate::error::{IndexError, IndexServiceError};
 use crate::folder_index::is_folder_index;
 use crate::frontmatter::{IndexFrontmatterInput, IndexRepairAction, UpdatedStamp, needs_creation_date};
@@ -25,6 +27,8 @@ pub struct IndexRebuildResult {
     pub repairs: Vec<IndexRepair>,
     /// Non-fatal conditions found along the way, such as an index whose frontmatter had to be left as found.
     pub warnings: Vec<IndexWarning>,
+    /// How many indexes were left as they were because records of their folder cannot be read, each also warned of.
+    pub indexes_left: usize,
 }
 
 /// One non-fatal condition met while rebuilding a managed index.
@@ -59,6 +63,7 @@ struct RebuildState {
     indexes_updated: usize,
     indexes_created: usize,
     skipped: usize,
+    indexes_left: usize,
     events: Vec<OperationEvent>,
     repairs: Vec<IndexRepair>,
     warnings: Vec<IndexWarning>,
@@ -101,6 +106,7 @@ impl From<RebuildState> for IndexRebuildResult {
             events: value.events,
             repairs: value.repairs,
             warnings: value.warnings,
+            indexes_left: value.indexes_left,
         }
     }
 }
@@ -265,27 +271,43 @@ where
     ) -> Result<(), IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
         let dry_run = pass.options.dry_run;
         state.directories_scanned = state.directories_scanned.saturating_add(1);
-        let mut listing = self.reader.list(directory).map_err(IndexServiceError::Read)?;
+        let mut listing = self.listing(directory)?;
         let mut moved = Vec::new();
-        let has_legacy = self.migrate_legacy_index(directory, &listing, &mut moved, dry_run, &pass.writes_as)?;
+        let unread = listing.unread.take();
+        let has_legacy = unread.is_none()
+            && self.migrate_legacy_index(directory, &listing.entries, &mut moved, dry_run, &pass.writes_as)?;
         for event in moved {
             Self::route_written(state, pass, &event);
             state.events.push(event);
         }
         if has_legacy && !dry_run {
-            listing = self.reader.list(directory).map_err(IndexServiceError::Read)?;
+            listing = self.listing(directory)?;
         }
+        let sealed = self.roots.entries_in(directory);
         state.skipped = state.skipped.saturating_add(
             listing
+                .entries
                 .iter()
-                .filter(|entry| self.is_config_excluded(directory, entry))
+                .filter(|entry| self.is_config_excluded(directory, sealed, entry))
                 .count(),
         );
-        let visible = listing
-            .into_iter()
-            .filter(|entry| self.includes(directory, entry))
-            .collect::<Vec<_>>();
-        match self.persist_directory(directory, &visible, state, pass, has_legacy)? {
+        listing.entries.retain(|entry| self.includes(directory, sealed, entry));
+        // Records that cannot be read are not gone, so nothing their folder's index says of them is touched.
+        let written = match unread {
+            Some(error) => {
+                state.indexes_left = state.indexes_left.saturating_add(1);
+                state.warnings.push(IndexWarning {
+                    path: self.child_path(directory, "index.md")?.portable_relative(),
+                    message: format!(
+                        "{}: left as it is, since the records of this folder cannot be read: {error}",
+                        error.code()
+                    ),
+                });
+                IndexWrite::Unchanged
+            }
+            None => self.persist_directory(directory, &listing, state, pass, has_legacy)?,
+        };
+        match written {
             IndexWrite::Unchanged => {}
             IndexWrite::Created => {
                 state.indexes_created = state.indexes_created.saturating_add(1);
@@ -294,7 +316,8 @@ where
                 state.indexes_updated = state.indexes_updated.saturating_add(1);
             }
         }
-        for entry in visible.iter().filter(|entry| entry.kind == VaultEntryKind::Directory) {
+        let folders = listing.entries.iter();
+        for entry in folders.filter(|entry| entry.kind == VaultEntryKind::Directory) {
             let child = self.child_path(directory, &entry.name)?;
             self.rebuild_directory(&child, state, pass)?;
         }
@@ -304,7 +327,7 @@ where
     fn persist_directory(
         &self,
         directory: &VaultPath,
-        entries: &[VaultEntry],
+        listing: &FolderListing,
         state: &mut RebuildState,
         pass: &Pass<'_>,
         legacy_preview: bool,
@@ -322,10 +345,7 @@ where
             .map_err(IndexServiceError::Read)?;
         let existing_source = existing.as_ref().map(|text| text.content.as_str());
         let directory_path = directory.portable_relative();
-        let mut rows = Vec::with_capacity(entries.len());
-        for entry in entries.iter().filter(|entry| entry.name != "index.md") {
-            rows.push(self.build_index_entry(directory, entry)?);
-        }
+        let rows = self.index_rows(directory, listing)?;
         let directory_name = directory
             .relative()
             .file_name()
@@ -413,6 +433,46 @@ where
         })
     }
 
+    /// The direct children of `directory`, with what was read of its records along with them.
+    fn listing(
+        &self,
+        directory: &VaultPath,
+    ) -> Result<FolderListing, IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
+        self.reader.list_with_fields(directory).map_err(IndexServiceError::Read)
+    }
+
+    /// The managed row of each entry of `directory`.
+    fn index_rows(
+        &self,
+        directory: &VaultPath,
+        listing: &FolderListing,
+    ) -> Result<Vec<IndexEntry>, IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
+        let walk = self.reader.walk_folder(directory);
+        listing
+            .entries
+            .iter()
+            .filter(|entry| entry.name != "index.md")
+            .map(|entry| {
+                let record = (entry.kind == VaultEntryKind::File)
+                    .then(|| listing.fields.get(&entry.name))
+                    .flatten();
+                match record {
+                    Some(fields) => Ok(IndexEntry {
+                        name: entry.name.clone(),
+                        kind: IndexEntryKind::File,
+                        title: <&str>::from(&IndexTitle::from(EntryFields {
+                            filename: &entry.name,
+                            frontmatter: Some(fields),
+                        }))
+                        .to_owned(),
+                        suggested_summary: <&str>::from(&IndexSummary::from(fields)).to_owned(),
+                    }),
+                    None => self.build_index_entry(directory, entry, &walk),
+                }
+            })
+            .collect()
+    }
+
     /// Notes one write this rebuild made for routing, handing a full batch to the router as it fills.
     fn route_written(state: &mut RebuildState, pass: &Pass<'_>, event: &OperationEvent) {
         if pass.router.is_none() {
@@ -453,6 +513,7 @@ where
         &self,
         directory: &VaultPath,
         entry: &VaultEntry,
+        walk: &FolderWalk,
     ) -> Result<IndexEntry, IndexServiceError<<R as ReadsVault>::Error, <W as WritesVault>::Error>> {
         let is_markdown = Path::new(&entry.name)
             .extension()
@@ -462,7 +523,7 @@ where
             VaultEntryKind::File if is_markdown => {
                 let child = self.child_path(directory, &entry.name)?;
                 self.reader
-                    .read_optional_text(&child)
+                    .read_optional_text_in(walk, &child)
                     .map_err(IndexServiceError::Read)?
                     .map(|text| text.content)
             }
@@ -544,15 +605,20 @@ where
         };
         let mut state = RebuildState::default();
         for directory in directories {
-            let mut listing = self.reader.list(&directory).map_err(IndexServiceError::Read)?;
-            if self.migrate_legacy_index(&directory, &listing, &mut state.events, false, &pass.writes_as)? {
-                listing = self.reader.list(&directory).map_err(IndexServiceError::Read)?;
+            let mut listing = self.listing(&directory)?;
+            if let Some(error) = &listing.unread {
+                tracing::warn!(
+                    code = error.code(),
+                    "a managed index was left as it is, since its folder's records cannot be read"
+                );
+                continue;
             }
-            let visible = listing
-                .into_iter()
-                .filter(|entry| self.includes(&directory, entry))
-                .collect::<Vec<_>>();
-            self.persist_directory(&directory, &visible, &mut state, &pass, false)?;
+            if self.migrate_legacy_index(&directory, &listing.entries, &mut state.events, false, &pass.writes_as)? {
+                listing = self.listing(&directory)?;
+            }
+            let sealed = self.roots.entries_in(&directory);
+            listing.entries.retain(|entry| self.includes(&directory, sealed, entry));
+            self.persist_directory(&directory, &listing, &mut state, &pass, false)?;
         }
         if !state.warnings.is_empty() {
             tracing::warn!(
@@ -563,8 +629,8 @@ where
         Ok(state.events)
     }
 
-    fn includes(&self, directory: &VaultPath, entry: &VaultEntry) -> bool {
-        if entry.name.starts_with('.') || is_folder_index(&entry.name) {
+    fn includes(&self, directory: &VaultPath, sealed: EntriesIn<'_>, entry: &VaultEntry) -> bool {
+        if entry.name.starts_with('.') || is_folder_index(&entry.name) || sealed.seals(&entry.name) {
             return false;
         }
         let relative = directory.relative().join(&entry.name);
@@ -574,8 +640,11 @@ where
         })
     }
 
-    fn is_config_excluded(&self, directory: &VaultPath, entry: &VaultEntry) -> bool {
+    fn is_config_excluded(&self, directory: &VaultPath, sealed: EntriesIn<'_>, entry: &VaultEntry) -> bool {
         let relative = directory.relative().join(&entry.name);
+        if sealed.seals(&entry.name) {
+            return true;
+        }
         self.excluded.iter().any(|excluded| {
             let excluded = Path::new(excluded);
             relative == excluded || relative.starts_with(excluded)

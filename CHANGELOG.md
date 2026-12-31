@@ -8,6 +8,19 @@ Entries summarise each change; `docs/` holds the detail of current behaviour. Th
 
 ## [Unreleased]
 
+### Added
+
+- A base can keep its records in SQLite instead of notes: its sidecar declares `primary: sqlite` and names a `template` whose `columns` describe the records, and `secondary: notes` also writes each record out as a note. The records of every such base are rows of one `bases.sqlite` for each vault, and are read, written, searched, linked, and queried at the paths they would have as notes. `bases.sqlite` cannot be rebuilt like the server's other stores, so back it up. A vault with no such base has no database. See [record storage](docs/record-storage.md).
+- `[[vault]] sqlite_directory` sets the folder of `bases.sqlite`. It defaults to `~/.contextos/sqlite/<vault key>`, apart from the state directory, which may be deleted.
+- A base whose records cannot be read is never treated as though it had none. A read of it is refused with a `records/` code. `base_query` over a wider folder names each base it left out in `diagnostics`, `base_record_create` and `frontmatter_link` refuse rather than settle a key, a unique field, or an id without its records, and `vault_index_rebuild` leaves the `index.md` files of its folder as they are, with a warning. `doctor` names each base refused and why.
+- `doctor_resolve` with `path` naming one `.base` file rebuilds a lost or damaged database once you approve what it loses. The rebuild carries across the records that a damaged database still gives up in full, and otherwise uses the base's notes. `dry_run` shows what it would do.
+- File times of records are in UTC, as they are for files, in `base_query`, `fs_get_file_info`, and folder listings with sizes.
+- `fs_list_directory`, `fs_search_files`, `fs_directory_tree`, and folder resources name in `diagnostics` each base whose records they could not include. The field is left out when there is nothing to say.
+
+### Fixed
+
+- `doctor` reports on a vault that has a folder the server cannot enter. It used to stop with `doctor/unavailable`. Each check that could not look there now fails and names the folder, every other check still runs, and `doctor_resolve` changes nothing in that vault until the folder can be entered.
+
 ## [0.25.2] - 2026-12-28
 
 ### Fixed

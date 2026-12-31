@@ -6,8 +6,8 @@
 use base64::Engine;
 use contextos_core::{DeleteOutcome, MoveOutcome, PipelineResult, VaultSet, WriteOutcome};
 use contextos_fs::{
-    AllowedDirectory, Attachment, DirectoryEntry, DirectoryListing, EditFileResult, EntryKind, FileInfo, FsErrorInfo,
-    ReadManyResult, SortBy, TextEdit, TreeNode,
+    AllowedDirectory, Attachment, DirectoryEntry, DirectoryListing, EditFileResult, EntryKind, FileInfo, FoundPaths,
+    FsErrorInfo, ReadManyResult, SortBy, TextEdit, TreeNode,
 };
 use rmcp::model::ResourceContents;
 use rmcp::schemars;
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::resource_support::{optional_string_schema, optional_u64_schema, resource_uri_for};
 use crate::server::WarningMessages;
 use crate::tool_error::ToolError;
+use crate::tools::diagnostics::StructuredDiagnosticToolResult;
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct BatchErrorToolResult {
@@ -29,7 +30,7 @@ impl From<FsErrorInfo> for BatchErrorToolResult {
         Self {
             code: value.code.to_owned(),
             message: value.message,
-            remediation: value.remediation.to_owned(),
+            remediation: value.remediation,
         }
     }
 }
@@ -333,6 +334,9 @@ impl From<DirectoryEntry> for DirectoryEntryToolResult {
 pub(crate) struct DirectoryListingToolResult {
     entries: Vec<DirectoryEntryToolResult>,
     rendered: String,
+    /// Each base of records that could not be read, and so may be missing from the entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<StructuredDiagnosticToolResult>,
 }
 
 impl From<DirectoryListing> for DirectoryListingToolResult {
@@ -340,6 +344,11 @@ impl From<DirectoryListing> for DirectoryListingToolResult {
         Self {
             entries: value.entries.into_iter().map(DirectoryEntryToolResult::from).collect(),
             rendered: value.rendered,
+            diagnostics: value
+                .left_out
+                .iter()
+                .map(StructuredDiagnosticToolResult::from)
+                .collect(),
         }
     }
 }
@@ -351,6 +360,9 @@ pub(crate) struct TreeNodeToolResult {
     kind: EntryKindToolResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<Vec<Self>>,
+    /// At the root, each base of records that could not be read, and so may be missing from the tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<StructuredDiagnosticToolResult>,
 }
 
 impl From<TreeNode> for TreeNodeToolResult {
@@ -361,6 +373,11 @@ impl From<TreeNode> for TreeNodeToolResult {
             children: value
                 .children
                 .map(|children| children.into_iter().map(TreeNodeToolResult::from).collect()),
+            diagnostics: value
+                .left_out
+                .iter()
+                .map(StructuredDiagnosticToolResult::from)
+                .collect(),
         }
     }
 }
@@ -469,11 +486,21 @@ impl From<Vec<DeleteAttempt>> for DeleteToolResult {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct SearchToolResult {
     paths: Vec<String>,
+    /// Each base of records that could not be read, and so may be missing from the paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<StructuredDiagnosticToolResult>,
 }
 
-impl From<Vec<String>> for SearchToolResult {
-    fn from(value: Vec<String>) -> Self {
-        Self { paths: value }
+impl From<FoundPaths> for SearchToolResult {
+    fn from(value: FoundPaths) -> Self {
+        Self {
+            diagnostics: value
+                .left_out
+                .iter()
+                .map(StructuredDiagnosticToolResult::from)
+                .collect(),
+            paths: value.paths,
+        }
     }
 }
 

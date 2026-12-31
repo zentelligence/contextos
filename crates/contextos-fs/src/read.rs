@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use contextos_core::{ContentHash, Origin, VaultPath, VaultSet};
+use contextos_core::{ContentHash, FolderWalk, Origin, RecordStore, VaultPath, VaultSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -60,6 +60,8 @@ pub struct Filesystem {
     pub(crate) hidden: Vec<Vec<String>>,
     pub(crate) atomic_write_guard: Arc<dyn GuardsAtomicWrites>,
     pub(crate) server_owned: crate::server_owned::ServerOwnedFolders,
+    pub(crate) records: Option<Arc<dyn RecordStore>>,
+    pub(crate) passes_over_unentered: bool,
 }
 
 impl TryFrom<FilesystemConfig> for Filesystem {
@@ -96,6 +98,8 @@ impl TryFrom<FilesystemConfig> for Filesystem {
             hidden: value.hidden,
             atomic_write_guard,
             server_owned: crate::server_owned::ServerOwnedFolders::default(),
+            records: None,
+            passes_over_unentered: false,
         })
     }
 }
@@ -106,6 +110,14 @@ impl Filesystem {
     #[must_use]
     pub fn with_server_owned_folders(mut self, folders: Vec<crate::ServerOwnedFolder>) -> Self {
         self.server_owned = folders.into();
+        self
+    }
+
+    /// This adapter serving the records of `store` at their vault paths, as though each were a file there. Where a
+    /// record and a file share a path, the record is what is read and listed.
+    #[must_use]
+    pub fn with_record_store(mut self, store: Arc<dyn RecordStore>) -> Self {
+        self.records = Some(store);
         self
     }
 
@@ -217,6 +229,34 @@ pub fn mime_type_for_extension(path: &Path) -> Option<String> {
         .map(|mime| mime.essence_str().to_owned())
 }
 
+/// The attachment made of `bytes`, read from one version of the file or record at `vault_path`.
+fn attachment(vault_path: &VaultPath, bytes: Vec<u8>, size: u64, version: FileVersion) -> Attachment {
+    let path: &Path = vault_path.into();
+    let text = !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
+    // Content-sniffing (`infer`, magic bytes) is authoritative when it
+    // recognises the bytes; an extension can lie, content cannot.
+    // Most plain-text formats (JSON, YAML, Markdown, CSV, plain text)
+    // have no magic-byte signature, so `infer` correctly returns
+    // `None` for those and extension-based `mime_guess` fills the
+    // gap; the text/binary heuristic is the last resort for
+    // anything neither recognises.
+    let mime_type = infer::get(&bytes)
+        .map(|kind| kind.mime_type().to_owned())
+        .or_else(|| mime_type_for_extension(path))
+        .unwrap_or_else(|| if text { "text/plain" } else { "application/octet-stream" }.to_owned());
+    let content_hash = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
+    Attachment {
+        path: vault_path.portable_relative(),
+        vault_path: vault_path.clone(),
+        mime_type,
+        bytes,
+        text,
+        content_hash,
+        size,
+        version,
+    }
+}
+
 /// Application request for isolated reads of several files.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadManyRequest {
@@ -273,12 +313,22 @@ impl Filesystem {
                 path: path.to_path_buf(),
             });
         }
+        if let Some(record) = self.record(&request.path)? {
+            let version = crate::FileVersion::from(&record.entry);
+            let size = record.entry.size;
+            if size > maximum {
+                return Err(FsError::TooLarge {
+                    path: path.to_path_buf(),
+                    size,
+                    maximum,
+                });
+            }
+            return Ok(attachment(&request.path, record.content.into_bytes(), size, version));
+        }
         let metadata = match path.metadata() {
             Ok(metadata) => metadata,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FsError::NotFound {
-                    path: path.to_path_buf(),
-                });
+                return Err(self.absent_file(&request.path));
             }
             Err(source) => {
                 return Err(FsError::ReadMetadata {
@@ -336,29 +386,12 @@ impl Filesystem {
                 maximum,
             });
         }
-        let text = !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
-        // Content-sniffing (`infer`, magic bytes) is authoritative when it
-        // recognises the bytes; an extension can lie, content cannot.
-        // Most plain-text formats (JSON, YAML, Markdown, CSV, plain text)
-        // have no magic-byte signature, so `infer` correctly returns
-        // `None` for those and extension-based `mime_guess` fills the
-        // gap; the text/binary heuristic is the last resort for
-        // anything neither recognises.
-        let mime_type = infer::get(&bytes)
-            .map(|kind| kind.mime_type().to_owned())
-            .or_else(|| mime_type_for_extension(path))
-            .unwrap_or_else(|| if text { "text/plain" } else { "application/octet-stream" }.to_owned());
-        let content_hash = ContentHash::from(<[u8; 32]>::from(Sha256::digest(&bytes)));
-        Ok(Attachment {
-            path: request.path.portable_relative(),
-            vault_path: request.path.clone(),
-            mime_type,
+        Ok(attachment(
+            &request.path,
             bytes,
-            text,
-            content_hash,
-            size: handle_metadata.len(),
-            version: FileVersion::from(&handle_metadata),
-        })
+            handle_metadata.len(),
+            FileVersion::from(&handle_metadata),
+        ))
     }
 
     /// Returns the largest batch that can be valid across all configured roots.
@@ -416,12 +449,24 @@ impl Filesystem {
                 path: path.to_path_buf(),
             });
         }
+        if let Some(record) = self.record(&request.path)? {
+            return self.read_record_text(request, expected_version, &record);
+        }
+        self.read_file_text(request, expected_version, hook)
+    }
+
+    /// The whole or line read of the file at a path already authorised, whatever the record store holds there.
+    fn read_file_text(
+        &self,
+        request: &ReadTextRequest,
+        expected_version: Option<&FileVersion>,
+        hook: ReadHook<'_>,
+    ) -> Result<ReadTextResult, FsError> {
+        let path: &std::path::Path = (&request.path).into();
         let inspected = match path.metadata() {
             Ok(metadata) => metadata,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FsError::NotFound {
-                    path: path.to_path_buf(),
-                });
+                return Err(self.absent_file(&request.path));
             }
             Err(source) => {
                 return Err(FsError::ReadMetadata {
@@ -456,55 +501,82 @@ impl Filesystem {
                 current_version: version,
             });
         }
-        let limits = self.limits(&request.path)?;
-        if metadata.len() > limits.max_read_bytes && request.limit.is_none() {
-            return Err(FsError::TooLarge {
-                path: path.to_path_buf(),
-                size: metadata.len(),
-                maximum: limits.max_read_bytes,
-            });
-        }
-
-        let mut reader = BufReader::new(file);
-        let mut hasher = Sha256::new();
-        let mut buffer = Vec::<u8>::new();
-        let mut accumulator = ReadAccumulator::from(request.limit);
-
-        loop {
-            buffer.clear();
-            let bytes_read = reader
-                .read_until(b'\n', &mut buffer)
-                .map_err(|source| FsError::ReadContent {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            if bytes_read == 0 {
-                break;
-            }
-            hasher.update(&buffer);
-            if buffer.contains(&0) {
-                return Err(FsError::Binary {
-                    path: path.to_path_buf(),
-                });
-            }
-            let line = std::str::from_utf8(&buffer).map_err(|_| FsError::Binary {
-                path: path.to_path_buf(),
-            })?;
-            accumulator.observe(line);
-        }
-
-        let (content, line_count, truncated) = accumulator.finish();
+        self.check_read_size(request, metadata.len())?;
+        let (content, line_count, truncated, content_hash) = read_lines(BufReader::new(file), request.limit, path)?;
 
         Ok(ReadTextResult {
             content,
             line_count,
-            content_hash: ContentHash::from(<[u8; 32]>::from(hasher.finalize())),
+            content_hash,
             truncated,
             size: metadata.len(),
             created: metadata.created().ok().map(OffsetDateTime::from),
             modified: metadata.modified().ok().map(OffsetDateTime::from),
             version,
         })
+    }
+
+    /// The text read of a record, under the same version, size, and line rules as a file holding its text.
+    fn read_record_text(
+        &self,
+        request: &ReadTextRequest,
+        expected_version: Option<&FileVersion>,
+        record: &contextos_core::RecordText,
+    ) -> Result<ReadTextResult, FsError> {
+        let version = Self::record_version(&request.path, record, expected_version)?;
+        self.check_read_size(request, record.entry.size)?;
+        let (content, line_count, truncated, content_hash) =
+            read_lines(record.content.as_bytes(), request.limit, (&request.path).into())?;
+        Ok(ReadTextResult {
+            content,
+            line_count,
+            content_hash,
+            truncated,
+            size: record.entry.size,
+            created: Some(record.entry.created),
+            modified: Some(record.entry.modified),
+            version,
+        })
+    }
+
+    fn check_read_size(&self, request: &ReadTextRequest, size: u64) -> Result<(), FsError> {
+        let maximum = self.limits(&request.path)?.max_read_bytes;
+        if size > maximum && request.limit.is_none() {
+            let path: &Path = (&request.path).into();
+            return Err(FsError::TooLarge {
+                path: path.to_path_buf(),
+                size,
+                maximum,
+            });
+        }
+        Ok(())
+    }
+
+    /// What to pass to [`Filesystem::read_text_in`] while reading the files directly in `folder`: the record store is
+    /// asked about the folder once here, so that a folder it has nothing in costs no question for each file.
+    #[must_use]
+    pub fn walk_folder(&self, folder: &VaultPath) -> FolderWalk {
+        match &self.records {
+            Some(store) if store.may_hold_files_in(folder) => FolderWalk::default(),
+            _ => FolderWalk::of_plain_files(folder.clone()),
+        }
+    }
+
+    /// Reads UTF-8 text as [`Filesystem::read_text`] does, for one file of a walk of its folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Filesystem::read_text`].
+    pub fn read_text_in(&self, walk: &FolderWalk, request: &ReadTextRequest) -> Result<ReadTextResult, FsError> {
+        if !walk.reads_plainly(&request.path) {
+            return self.read_text(request);
+        }
+        self.authorise(&request.path)?;
+        match self.read_file_text(request, None, &mut |_| {}) {
+            // A note that has gone since the walk began may have become a record, so the store is asked after all.
+            Err(FsError::NotFound { .. }) => self.read_text(request),
+            read => read,
+        }
     }
 
     /// Reads a bounded batch without promoting item failures to batch failure.
@@ -547,12 +619,21 @@ impl Filesystem {
             }
         }
 
+        // Each folder is asked about once, at its first file, and the answer is dropped with the batch.
+        let mut walks: HashMap<VaultPath, FolderWalk> = HashMap::new();
         Ok(request
             .paths
             .into_iter()
             .map(|path| {
                 let display_path = path.portable_relative();
-                match self.read_text(&ReadTextRequest { path, limit: None }) {
+                let walk = match path.parent().filter(|_| self.roots.authorises(&path)) {
+                    Some(folder) => walks
+                        .entry(folder)
+                        .or_insert_with_key(|folder| self.walk_folder(folder))
+                        .clone(),
+                    None => FolderWalk::default(),
+                };
+                match self.read_text_in(&walk, &ReadTextRequest { path, limit: None }) {
                     Ok(result) => ReadManyResult {
                         path: display_path,
                         content: Some(result.content),
@@ -604,6 +685,45 @@ impl Filesystem {
                 hidden_count: self.hidden.len(),
             })
     }
+}
+
+/// Streams `reader` line by line, hashing all of it, refusing what is not text, and keeping the lines `limit` selects.
+/// Returns the selection, the number of lines, whether any were left out, and the hash of the whole.
+fn read_lines(
+    mut reader: impl BufRead,
+    limit: Option<ReadLimit>,
+    path: &Path,
+) -> Result<(String, usize, bool, ContentHash), FsError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = Vec::<u8>::new();
+    let mut accumulator = ReadAccumulator::from(limit);
+
+    loop {
+        buffer.clear();
+        let bytes_read = reader
+            .read_until(b'\n', &mut buffer)
+            .map_err(|source| FsError::ReadContent {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer);
+        if buffer.contains(&0) {
+            return Err(FsError::Binary {
+                path: path.to_path_buf(),
+            });
+        }
+        let line = std::str::from_utf8(&buffer).map_err(|_| FsError::Binary {
+            path: path.to_path_buf(),
+        })?;
+        accumulator.observe(line);
+    }
+
+    let (content, line_count, truncated) = accumulator.finish();
+    let content_hash = ContentHash::from(<[u8; 32]>::from(hasher.finalize()));
+    Ok((content, line_count, truncated, content_hash))
 }
 
 struct ReadAccumulator {

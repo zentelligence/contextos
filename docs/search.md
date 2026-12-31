@@ -82,6 +82,10 @@ A natural-language query is a common cause of the last case. Full-text search re
 
 The generic error in the last blended row is deliberate: a non-technical operator sees one consistent outcome ("search is unavailable"), and the underlying provider or configuration problem is found through the health check and the activity log rather than a provider-specific code.
 
+## Records kept in SQLite
+
+The records of a SQLite base are searched and linked like notes, at their record paths, whether or not a note exists for them, and the vault's search exclusions apply to them. While one base's records cannot be read, the indexes keep what they held for them and the rest of the vault is unaffected. See [`record-storage.md`](record-storage.md).
+
 ## The link graph
 
 The link graph reads every link form Obsidian does: wikilinks and their embeds (`[[note]]`, `![[image.png]]`) and inline Markdown links and images, with or without a title, including angle-bracketed paths, URL encoding, reference-style links with a label definition anywhere in the note, and a link to a folder (a path ending in `/`), which reaches the `index.md` inside it. Links in frontmatter count. External URLs, autolinks, raw HTML, links to a heading or block of the same note, and anything inside a code block, a code span, or a `%%comment%%` do not. A managed `index.md` contributes no links.

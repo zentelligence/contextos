@@ -1,4 +1,5 @@
 use contextos_obsidian::{FrontmatterDocument, FrontmatterError};
+use serde_json::{Map, Value};
 
 /// Filesystem kind represented by a managed index row.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,20 +50,35 @@ impl TryFrom<IndexTitleInput<'_>> for IndexTitle {
     type Error = FrontmatterError;
 
     fn try_from(value: IndexTitleInput<'_>) -> Result<Self, Self::Error> {
-        if let Some(source) = value.source {
-            let document = FrontmatterDocument::try_from(source)?;
-            let title = document
-                .frontmatter()
-                .get("title")
-                .and_then(|property| property.as_str())
-                .map(str::trim)
-                .filter(|title| !title.is_empty());
-            if let Some(title) = title {
-                return Ok(Self(title.to_owned()));
-            }
+        let document = value.source.map(FrontmatterDocument::try_from).transpose()?;
+        Ok(Self::from(EntryFields {
+            filename: value.filename,
+            frontmatter: document.as_ref().map(FrontmatterDocument::frontmatter),
+        }))
+    }
+}
+
+/// An entry's name and the frontmatter it has, when it has any.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryFields<'a> {
+    pub(crate) filename: &'a str,
+    pub(crate) frontmatter: Option<&'a Map<String, Value>>,
+}
+
+impl From<EntryFields<'_>> for IndexTitle {
+    fn from(value: EntryFields<'_>) -> Self {
+        let title = value
+            .frontmatter
+            .and_then(|frontmatter| frontmatter.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        match title {
+            Some(title) => Self(title.to_owned()),
+            None => Self(directory_title(
+                value.filename.strip_suffix(".md").unwrap_or(value.filename),
+            )),
         }
-        let stem = value.filename.strip_suffix(".md").unwrap_or(value.filename);
-        Ok(Self(directory_title(stem)))
     }
 }
 
@@ -76,19 +92,19 @@ impl TryFrom<IndexSummaryInput<'_>> for IndexSummary {
     type Error = FrontmatterError;
 
     fn try_from(value: IndexSummaryInput<'_>) -> Result<Self, Self::Error> {
-        let Some(source) = value.source else {
-            return Ok(Self(String::new()));
-        };
-        let document = FrontmatterDocument::try_from(source)?;
-        for field in ["description", "summary", "excerpt"] {
-            if let Some(text) = document.frontmatter().get(field).and_then(|property| property.as_str()) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return Ok(Self(trimmed.to_owned()));
-                }
-            }
-        }
-        Ok(Self(String::new()))
+        let document = value.source.map(FrontmatterDocument::try_from).transpose()?;
+        Ok(document.map_or_else(|| Self(String::new()), |document| Self::from(document.frontmatter())))
+    }
+}
+
+impl From<&Map<String, Value>> for IndexSummary {
+    fn from(frontmatter: &Map<String, Value>) -> Self {
+        let summary = ["description", "summary", "excerpt"]
+            .iter()
+            .filter_map(|field| frontmatter.get(*field).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|text| !text.is_empty());
+        Self(summary.unwrap_or_default().to_owned())
     }
 }
 

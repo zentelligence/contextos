@@ -98,11 +98,18 @@ resources_list_include = [
   "templates/**",
 ]
 
-# Optional override for derived state storage.
-# - null/unset: platform app-data location (recommended)
+# Optional override for where the vault's derived state is stored. All of it can be deleted and rebuilt.
+# - null/unset: a folder under ~/.contextos keyed to the vault's path (recommended)
 # - relative path: resolved from vault root
 # - absolute path: used as-is
 state_directory = "/absolute/path/to/derived-state"
+
+# Optional override for where bases.sqlite is stored: the records of bases kept in SQLite (see record-storage.md).
+# It is the only full copy of those records, so never delete it, and back it up separately.
+# - null/unset: a folder under ~/.contextos/sqlite keyed to the vault's path (recommended)
+# - relative path: resolved from vault root
+# - absolute path: used as-is; it cannot be in a state directory, or shared by two vaults
+sqlite_directory = "/absolute/path/to/sqlite"
 
 [vault.limits]
 max_read_mb = 5

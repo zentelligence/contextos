@@ -134,6 +134,28 @@ fn record_conformance_is_labelled_record_conformance_on_the_vault_health_page() 
 }
 
 #[test]
+fn every_record_database_check_has_a_plain_name_among_the_content_checks() {
+    for (code, label) in [
+        ("record_databases", "Record databases"),
+        ("record_database_missing", "Record database missing"),
+        ("record_database_damaged", "Record database damaged"),
+        ("record_database_unreadable", "Record database unreadable"),
+        ("record_database_shared", "Base copied with its record database"),
+        ("record_sidecar_stranded", "Sidecar without its base"),
+        ("record_database_unnamed", "Record database not named by its base"),
+        ("record_database_location", "Record database kept in the wrong folder"),
+        ("record_folder_changed", "Records outside their base's folder"),
+        ("record_import_incomplete", "Notes not yet in the record database"),
+        ("record_database_unused", "Record database no base uses"),
+        ("record_base_refused", "Record base refused"),
+    ] {
+        let kind = CheckKind::from(code);
+        assert_eq!(kind.label(), label);
+        assert_eq!(kind.group(), CheckGroup::Content, "{code}");
+    }
+}
+
+#[test]
 fn the_retired_base_property_kind_is_no_longer_named_and_is_shown_under_its_own_code() {
     let kind = CheckKind::from("base_property");
     assert_eq!(kind, CheckKind::Unrecognised("base_property".to_owned()));

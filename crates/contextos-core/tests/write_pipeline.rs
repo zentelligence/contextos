@@ -39,6 +39,7 @@ impl AppliesMutations for RecordingAdapter {
         Ok(MoveOutcome {
             source: request.source.clone(),
             destination: request.destination.clone(),
+            companion: None,
         })
     }
 
@@ -47,6 +48,7 @@ impl AppliesMutations for RecordingAdapter {
             path: request.path.clone(),
             deleted: true,
             trashed: false,
+            warnings: Vec::new(),
         })
     }
 

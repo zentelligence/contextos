@@ -11,17 +11,23 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use contextos_core::{VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet};
-use contextos_fs::{Filesystem, ReadTextRequest, SearchFilesRequest};
-use contextos_obsidian::{
-    FileMetadata, FrontmatterDocument, LinkCollection, QueryDefinition, QueryFormat, RowContext, ScanRootHint, SortKey,
-    compare_values, evaluate_filters, records_folder, render, resolve_property, resolve_row, scan_root_hint,
-    validate_filters,
+use contextos_core::{
+    FolderWalk, LeftOut, RecordStoreError, VaultChildInput, VaultPath, VaultPathInput, VaultRootId, VaultSet,
 };
-use contextos_search::{SearchError, VaultSearchService};
+use contextos_fs::{Filesystem, FolderSearch, FsError, ReadTextRequest, SearchFilesRequest};
+use contextos_obsidian::{
+    QueryDefinition, QueryFormat, ScanRootHint, SortKey, compare_values, evaluate_filters, records_folder, render,
+    resolve_property, resolve_row, scan_root_hint, validate_filters,
+};
+use contextos_search::VaultSearchService;
 use serde_json::{Map, Value};
 
 use crate::tool_error::ToolError;
+
+use self::row::{BodyUses, CandidateSource, MatchedRow, Note, load_row};
+
+#[path = "base_query_row.rs"]
+mod row;
 
 /// The `file.*` property name that, alone among the documented set,
 /// structurally requires the link graph (backlinks cannot be derived from
@@ -55,7 +61,7 @@ pub(crate) fn references_file_backlinks(definition: &QueryDefinition) -> bool {
 /// enumeration order (lexicographic ascending), before either the filter
 /// or the caller's own `sort` ran. Enumeration order has no relationship
 /// to a query's `sort` key in general, so that earlier cap silently
-/// discarded genuinely matching rows — most visibly, an ISO-date-
+/// discarded genuinely matching rows, most visibly: an ISO-date-
 /// partitioned path convention (`YYYY/MM/...`) sorts oldest-first, so any
 /// corpus exceeding the cap had its *newest* entries dropped before a
 /// `sort: DESC` request ever saw them, no matter how small `limit` was.
@@ -81,7 +87,7 @@ const CANDIDATE_PATTERN: &str = "**/*.md";
 /// carries one `format/frontmatter` entry per candidate whose frontmatter
 /// failed to parse (the row is still included, with every frontmatter-
 /// backed column resolving to `null`, per [`load_row`]'s existing
-/// graceful-degradation policy) — surfaced so a caller sees *why* those
+/// graceful-degradation policy), surfaced so a caller sees *why* those
 /// columns are empty rather than silently getting `null` with no
 /// explanation.
 pub(crate) struct QueryOutcome {
@@ -90,49 +96,8 @@ pub(crate) struct QueryOutcome {
     pub(crate) matched: usize,
     pub(crate) truncated: bool,
     pub(crate) diagnostics: Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
-}
-
-/// One matched row's owned data, kept alive across the scan so it can be
-/// sorted and rendered once every candidate file has been evaluated.
-struct MatchedRow {
-    frontmatter: Map<String, Value>,
-    content_hash: String,
-    /// The body below the frontmatter, kept only when the scan was asked to keep it.
-    body: Option<String>,
-    name: String,
-    basename: String,
-    path: String,
-    ext: String,
-    folder: String,
-    size: u64,
-    ctime: Option<String>,
-    mtime: Option<String>,
-    tags: Vec<String>,
-    links: Vec<String>,
-    embeds: Vec<String>,
-    backlinks: Vec<String>,
-}
-
-impl MatchedRow {
-    fn row_context(&self) -> RowContext<'_> {
-        RowContext {
-            frontmatter: &self.frontmatter,
-            file: FileMetadata {
-                name: &self.name,
-                basename: &self.basename,
-                path: &self.path,
-                ext: &self.ext,
-                folder: &self.folder,
-                size: self.size,
-                ctime: self.ctime.as_deref(),
-                mtime: self.mtime.as_deref(),
-            },
-            tags: &self.tags,
-            links: &self.links,
-            embeds: &self.embeds,
-            backlinks: &self.backlinks,
-        }
-    }
+    /// Why the first base left out could not be read, for a caller that must not decide anything without it.
+    pub(crate) left_out: Option<RecordStoreError>,
 }
 
 /// Runs one `base_query`: resolves the scan root (narrowing it to a
@@ -178,6 +143,7 @@ pub(crate) fn run(
         rows: mut matched,
         diagnostics,
         truncated: scan_truncated,
+        left_out,
     } = scan(
         filesystem,
         roots,
@@ -185,6 +151,7 @@ pub(crate) fn run(
         definition.filters.as_ref(),
         graph.as_deref(),
         false,
+        BodyUses::from(definition),
     )?;
 
     sort_rows(&definition.sort, &mut matched)?;
@@ -212,6 +179,7 @@ pub(crate) fn run(
         matched: matched_count,
         truncated,
         diagnostics,
+        left_out,
     })
 }
 
@@ -221,6 +189,33 @@ struct Scan {
     rows: Vec<MatchedRow>,
     diagnostics: Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
     truncated: bool,
+    /// As [`QueryOutcome::left_out`]; each such base also has its diagnostic.
+    left_out: Option<RecordStoreError>,
+}
+
+/// Where the filters show every match to lie.
+struct Hinted<'a> {
+    folder: &'a str,
+    includes_subfolders: bool,
+}
+
+/// A file named with no folder shows no folder to look in.
+struct NoFolderHinted;
+
+impl<'a> TryFrom<ScanRootHint<'a>> for Hinted<'a> {
+    type Error = NoFolderHinted;
+
+    fn try_from(hint: ScanRootHint<'a>) -> Result<Self, Self::Error> {
+        let (folder, includes_subfolders) = match hint {
+            ScanRootHint::Path(value) => (candidate_directory(value).ok_or(NoFolderHinted)?, false),
+            ScanRootHint::Folder(value) => (value, false),
+            ScanRootHint::InFolder(value) => (value, true),
+        };
+        Ok(Self {
+            folder,
+            includes_subfolders,
+        })
+    }
 }
 
 /// Enumerates markdown notes under the vault root, narrowed to a directory when [`scan_root_hint`] finds a safe one
@@ -233,13 +228,12 @@ fn scan(
     filters: Option<&Value>,
     graph: Option<&VaultSearchService>,
     keep_body: bool,
+    uses: BodyUses,
 ) -> Result<Scan, ToolError> {
     let vault_root = join_relative(roots, root_id, "")?;
-    let narrowing = scan_root_hint(filters).and_then(|hint| {
-        let directory = match hint {
-            ScanRootHint::Path(value) => candidate_directory(value),
-            ScanRootHint::Folder(value) | ScanRootHint::InFolder(value) => (!value.is_empty()).then_some(value),
-        }?;
+    let hinted = scan_root_hint(filters).and_then(|hint| Hinted::try_from(hint).ok());
+    let narrowing = hinted.as_ref().and_then(|hinted| {
+        let directory = (!hinted.folder.is_empty()).then_some(hinted.folder)?;
         let narrowed_root = join_relative(roots, root_id, directory).ok()?;
         Some((directory.to_owned(), narrowed_root))
     });
@@ -247,22 +241,33 @@ fn scan(
     // A hinted directory that does not exist, is not a directory, or is otherwise unusable falls back to the
     // unnarrowed vault root: `scan_root_hint` is documented as optimisation-only, so a failed narrowing attempt must
     // never surface as a `base_query` error, only as a slower scan.
-    let narrowed = narrowing.and_then(|(directory, narrowed_root)| {
-        search_candidates(filesystem, &narrowed_root)
-            .ok()
-            .map(|candidates| (format!("{directory}/"), narrowed_root, candidates))
-    });
-    let (prefix, scan_root, candidates) = if let Some(narrowed) = narrowed {
+    let narrowed = match narrowing {
+        Some((directory, narrowed_root)) => match search_candidates(filesystem, &narrowed_root) {
+            Ok(found) => Some((format!("{directory}/"), narrowed_root, found)),
+            // A folder whose records cannot be served is never answered as though it held none.
+            Err(error @ ToolError::Filesystem(FsError::Record { .. })) => return Err(error),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let (prefix, scan_root, found) = if let Some(narrowed) = narrowed {
         narrowed
     } else {
-        let candidates = search_candidates(filesystem, &vault_root)?;
-        (String::new(), vault_root, candidates)
+        let found = search_candidates(filesystem, &vault_root)?;
+        (String::new(), vault_root, found)
     };
+    let FolderSearch {
+        paths: candidates,
+        mut notes,
+        left_out,
+    } = found;
     let mut paths = ScanPaths {
         roots,
         scan_root,
         directories: HashMap::new(),
     };
+    // Each folder is asked about once, at its first candidate, and the answer is dropped with the scan.
+    let mut walks: HashMap<PathBuf, FolderWalk> = HashMap::new();
 
     // `candidates` is bounded only by `MAX_SCANNED_FILES` (search_candidates'
     // own `max_results`), a DoS/memory safety valve far above any realistic
@@ -275,13 +280,48 @@ fn scan(
     let candidates = &candidates[..candidates.len().min(MAX_SCANNED_FILES)];
 
     let mut rows = Vec::new();
-    let mut diagnostics = Vec::new();
+    // A base that no match could lie in has no bearing on the answer, even when the whole vault was read to find it.
+    let missed: Vec<&LeftOut> = left_out
+        .iter()
+        .filter(|base| {
+            hinted
+                .as_ref()
+                .is_none_or(|hinted| base.area.overlaps(hinted.folder, hinted.includes_subfolders))
+        })
+        .collect();
+    let mut diagnostics: Vec<_> = missed
+        .iter()
+        .map(|base| crate::tools::diagnostics::StructuredDiagnosticToolResult::from(*base))
+        .collect();
     for candidate in candidates {
         let relative = format!("{prefix}{candidate}");
-        let path = paths.entry(candidate)?;
-        let Some(row) = load_row(filesystem, &path, &relative, graph, keep_body, &mut diagnostics)? else {
+        // A record already read with its folder is taken as it is: nothing on disk is asked about.
+        let note = if let Some(record) = notes.take(&relative) {
+            Some(Note::from(record))
+        } else {
+            let ScanEntry { path, folder } = paths.entry(candidate)?;
+            let walk = walks
+                .entry(folder.relative().to_path_buf())
+                .or_insert_with(|| filesystem.walk_folder(&folder));
+            let source = CandidateSource {
+                filesystem,
+                walk,
+                path: &path,
+            };
+            match Note::read(&source) {
+                // A file among the records of a base already named as left out is left out with them.
+                Err(ToolError::Filesystem(FsError::Record { .. }))
+                    if left_out.iter().any(|base| base.area.may_hold(&relative)) =>
+                {
+                    None
+                }
+                read => read?,
+            }
+        };
+        let Some(note) = note else {
             continue;
         };
+        let row = load_row(note, &relative, graph, keep_body, uses, &mut diagnostics)?;
         if evaluate_filters(filters, &row.row_context())? {
             rows.push(row);
         }
@@ -290,6 +330,7 @@ fn scan(
         rows,
         diagnostics,
         truncated,
+        left_out: missed.first().map(|base| base.error.clone()),
     })
 }
 
@@ -321,6 +362,13 @@ pub(crate) struct ScopeRecord {
     pub(crate) frontmatter: Map<String, Value>,
 }
 
+/// The notes a base's filters select, as far as they can be told.
+pub(crate) struct ScopeRecords {
+    pub(crate) records: Vec<ScopeRecord>,
+    /// Why a base whose records could be among them was left out, when one was.
+    pub(crate) left_out: Option<RecordStoreError>,
+}
+
 /// Every note `scope` (a base's own top-level filters) selects, evaluated by the same scan and filter engine as a
 /// view query and the id lookup, so "the records of a base" means one thing wherever it is asked: in a query, in a
 /// write-time uniqueness check, and in the doctor.
@@ -336,24 +384,30 @@ pub(crate) fn scope_records(
     roots: &VaultSet,
     root_id: VaultRootId,
     scope: Option<&Value>,
-) -> Result<Vec<ScopeRecord>, ToolError> {
+) -> Result<ScopeRecords, ToolError> {
     if scope.is_some_and(|filters| filters.to_string().contains(FILE_BACKLINKS_PROPERTY)) {
         return Err(ToolError::SearchDisabled);
     }
     validate_filters(scope)?;
-    let Scan { rows, truncated, .. } = scan(filesystem, roots, root_id, scope, None, false)?;
+    let Scan {
+        rows,
+        truncated,
+        left_out,
+        ..
+    } = scan(filesystem, roots, root_id, scope, None, false, BodyUses::from(scope))?;
     if truncated {
         return Err(ToolError::Invalid(
             "the vault holds more notes than one base scan reads, so the base's records cannot be listed in full",
         ));
     }
-    Ok(rows
+    let records = rows
         .into_iter()
         .map(|row| ScopeRecord {
             path: row.path,
             frontmatter: row.frontmatter,
         })
-        .collect())
+        .collect();
+    Ok(ScopeRecords { records, left_out })
 }
 
 /// The most ids one lookup accepts.
@@ -423,7 +477,16 @@ pub(crate) fn lookup(
         rows,
         mut diagnostics,
         truncated,
-    } = scan(filesystem, roots, root_id, scope, None, include_content)?;
+        ..
+    } = scan(
+        filesystem,
+        roots,
+        root_id,
+        scope,
+        None,
+        include_content,
+        BodyUses::from(scope),
+    )?;
     let mut by_id: std::collections::HashMap<&str, Vec<MatchedRow>> =
         ids.0.iter().map(|id| (id.as_str(), Vec::new())).collect();
     for row in rows {
@@ -567,6 +630,12 @@ fn join_relative(roots: &VaultSet, root_id: VaultRootId, suffix: &str) -> Result
     Ok(VaultPath::try_from(VaultPathInput { roots, raw })?)
 }
 
+/// One candidate's validated path and that of the folder it is directly in.
+struct ScanEntry {
+    path: VaultPath,
+    folder: VaultPath,
+}
+
 /// The paths of one scan's candidates, built from the directory the scan walked: each directory on the way to a
 /// candidate is validated once, and each candidate then costs one inspection of its own entry, rather than every
 /// candidate resolving its whole ancestry from the vault root again.
@@ -579,7 +648,7 @@ struct ScanPaths<'a> {
 
 impl ScanPaths<'_> {
     /// The validated path of `candidate`, a path relative to the scan root as the walk reported it.
-    fn entry(&mut self, candidate: &str) -> Result<VaultPath, ToolError> {
+    fn entry(&mut self, candidate: &str) -> Result<ScanEntry, ToolError> {
         let candidate = Path::new(candidate);
         let mut directory = self.scan_root.clone();
         let mut walked = PathBuf::new();
@@ -592,11 +661,15 @@ impl ScanPaths<'_> {
                 .to_str()
                 .ok_or(ToolError::Invalid("vault path must be valid UTF-8"))?;
             if names.peek().is_none() {
-                return Ok(VaultPath::try_from(VaultChildInput {
+                let path = VaultPath::try_from(VaultChildInput {
                     roots: self.roots,
                     parent: &directory,
                     name,
-                })?);
+                })?;
+                return Ok(ScanEntry {
+                    path,
+                    folder: directory,
+                });
             }
             walked.push(name);
             directory = if let Some(known) = self.directories.get(&walked) {
@@ -615,8 +688,8 @@ impl ScanPaths<'_> {
     }
 }
 
-fn search_candidates(filesystem: &Filesystem, root: &VaultPath) -> Result<Vec<String>, ToolError> {
-    Ok(filesystem.search_files(&SearchFilesRequest {
+fn search_candidates(filesystem: &Filesystem, root: &VaultPath) -> Result<FolderSearch, ToolError> {
+    Ok(filesystem.search_folder(&SearchFilesRequest {
         path: root.clone(),
         pattern: CANDIDATE_PATTERN.to_owned(),
         exclude_patterns: vec![".git/**".to_owned(), ".contextos/**".to_owned()],
@@ -636,132 +709,6 @@ fn candidate_directory(hint: &str) -> Option<&str> {
     hint.rsplit_once('/')
         .map(|(directory, _)| directory)
         .filter(|directory| !directory.is_empty())
-}
-
-/// Reads one candidate file and builds its [`MatchedRow`], or `None` when
-/// the file cannot be read (permissions, size limits, or a concurrent
-/// deletion mid-scan): a single unreadable candidate is skipped rather
-/// than failing the whole query, the same graceful-degradation discipline
-/// `contextos_search::IndexedDocument` already applies to indexing.
-/// Frontmatter that fails to parse degrades to an empty frontmatter map
-/// with the whole file treated as body, appending a `format/frontmatter`
-/// entry to `diagnostics` naming the candidate — every frontmatter-backed
-/// column resolves to `null` for this row, and any filter referencing a
-/// frontmatter property silently cannot match it, so the caller needs to
-/// know why rather than read an empty result as "genuinely no matches".
-/// Malformed wikilink syntax degrades `links`/`embeds` to empty lists
-/// rather than failing the row (no diagnostic: less consequential, and
-/// `links_read` already reports malformed-link errors directly for a
-/// caller who cares); a candidate not yet present in the link graph
-/// degrades `backlinks` to an empty list for the same reason, since
-/// `base_query` runs a fresh filesystem scan independent of the graph's
-/// own index state. Any other graph failure (the graph specifically
-/// disabled for this vault, distinct from the whole-vault
-/// [`ToolError::SearchDisabled`] gate `run` already applies before
-/// scanning) fails the whole query rather than silently reporting empty
-/// backlinks as a real answer.
-fn load_row(
-    filesystem: &Filesystem,
-    path: &VaultPath,
-    relative: &str,
-    graph: Option<&VaultSearchService>,
-    keep_body: bool,
-    diagnostics: &mut Vec<crate::tools::diagnostics::StructuredDiagnosticToolResult>,
-) -> Result<Option<MatchedRow>, ToolError> {
-    let Ok(source) = filesystem.read_text(&ReadTextRequest {
-        path: path.clone(),
-        limit: None,
-    }) else {
-        return Ok(None);
-    };
-    let (frontmatter, body) = match FrontmatterDocument::try_from(source.content.as_str()) {
-        Ok(parsed) => (parsed.frontmatter().clone(), parsed.body().to_owned()),
-        Err(error) => {
-            diagnostics.push(crate::tools::diagnostics::StructuredDiagnosticToolResult {
-                code: error.code().to_owned(),
-                path: relative.to_owned(),
-                message: error.to_string(),
-            });
-            (Map::new(), source.content)
-        }
-    };
-    let tags = contextos_core::extract_tags(&frontmatter, &body);
-    let file_path = std::path::Path::new(relative);
-    let name = file_path
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
-        .to_owned();
-    let basename = file_path
-        .file_stem()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
-        .to_owned();
-    let ext = file_path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default()
-        .to_owned();
-    let folder = file_path
-        .parent()
-        .and_then(std::path::Path::to_str)
-        .unwrap_or_default()
-        .to_owned();
-    let (links, embeds) = match LinkCollection::try_from(body.as_str()) {
-        Ok(collection) => {
-            let mut links = Vec::new();
-            let mut embeds = Vec::new();
-            for link in collection.outgoing() {
-                if link.embed() {
-                    embeds.push(link.target.clone());
-                } else {
-                    links.push(link.target.clone());
-                }
-            }
-            (links, embeds)
-        }
-        Err(_) => (Vec::new(), Vec::new()),
-    };
-    let backlinks = match graph {
-        Some(service) => match service.graph_backlinks(relative) {
-            Ok(view) => {
-                let mut paths: Vec<String> = view.edges.into_iter().map(|edge| edge.from).collect();
-                paths.sort();
-                paths.dedup();
-                paths
-            }
-            // A candidate the fresh filesystem scan just found but the
-            // graph's own index has not yet caught up to degrades to an
-            // empty backlink list, the same tolerance this function already
-            // gives frontmatter-parse and wikilink-parse failures. Any
-            // other failure (graph disabled for this vault specifically,
-            // even though some other search feature is on) is a whole-vault
-            // capability gap, not a per-candidate one: propagate it rather
-            // than silently reporting "no backlinks" as if it were a real
-            // answer.
-            Err(SearchError::UnknownNote { .. }) => Vec::new(),
-            Err(error) => return Err(ToolError::from(error)),
-        },
-        None => Vec::new(),
-    };
-    let content_hash: &str = (&source.content_hash).into();
-    Ok(Some(MatchedRow {
-        frontmatter,
-        content_hash: content_hash.to_owned(),
-        body: keep_body.then_some(body),
-        name,
-        basename,
-        path: relative.to_owned(),
-        ext,
-        folder,
-        size: source.size,
-        ctime: source.created.map(|value| value.to_string()),
-        mtime: source.modified.map(|value| value.to_string()),
-        tags,
-        links,
-        embeds,
-        backlinks,
-    }))
 }
 
 /// Stable multi-key sort applying each [`SortKey`] in reverse, the
@@ -793,3 +740,7 @@ fn sort_rows(sort: &[SortKey], rows: &mut [MatchedRow]) -> Result<(), ToolError>
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "base_query_test.rs"]
+mod tests;

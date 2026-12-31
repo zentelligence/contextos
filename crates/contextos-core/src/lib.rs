@@ -2,13 +2,16 @@
 
 mod creation;
 mod entity;
+mod folder_records;
 mod limits;
 mod local_time;
 mod path;
 mod pipeline;
 mod projection;
+mod records;
 mod resolved;
 mod routing;
+mod sealing;
 mod tags;
 mod team;
 mod vault;
@@ -26,9 +29,10 @@ pub use team::{
     TeamMemberRecord, TeamRoster, TeamRosterError, TeamRule,
 };
 
+pub use folder_records::{FolderContents, FolderQuery, FolderRecords, HeldRecord, LeftOut, RecordContent, RecordForm};
 pub use path::{
     PathError, PortableRelativePath, RESERVED_VAULT_NAMES, VaultChildInput, VaultPath, VaultPathInput, VaultRoot,
-    VaultRootId, VaultRootInput, VaultSet,
+    VaultRootId, VaultRootInput, VaultSet, resolve_with_missing_suffix,
 };
 pub use pipeline::{
     AppendMutation, AppendOutcome, AppliesMutations, Clock, ContentHash, ContentHashError, CreateDirectoryMutation,
@@ -38,10 +42,18 @@ pub use pipeline::{
     WriteOutcome, WritePipeline, frontmatter_timestamp,
 };
 pub use projection::{NotProjected, ProjectionScope, registry_layout};
+pub use records::{
+    NoteCustody, RecordEntry, RecordListing, RecordScope, RecordStanding, RecordStore, RecordStoreError, RecordText,
+    UnreadableRecords,
+};
 pub use resolved::ResolvedPath;
 pub use routing::{
     EventsBatch, EventsOutcome, LogsOperations, MaintainsIndexes, NoEvents, NoProjection, NoSearchUpdates,
     NoSubstrateServices, OperationRoute, OperationRouter, OperationRouterConfig, OperationService, ProjectsDefinitions,
     RecordsEvents, RoutedEvents, RoutesOperations, ScopedService, ScopedWarning, UpdatesSearch, VersionsVault,
 };
-pub use vault::{AppendsVault, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText, WritesVault};
+pub use sealing::{EntriesIn, SealedNames, lies_within};
+pub use vault::{
+    AppendsVault, FolderListing, FolderWalk, ListsVault, MovesVault, ReadsVault, VaultEntry, VaultEntryKind, VaultText,
+    WritesVault,
+};

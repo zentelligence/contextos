@@ -36,6 +36,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use contextos_core::{Clock, ContentHash, OperationWarning, VaultPath, VaultPathInput, VaultRoot, VaultSet};
 use time::OffsetDateTime;
 
+use crate::documents::Documents;
 use crate::{
     Chunk, ChunkSource, EmbedsText, PathCommit, PathCommitOutcome, SearchError, StoresVectors, VectorRecord,
     chunk_document,
@@ -62,37 +63,34 @@ pub trait ReadsChunkSource: Send + Sync {
 }
 
 /// Real filesystem-backed [`ReadsChunkSource`]: `path` is joined onto
-/// `root` and read as UTF-8 text. A missing file is reported as `None`,
-/// matching [`ReadsChunkSource::read`]'s "removed" signal; any other I/O
-/// failure is a typed error.
+/// `root` and read as UTF-8 text, or read from the record a store holds
+/// there. A missing file is reported as `None`, matching
+/// [`ReadsChunkSource::read`]'s "removed" signal; any other I/O failure,
+/// and a record that cannot be read, is a typed error.
 pub struct FilesystemChunkSource {
-    root: PathBuf,
+    documents: Documents,
 }
 
 impl FilesystemChunkSource {
-    /// Constructs a reader rooted at `root` (the vault root).
+    /// Constructs a reader of the files below `root` (the vault root).
     #[must_use]
-    pub const fn new(root: PathBuf) -> Self {
-        Self { root }
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            documents: Documents::from(root),
+        }
+    }
+}
+
+impl From<Documents> for FilesystemChunkSource {
+    fn from(documents: Documents) -> Self {
+        Self { documents }
     }
 }
 
 impl ReadsChunkSource for FilesystemChunkSource {
     fn read(&self, path: &str) -> Result<Option<String>, SearchError> {
-        let absolute = self.root.join(path);
-        match contextos_fs::read_regular_text(&absolute) {
-            Ok(content) => Ok(Some(content)),
-            // A pipe or device named like a note has no content to embed, as the text index treats it.
-            Err(source)
-                if source.kind() == std::io::ErrorKind::NotFound || contextos_fs::is_not_regular_file(&source) =>
-            {
-                Ok(None)
-            }
-            Err(source) => Err(SearchError::DocumentRead {
-                path: path.to_owned(),
-                source,
-            }),
-        }
+        // A pipe or device named like a note has no content to embed, as the text index treats it.
+        Ok(self.documents.read(path)?.map(|source| source.content))
     }
 }
 

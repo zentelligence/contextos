@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,7 @@ use thiserror::Error;
 pub struct FsErrorInfo {
     pub code: &'static str,
     pub message: String,
-    pub remediation: &'static str,
+    pub remediation: String,
 }
 
 /// Re-surfaces the I/O cause of a failure under its own kind, so callers that branch on the kind still see it, with
@@ -31,7 +32,7 @@ impl From<&FsError> for FsErrorInfo {
         Self {
             code: value.code(),
             message: value.to_string(),
-            remediation: value.remediation(),
+            remediation: value.remediation().to_owned(),
         }
     }
 }
@@ -58,6 +59,26 @@ pub enum FsError {
         code: &'static str,
         remediation: &'static str,
     },
+    #[error("{message}: {path}")]
+    Record {
+        path: PathBuf,
+        /// The record store's own stable code.
+        code: &'static str,
+        message: String,
+        remediation: Cow<'static, str>,
+    },
+    #[error("records and files cannot be moved across the edge of a record store: {path}")]
+    RecordMoveUnsupported { path: PathBuf },
+    #[error("{path} could not be put back after a failure ({cause}); its files are now at {at}")]
+    LeftMoved { path: PathBuf, at: PathBuf, cause: String },
+    #[error(
+        "{path} could not be put back after a failure ({cause}); the files are back, but the records are still under {at}"
+    )]
+    RecordsLeftMoved { path: PathBuf, at: PathBuf, cause: String },
+    #[error("a record holds text, so binary content cannot be written to it: {path}")]
+    RecordBinaryContent { path: PathBuf },
+    #[error("a file with no record is at a path the record store holds: {path}")]
+    UnrecordedFile { path: PathBuf },
     #[error("path changed or no longer passes vault validation: {path}")]
     PathValidation {
         path: PathBuf,
@@ -287,6 +308,12 @@ impl FsError {
             | Self::HostLockBusy { lock: path, .. }
             | Self::HostLock { lock: path, .. }
             | Self::PathValidation { path, .. }
+            | Self::Record { path, .. }
+            | Self::RecordMoveUnsupported { path }
+            | Self::LeftMoved { path, .. }
+            | Self::RecordsLeftMoved { path, .. }
+            | Self::RecordBinaryContent { path }
+            | Self::UnrecordedFile { path }
             | Self::NotFound { path }
             | Self::NotFile { path }
             | Self::TooLarge { path, .. }
@@ -338,6 +365,12 @@ impl FsError {
             Self::OutsideRoot { .. }
             | Self::NotDirectory { .. }
             | Self::ServerOwned { .. }
+            | Self::Record { .. }
+            | Self::RecordMoveUnsupported { .. }
+            | Self::LeftMoved { .. }
+            | Self::RecordsLeftMoved { .. }
+            | Self::RecordBinaryContent { .. }
+            | Self::UnrecordedFile { .. }
             | Self::HostLockBusy { .. }
             | Self::HostLock { .. }
             | Self::PathValidation { .. }
@@ -393,7 +426,11 @@ impl FsError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::OutsideRoot { .. } => "path/outside-root",
-            Self::ServerOwned { code, .. } => code,
+            Self::ServerOwned { code, .. } | Self::Record { code, .. } => code,
+            Self::RecordMoveUnsupported { .. } => "records/move-unsupported",
+            Self::LeftMoved { .. } | Self::RecordsLeftMoved { .. } => "fs/left-moved",
+            Self::RecordBinaryContent { .. } => "records/binary-content",
+            Self::UnrecordedFile { .. } => "records/unrecorded-file",
             Self::PathValidation { source, .. } => source.code(),
             Self::NotFound { .. } => "path/not-found",
             Self::NotDirectory { .. } => "path/not-a-directory",
@@ -446,12 +483,26 @@ impl FsError {
 
     /// Actionable remediation suitable for an MCP error response.
     #[must_use]
-    pub const fn remediation(&self) -> &'static str {
+    pub fn remediation(&self) -> &str {
         match self {
             Self::OutsideRoot { .. } => "Use a path from an allowed vault root.",
+            Self::LeftMoved { .. } => {
+                "Move the files back by hand, or delete what is at the path the error names once it is safe to, then retry."
+            }
+            Self::RecordsLeftMoved { .. } => {
+                "Put right what the error says the records could not be moved back for, then move the records from where it names to where they were."
+            }
+            Self::RecordMoveUnsupported { .. } => {
+                "Move records only within their own base, and move other files separately. To take a record elsewhere, read it, write the text to the new path, and delete the record."
+            }
+            Self::RecordBinaryContent { .. } => "Write the record as text, with content rather than content_base64.",
+            Self::UnrecordedFile { .. } => {
+                "Read the file, then delete it or move it out of the base's record folder, and write the record again."
+            }
             Self::PathValidation { source, .. } => source.remediation(),
             Self::NotFound { .. } => "Check the path and list its parent directory.",
             Self::ServerOwned { remediation, .. } => remediation,
+            Self::Record { remediation, .. } => remediation,
             Self::Conflict { .. } => {
                 "The file changed since it was last read. Read the current content and retry the write with its hash."
             }

@@ -188,6 +188,7 @@ impl LinkGraph {
             files: Vec::new(),
             bases: std::collections::BTreeMap::new(),
             stamps: std::collections::BTreeMap::new(),
+            unread_records: Vec::new(),
         })
     }
 
@@ -256,6 +257,7 @@ impl LinkGraph {
         let guard = self.store.write_guard()?;
         let written_since = self.notes_changed_since(scanned_at);
         let scan = notes(written_since.as_ref())?;
+        let kept = self.unread_notes(&scan);
         let previous = (
             std::mem::take(&mut self.graph),
             std::mem::take(&mut self.index),
@@ -269,6 +271,7 @@ impl LinkGraph {
                     .cloned()
                     .chain(scan.notes.iter().map(|(path, ..)| path.clone()))
                     .chain(scan.unreadable.iter().map(|note| note.path.clone()))
+                    .chain(kept.iter().map(|note| note.path.clone()))
                     .collect::<VaultFiles>(),
             ),
             self.files_listed,
@@ -293,10 +296,16 @@ impl LinkGraph {
             };
             self.ensure_real_node(path, title, facts, &mut changes);
         }
+        for note in &kept {
+            self.ensure_real_node(&note.path, &note.title, note.facts(), &mut changes);
+        }
         for (path, _title, links) in &scan.notes {
             if let Some(&node_idx) = self.index.get(path.as_str()) {
                 self.wire_links(node_idx, links, &mut changes);
             }
+        }
+        for note in kept {
+            self.wire_kept(note, &mut changes);
         }
 
         match self.persist_changes(&guard, &changes, true) {

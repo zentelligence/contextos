@@ -56,6 +56,8 @@ contextos-workflows = { path = "../contextos-workflows" }
 # [server]-logging schema so the rotation/retention mechanics are never
 # duplicated across binaries.
 contextos-logging = { path = "../contextos-logging" }
+# The codec for a base's sidecar, so the id series the web screens offer are the ones the server accepts.
+contextos-obsidian = { path = "../contextos-obsidian" }
 # The note model and renderer: this crate reads notes, fetches what they embed, and routes their links; rendering
 # itself is pure and lives there.
 contextos-markdown = { path = "../contextos-markdown" }

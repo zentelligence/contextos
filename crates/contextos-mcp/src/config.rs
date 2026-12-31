@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use contextos_core::{
-    ConfiguredTimeZone, OperatorTimeZone, PathError, TimeZoneError, VaultRoot, VaultRootInput, VaultSet,
-};
+use contextos_core::{ConfiguredTimeZone, OperatorTimeZone, PathError, TimeZoneError};
 use contextos_fs::default_hidden_patterns;
 use contextos_search::GraphBackend;
 use serde::Deserialize;
@@ -141,7 +139,7 @@ impl Config {
                 });
             }
         }
-        Ok(())
+        crate::state_dir::check_sqlite_directories(&self.vaults)
     }
 }
 
@@ -152,29 +150,6 @@ fn is_portable_relative_path(path: &std::path::Path) -> bool {
             matches!(component, std::path::Component::Normal(_))
                 && !component.as_os_str().to_string_lossy().contains(['\\', ':'])
         })
-}
-
-impl TryFrom<&Config> for VaultSet {
-    type Error = ConfigError;
-
-    fn try_from(value: &Config) -> Result<Self, Self::Error> {
-        let roots = value
-            .vaults
-            .iter()
-            .map(|vault| {
-                VaultRoot::try_from(VaultRootInput {
-                    path: vault.path.clone(),
-                    managed: vault.managed,
-                    name: vault.name.clone(),
-                })
-                .map_err(|source| ConfigError::VaultPath {
-                    path: vault.path.clone(),
-                    source,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        VaultSet::try_from(roots).map_err(|source| ConfigError::VaultSet { source })
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -464,6 +439,12 @@ pub struct VaultConfig {
     /// sync.
     #[serde(default)]
     pub state_directory: Option<PathBuf>,
+    /// The folder holding this vault's record database, `bases.sqlite`, which is made once a base keeps its records in
+    /// SQLite. Default (when unset): a folder under `~/.contextos/sqlite` keyed to this vault. A relative path resolves
+    /// against the vault root, and an absolute path is used exactly as given. It may not lie inside any vault's state
+    /// directory, whose contents may be deleted: the database cannot be built again, so back it up.
+    #[serde(default)]
+    pub sqlite_directory: Option<PathBuf>,
 }
 
 impl From<PathBuf> for VaultConfig {
@@ -482,6 +463,7 @@ impl From<PathBuf> for VaultConfig {
             hidden: default_hidden_patterns(),
             resources_list_include: Vec::new(),
             state_directory: None,
+            sqlite_directory: None,
         }
     }
 }
@@ -857,6 +839,14 @@ pub enum ConfigError {
         #[source]
         source: PathError,
     },
+    #[error(
+        "the sqlite_directory of the vault at {} lies inside a state directory, whose contents may be deleted; give it a folder of its own", .vault.display()
+    )]
+    SqliteDirectoryInState { vault: PathBuf },
+    #[error(
+        "the vaults at {} and {} have the same sqlite_directory; give each its own", .vault.display(), .other.display()
+    )]
+    SqliteDirectoryShared { vault: PathBuf, other: PathBuf },
     #[error("configured vault roots are invalid: {source}. {}", .source.remediation())]
     VaultSet {
         #[source]
@@ -973,6 +963,7 @@ impl ConfigError {
             Self::EmbeddingKeyConflict { .. } | Self::HttpTokenConflict => "config/conflicting-secret",
             Self::HttpTokenVariableUnset { .. } => "config/missing-secret-variable",
             Self::VaultPath { .. } | Self::VaultSet { .. } => "config/invalid-vault",
+            Self::SqliteDirectoryInState { .. } | Self::SqliteDirectoryShared { .. } => "config/sqlite-directory",
             Self::TimeZone { .. } => "config/invalid-time-zone",
             Self::ProjectionHomeUnavailable => "projection/home-unavailable",
             Self::ProjectionConfigurationUnnamed => "projection/configuration-unnamed",

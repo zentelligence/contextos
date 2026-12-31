@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::base_link_fields::{LinkField, link_fields_from, link_fields_map};
 use crate::base_series_templates::SeriesTemplates;
+use crate::base_storage::{RecordStorage, RecordStorageInput};
 
 /// The literal `key_format` a sequential (keyed) sidecar carries.
 const SEQUENTIAL_KEY_FORMAT: &str = "{key_prefix}-{key_id}";
@@ -55,6 +56,10 @@ pub struct BaseSidecar {
     scheme: BaseKeyScheme,
     link_fields: Vec<LinkField>,
     series_templates: SeriesTemplates,
+    storage: RecordStorage,
+    /// Whether `key_prefixes` is written as a plain list, which only a base with SQLite as its primary store may do:
+    /// the database holds its counters.
+    listed_prefixes: bool,
     last_create: String,
     last_update: String,
 }
@@ -99,6 +104,8 @@ impl TryFrom<BaseSidecarInput<'_>> for BaseSidecar {
             scheme,
             link_fields: Vec::new(),
             series_templates: SeriesTemplates::default(),
+            storage: RecordStorage::default(),
+            listed_prefixes: false,
             last_create: value.timestamp.to_owned(),
             last_update: value.timestamp.to_owned(),
         })
@@ -133,6 +140,12 @@ impl BaseSidecar {
     #[must_use]
     pub const fn series_templates(&self) -> &SeriesTemplates {
         &self.series_templates
+    }
+
+    /// Returns where this base keeps its records (`primary`, `secondary`).
+    #[must_use]
+    pub const fn storage(&self) -> RecordStorage {
+        self.storage
     }
 
     /// Returns the default series' prefix, when this sidecar declares one.
@@ -199,9 +212,24 @@ impl BaseSidecar {
             return Ok(None);
         };
         Ok(self.series().get(index).map(|series| {
-            let next_id = series.last_id.saturating_add(1);
-            format!("{}-{next_id:03}", series.prefix)
+            SeriesNumber {
+                prefix: &series.prefix,
+                last: series.last_id,
+            }
+            .next_key()
         }))
+    }
+
+    /// Returns the zero-padded key that follows `last` in the chosen series, for a base whose counters are held
+    /// outside its sidecar, or `None` for a `FILEPATH`-keyed sidecar. The sidecar's own counter is not read.
+    ///
+    /// # Errors
+    ///
+    /// Fails in the same cases as [`Self::next_key`].
+    pub fn key_after(&self, requested: Option<&str>, last: u64) -> Result<Option<String>, BaseSidecarError> {
+        Ok(self
+            .series_prefix(requested)?
+            .map(|prefix| SeriesNumber { prefix, last }.next_key()))
     }
 
     /// Returns the prefix of the series a record is created under: the `requested` prefix when it is declared,
@@ -258,6 +286,8 @@ impl BaseSidecar {
             scheme,
             link_fields: self.link_fields.clone(),
             series_templates: self.series_templates.clone(),
+            storage: self.storage,
+            listed_prefixes: self.listed_prefixes,
             last_create: timestamp.to_owned(),
             last_update: timestamp.to_owned(),
         })
@@ -271,9 +301,23 @@ impl BaseSidecar {
             scheme: self.scheme.clone(),
             link_fields: self.link_fields.clone(),
             series_templates: self.series_templates.clone(),
+            storage: self.storage,
+            listed_prefixes: self.listed_prefixes,
             last_create: self.last_create.clone(),
             last_update: timestamp.to_owned(),
         }
+    }
+}
+
+/// The last number assigned in one series.
+struct SeriesNumber<'a> {
+    prefix: &'a str,
+    last: u64,
+}
+
+impl SeriesNumber<'_> {
+    fn next_key(&self) -> String {
+        format!("{}-{:03}", self.prefix, self.last.saturating_add(1))
     }
 }
 
@@ -337,7 +381,12 @@ impl From<&BaseSidecar> for Map<String, Value> {
                     map.insert("key_prefix".to_owned(), Value::String(default_prefix.clone()));
                 }
                 map.insert("key_format".to_owned(), Value::String(SEQUENTIAL_KEY_FORMAT.to_owned()));
-                map.insert("key_prefixes".to_owned(), Value::Object(counters_map(series)));
+                let prefixes = if value.listed_prefixes {
+                    Value::Array(declared_prefixes(series).into_iter().map(Value::String).collect())
+                } else {
+                    Value::Object(counters_map(series))
+                };
+                map.insert("key_prefixes".to_owned(), prefixes);
             }
             BaseKeyScheme::FilePath => {
                 map.insert("key_format".to_owned(), Value::String(FILEPATH_KEY_FORMAT.to_owned()));
@@ -386,6 +435,10 @@ impl From<&BaseSidecar> for BaseSidecarPatch {
                 map.shift_remove("last_id");
             }
         }
+        // A list is the operator's to edit, so a patch never rewrites it.
+        if value.listed_prefixes {
+            map.shift_remove("key_prefixes");
+        }
         Self(map)
     }
 }
@@ -395,25 +448,37 @@ impl TryFrom<&Map<String, Value>> for BaseSidecar {
 
     fn try_from(frontmatter: &Map<String, Value>) -> Result<Self, Self::Error> {
         let key_format = required_str(frontmatter, "key_format")?;
+        let listed_prefixes = frontmatter.get("primary").and_then(Value::as_str) == Some("sqlite")
+            && matches!(frontmatter.get("key_prefixes"), Some(Value::Array(_)));
         let scheme = if key_format == FILEPATH_KEY_FORMAT {
             if frontmatter.contains_key("key_prefixes") {
                 return Err(BaseSidecarError::FilePathWithKeyPrefixes);
             }
             required_u64(frontmatter, "last_id")?;
             BaseKeyScheme::FilePath
-        } else if let Some(map) = frontmatter.get("key_prefixes") {
-            sequential_from_map(frontmatter, map)?
+        } else if let Some(prefixes) = frontmatter.get("key_prefixes") {
+            if listed_prefixes {
+                sequential_from_list(frontmatter, prefixes)?
+            } else {
+                sequential_from_map(frontmatter, prefixes)?
+            }
         } else {
             sequential_from_legacy(frontmatter)?
         };
         let link_fields = link_fields_from(frontmatter)?;
         let series_templates = SeriesTemplates::try_from(frontmatter)?;
+        let storage = RecordStorage::try_from(RecordStorageInput {
+            frontmatter,
+            templates: &series_templates,
+        })?;
         let last_create = required_str(frontmatter, "last_create")?.to_owned();
         let last_update = required_str(frontmatter, "last_update")?.to_owned();
         Ok(Self {
             scheme,
             link_fields,
             series_templates,
+            storage,
+            listed_prefixes,
             last_create,
             last_update,
         })
@@ -430,6 +495,36 @@ fn sequential_from_legacy(frontmatter: &Map<String, Value>) -> Result<BaseKeySch
         default_prefix: Some(key_prefix.to_owned()),
         series,
     })
+}
+
+/// The form of a base whose counters are held in its database: `key_prefixes` as a list of prefixes.
+fn sequential_from_list(frontmatter: &Map<String, Value>, list: &Value) -> Result<BaseKeyScheme, BaseSidecarError> {
+    let wrong_type = BaseSidecarError::WrongFieldType { field: "key_prefixes" };
+    let Value::Array(list) = list else {
+        return Err(wrong_type);
+    };
+    let counters = list
+        .iter()
+        .map(|prefix| prefix.as_str().map(|prefix| (prefix, Value::from(0_u64))))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(wrong_type)?;
+    // A repeated prefix would otherwise be lost in the map.
+    let distinct = counters.len();
+    let map: Map<String, Value> = counters
+        .into_iter()
+        .map(|(prefix, zero)| (prefix.to_owned(), zero))
+        .collect();
+    if map.len() != distinct {
+        let prefix = list
+            .iter()
+            .filter_map(Value::as_str)
+            .enumerate()
+            .find(|(index, prefix)| list.iter().take(*index).any(|earlier| earlier.as_str() == Some(prefix)))
+            .map(|(_, prefix)| prefix.to_owned())
+            .unwrap_or_default();
+        return Err(BaseSidecarError::DuplicateKeyPrefix { prefix });
+    }
+    sequential_from_map(frontmatter, &Value::Object(map))
 }
 
 /// The multi-series form: a `key_prefixes` map of prefix to last id, with
@@ -529,6 +624,14 @@ pub enum BaseSidecarError {
     InvalidFixedField { name: String },
     #[error("fixed_fields lists {count} names; declare between 1 and 16")]
     FixedFieldsSize { count: usize },
+    #[error("primary names an unknown record store; use notes or sqlite")]
+    UnknownPrimaryStore,
+    #[error("secondary names an unknown record store; use notes, sqlite, or none")]
+    UnknownSecondaryStore,
+    #[error("secondary names the same record store as primary")]
+    SecondaryIsPrimary,
+    #[error("a base that keeps records in sqlite needs template to name one template for every series")]
+    SqliteNeedsTemplate,
     #[error("prefix {requested:?} is not declared by this base's sidecar (declared: {})", .declared.join(", "))]
     UndeclaredKeyPrefix { requested: String, declared: Vec<String> },
     #[error("this base's sidecar declares no default key prefix, so prefix is required (declared: {})", .declared.join(", "))]
@@ -558,7 +661,11 @@ impl BaseSidecarError {
             | Self::UndeclaredSeriesTemplate { .. }
             | Self::SeriesTemplatesOnFilePath
             | Self::InvalidFixedField { .. }
-            | Self::FixedFieldsSize { .. } => "format/base-sidecar",
+            | Self::FixedFieldsSize { .. }
+            | Self::UnknownPrimaryStore
+            | Self::UnknownSecondaryStore
+            | Self::SecondaryIsPrimary
+            | Self::SqliteNeedsTemplate => "format/base-sidecar",
             Self::UndeclaredKeyPrefix { .. } | Self::KeyPrefixRequired { .. } | Self::KeyPrefixNotApplicable { .. } => {
                 "io/invalid-key-prefix"
             }
@@ -570,7 +677,7 @@ impl BaseSidecarError {
     pub const fn remediation(&self) -> &'static str {
         match self {
             Self::MissingField { .. } | Self::WrongFieldType { .. } => {
-                "Correct the sidecar's key_format, key_prefix, key_prefixes, last_id, last_create, last_update, template, series_templates, and fixed_fields fields, and retry."
+                "Correct the sidecar's key_format, key_prefix, key_prefixes, last_id, last_create, last_update, template, series_templates, fixed_fields, primary, and secondary fields, and retry."
             }
             Self::InvalidKeyPrefix { .. } | Self::DuplicateKeyPrefix { .. } => {
                 "Use distinct key prefixes of ASCII letters and digits, each starting with a letter, and retry."
@@ -589,6 +696,12 @@ impl BaseSidecarError {
             }
             Self::InvalidFixedField { .. } | Self::FixedFieldsSize { .. } => {
                 "List between 1 and 16 distinct fixed_fields, each a plain field name the server and the sidecar do not already use, and retry."
+            }
+            Self::UnknownPrimaryStore | Self::UnknownSecondaryStore | Self::SecondaryIsPrimary => {
+                "Set primary to notes or sqlite, and secondary to the other store or none, and retry."
+            }
+            Self::SqliteNeedsTemplate => {
+                "Set the sidecar's template to one link, to a template whose columns map declares the record's fields, and retry."
             }
             Self::AmbiguousCounters => {
                 "Remove last_id from the sidecar, keeping each counter in its key_prefixes entry, and retry."

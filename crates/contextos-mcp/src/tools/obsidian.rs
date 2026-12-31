@@ -502,8 +502,10 @@ impl ContextOsServer {
         let clock = self.clock.clone();
         let filesystem = Arc::clone(&self.filesystem);
         let service = Arc::clone(&self.mutations);
+        let records = Arc::clone(&self.records);
         execute(move || {
             let _guards = guards;
+            records.check_base(&base_path)?;
             let now = clock.now();
             let timestamp = frontmatter_timestamp(now);
             let request = crate::tools::base_record::RecordCreateRequest {
@@ -519,6 +521,7 @@ impl ContextOsServer {
                     .map(crate::tools::base_record::UniqueFields::try_from)
                     .transpose()?,
                 timestamp: &timestamp,
+                records: &records,
             };
             let outcome = match crate::events_record::kind_registry_folder(&filesystem, &roots, &request.base_path)? {
                 Some(kinds_folder) => crate::events_record::record_event(
@@ -548,7 +551,13 @@ impl ContextOsServer {
         let roots = Arc::clone(&self.roots);
         let filesystem = Arc::clone(&self.filesystem);
         let search = Arc::clone(&self.search);
+        let records = Arc::clone(&self.records);
         execute(move || {
+            // A base that cannot be served is refused before its filters are run, whatever they select.
+            if let Some(raw) = input.path.as_deref() {
+                let BaseVaultPath(path) = BaseVaultPath::try_from(StructuredPathInput { roots: &roots, raw })?;
+                records.check_base(&path)?;
+            }
             if input.ids.is_some() || input.include_content.is_some() {
                 return crate::tools::base_query::look_up_records(&filesystem, &roots, input);
             }

@@ -34,6 +34,8 @@ contextos-index = { path = "../contextos-index" }
 contextos-logging = { path = "../contextos-logging" }
 contextos-mermaid = { path = "../contextos-mermaid" }
 contextos-oplog = { path = "../contextos-oplog" }
+# The SQLite store behind bases that keep their records in a database.
+contextos-records = { path = "../contextos-records" }
 # Agent host projection: the service the router calls on a definition change and at start-up.
 contextos-projection = { path = "../contextos-projection" }
 contextos-obsidian = { path = "../contextos-obsidian" }
@@ -81,6 +83,7 @@ dunce.workspace = true
 git2.workspace = true
 jsonschema.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 

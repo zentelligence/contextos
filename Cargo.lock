@@ -802,6 +802,7 @@ dependencies = [
  "contextos-obsidian",
  "contextos-oplog",
  "contextos-projection",
+ "contextos-records",
  "contextos-search",
  "contextos-service",
  "dunce",
@@ -812,6 +813,7 @@ dependencies = [
  "jsonschema",
  "rmcp",
  "rmcp-macros",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -901,6 +903,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "contextos-records"
+version = "0.25.2"
+dependencies = [
+ "contextos-core",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "contextos-search"
 version = "0.25.2"
 dependencies = [
@@ -955,6 +970,7 @@ dependencies = [
  "contextos-logging",
  "contextos-markdown",
  "contextos-mcp",
+ "contextos-obsidian",
  "contextos-packages",
  "contextos-service",
  "contextos-workflows",
@@ -2102,6 +2118,15 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -4330,6 +4355,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]

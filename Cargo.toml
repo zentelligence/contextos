@@ -17,6 +17,7 @@ members = [
     "crates/contextos-oplog",
     "crates/contextos-packages",
     "crates/contextos-projection",
+    "crates/contextos-records",
     "crates/contextos-search",
     "crates/contextos-service",
     "crates/contextos-web",

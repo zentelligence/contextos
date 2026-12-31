@@ -7,6 +7,7 @@
 //! shared types (in `tools::obsidian`/`tools::mermaid`), keeping the shape
 //! centralised without coupling the domains to each other.
 
+use contextos_core::LeftOut;
 use rmcp::schemars;
 use serde::Serialize;
 
@@ -15,6 +16,17 @@ pub(crate) struct StructuredDiagnosticToolResult {
     pub(crate) code: String,
     pub(crate) path: String,
     pub(crate) message: String,
+}
+
+/// A base whose records are not among a result, because they cannot be read.
+impl From<&LeftOut> for StructuredDiagnosticToolResult {
+    fn from(value: &LeftOut) -> Self {
+        Self {
+            code: value.error.code().to_owned(),
+            path: value.base.clone(),
+            message: format!("the records of this base are not among these results: {}", value.error),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]

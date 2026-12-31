@@ -34,6 +34,8 @@ pub enum GitError {
     NonUtf8Path { path: PathBuf },
     #[error("Git-managed path is invalid")]
     Path(#[source] contextos_core::PathError),
+    #[error("Git cannot be told to leave out the sealed folder {path:?}, so it takes up nothing")]
+    Unignorable { path: PathBuf },
     #[error("Git operation path belongs to another vault")]
     WrongVault,
     #[error("Git protected restore paths must be non-empty relative paths without traversal")]
@@ -68,6 +70,8 @@ pub enum GitError {
         #[source]
         source: std::io::Error,
     },
+    #[error(transparent)]
+    ReadRecord(#[from] contextos_core::RecordStoreError),
     #[error("restore target could not be inspected: {path}")]
     WalkRestoreTarget {
         path: PathBuf,
@@ -83,11 +87,25 @@ pub enum GitError {
 }
 
 impl GitError {
+    /// The remedy of a failure that comes from elsewhere with its own, or `None` when only the caller's general
+    /// advice applies.
+    #[must_use]
+    pub fn remediation(&self) -> Option<&str> {
+        match self {
+            Self::ReadRecord(error) => Some(error.remediation()),
+            Self::Unignorable { .. } => Some(
+                "Give the folder a name that is text with no line break, or set [[vault]] sqlite_directory to a folder outside the vault.",
+            ),
+            _ => None,
+        }
+    }
+
     /// Returns a stable machine-readable Git error code.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Path(error) => error.code(),
+            Self::ReadRecord(error) => error.code(),
             Self::InvalidAuthorName
             | Self::InvalidAuthorEmail
             | Self::RootNotConfigured
@@ -95,7 +113,8 @@ impl GitError {
             | Self::Repository(_)
             | Self::ReadIgnore { .. }
             | Self::NonUtf8Ignore { .. }
-            | Self::NonUtf8Path { .. } => "git/init",
+            | Self::NonUtf8Path { .. }
+            | Self::Unignorable { .. } => "git/init",
             Self::Commit(_) => "git/commit",
             Self::NotRepository => "git/not-a-repo",
             Self::WrongVault
@@ -139,6 +158,15 @@ impl<E> GitWriteError<E>
 where
     E: std::error::Error + 'static,
 {
+    /// As [`GitError::remediation`].
+    #[must_use]
+    pub fn remediation(&self) -> Option<&str> {
+        match self {
+            Self::Git(error) => error.remediation(),
+            Self::Write(_) => None,
+        }
+    }
+
     /// Returns a stable machine-readable write-operation error code.
     #[must_use]
     pub const fn code(&self) -> &'static str {

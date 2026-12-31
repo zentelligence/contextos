@@ -421,6 +421,117 @@ async fn a_type_whose_prefix_the_sidecar_does_not_declare_cannot_be_created() ->
     Ok(())
 }
 
+/// The register's sidecar when its records are kept in SQLite, which lists its prefixes. A record's `type` is fixed by
+/// its series' template, so questions follow one of their own; the columns are the every-series template's.
+fn record_sidecar(prefixes: &str, series_templates: &str) -> String {
+    format!(
+        "---\nbase: '[[memory/decisions.base]]'\nkey_prefix: VD\nkey_format: '{{key_prefix}}-{{key_id}}'\n\
+         key_prefixes: {prefixes}\nprimary: sqlite\ntemplate: '[[templates/record]]'\n{series_templates}\
+         last_create: 2026-09-13 05:06:05 +00:00:00\nlast_update: 2026-09-13 05:06:05 +00:00:00\n---\n"
+    )
+}
+
+fn record_register_fixture(vault: &Path, prefixes: &str, series_templates: &str) -> std::io::Result<()> {
+    write(vault, "index.md", "# Root\n")?;
+    write(vault, "memory/decisions.base", DECISIONS_BASE)?;
+    write(
+        vault,
+        "memory/decisions.md",
+        &record_sidecar(prefixes, series_templates),
+    )?;
+    write(vault, "memory/decisions/index.md", "# Decisions\n")?;
+    write(vault, "templates/question.md", "---\ntype: question\n---\n")?;
+    write(
+        vault,
+        "templates/record.md",
+        "---\ntype: decision\ncolumns:\n  date: {type: date}\n  decision: {type: text}\n  blocks: {type: text}\n---\n",
+    )
+}
+
+#[tokio::test]
+async fn a_register_of_records_creates_from_its_listed_series_and_reads_them_back() -> Result<(), BoxError> {
+    let vault_dir = tempfile::tempdir()?;
+    let config_dir = tempfile::tempdir()?;
+    record_register_fixture(
+        vault_dir.path(),
+        "[VD, VQ]",
+        "series_templates:\n  VQ: '[[templates/question]]'\n",
+    )?;
+    let router = router_over(vault_dir.path(), config_dir.path()).await?;
+    let register = format!("/{VAULT_NAME}/settings/decisions/");
+
+    let decision = serde_json::json!({
+        "type": "decision", "title": "Keep records", "status": "adopted", "date": "2026-10-08",
+        "superseded_by": "", "applies_to": "", "description": "", "body": "One place."
+    });
+    let (status, page) = send(&router, "POST", &register, &decision.to_string()).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let question = serde_json::json!({
+        "type": "question", "title": "Who owns them?", "status": "open", "entity": "", "resolved": "",
+        "decision": "VD-001", "blocks": "nothing", "resolution_path": "", "description": "", "body": "Who?"
+    });
+    let (status, page) = send(&router, "POST", &register, &question.to_string()).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+
+    assert!(!vault_dir.path().join("memory/decisions/vd-001.md").exists());
+    let (status, list) = get(&router, &register).await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list.contains("VD-001") && list.contains("VQ-001") && list.contains("Who owns them?"),
+        "{list}"
+    );
+    let (status, record) = get(&router, &format!("{register}vq-001")).await?;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert!(record.contains("Who owns them?"), "{record}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_register_of_records_refuses_a_type_its_list_does_not_declare() -> Result<(), BoxError> {
+    let vault_dir = tempfile::tempdir()?;
+    let config_dir = tempfile::tempdir()?;
+    record_register_fixture(vault_dir.path(), "[VD]", "")?;
+    let router = router_over(vault_dir.path(), config_dir.path()).await?;
+
+    let question = serde_json::json!({"type": "question", "title": "Q", "status": "open", "body": ""});
+    let (_, page) = send(
+        &router,
+        "POST",
+        &format!("/{VAULT_NAME}/settings/decisions/"),
+        &question.to_string(),
+    )
+    .await?;
+
+    assert!(page.contains("does not declare the id prefix VQ"), "{page}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_record_says_why() -> Result<(), BoxError> {
+    let vault_dir = tempfile::tempdir()?;
+    let config_dir = tempfile::tempdir()?;
+    // Both series follow one template, which fixes the type of a decision.
+    record_register_fixture(vault_dir.path(), "[VD, VQ]", "")?;
+    let router = router_over(vault_dir.path(), config_dir.path()).await?;
+
+    let question = serde_json::json!({"type": "question", "title": "Q", "status": "open", "body": "Kept text"});
+    let (_, page) = send(
+        &router,
+        "POST",
+        &format!("/{VAULT_NAME}/settings/decisions/"),
+        &question.to_string(),
+    )
+    .await?;
+
+    assert!(page.contains("(io/fixed-field-conflict)"), "{page}");
+    assert!(
+        page.contains("templates/record"),
+        "the server's own reason is shown: {page}"
+    );
+    assert!(page.contains("Kept text"), "{page}");
+    Ok(())
+}
+
 fn settings_body(dir: &str, base: &str, hash: &str) -> String {
     serde_json::json!({
         "base": base, "dir": dir, "decision_prefix": "VD", "decision_template": "",

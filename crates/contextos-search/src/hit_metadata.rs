@@ -18,6 +18,7 @@ use contextos_core::{VaultPath, VaultPathInput, VaultRoot, VaultSet};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use crate::documents::Documents;
 use crate::{DocumentSource, IndexedDocument};
 
 /// The most bytes read from the start of a note when looking for
@@ -60,13 +61,25 @@ pub trait ReadsHitMetadata: Send + Sync {
 pub struct FilesystemHitMetadata {
     root: PathBuf,
     roots: OnceLock<VaultSet>,
+    documents: Documents,
 }
 
 impl From<PathBuf> for FilesystemHitMetadata {
     fn from(root: PathBuf) -> Self {
         Self {
+            documents: Documents::from(root.clone()),
             root,
             roots: OnceLock::new(),
+        }
+    }
+}
+
+impl From<Documents> for FilesystemHitMetadata {
+    fn from(documents: Documents) -> Self {
+        Self {
+            root: documents.root().to_path_buf(),
+            roots: OnceLock::new(),
+            documents,
         }
     }
 }
@@ -96,42 +109,62 @@ impl ReadsHitMetadata for FilesystemHitMetadata {
         let Ok(vault_path) = VaultPath::try_from(VaultPathInput { roots, raw: path }) else {
             return HitMetadata::default();
         };
-        let absolute: &Path = (&vault_path).into();
-        // Only regular files: opening a FIFO or device node named like a note
-        // could block the query indefinitely.
-        if !std::fs::metadata(absolute).is_ok_and(|metadata| metadata.is_file()) {
-            return HitMetadata::default();
+        match self.documents.record(path) {
+            Ok(Some(record)) => {
+                let leading = leading_text(record.content.as_bytes());
+                described(&vault_path, &leading, Some(record.modified()))
+            }
+            // A record that cannot be read describes nothing, and no file stands in for it.
+            Err(_) => HitMetadata::default(),
+            Ok(None) => file_metadata(&vault_path),
         }
-        // Checked again on the open handle, without waiting, in case the path was replaced since.
-        let Ok((file, metadata)) = contextos_fs::open_regular_file(absolute, std::fs::OpenOptions::new().read(true))
-        else {
-            return HitMetadata::default();
-        };
-        let modified = metadata.modified().ok().map(OffsetDateTime::from);
+    }
+}
 
-        let mut leading = Vec::new();
-        let limit = u64::try_from(METADATA_READ_LIMIT).unwrap_or(u64::MAX);
-        if file.take(limit).read_to_end(&mut leading).is_err() {
-            return HitMetadata::default();
-        }
-        let content = String::from_utf8_lossy(&leading);
+/// As much of `content` as metadata is read from.
+fn leading_text(content: &[u8]) -> String {
+    String::from_utf8_lossy(&content[..content.len().min(METADATA_READ_LIMIT)]).into_owned()
+}
 
-        let document = IndexedDocument::from(DocumentSource {
-            path: &vault_path,
-            content: &content,
-            modified: modified.unwrap_or(OffsetDateTime::UNIX_EPOCH),
-        });
-        let frontmatter = document.frontmatter();
-        HitMetadata {
-            title: Some(document.title().to_owned()).filter(|title| !title.is_empty()),
-            description: text_field(frontmatter, "description"),
-            summary: text_field(frontmatter, "summary"),
-            excerpt: text_field(frontmatter, "excerpt"),
-            status: text_field(frontmatter, "status"),
-            note_type: text_field(frontmatter, "type"),
-            updated: text_field(frontmatter, "updated"),
-            modified,
-        }
+/// The metadata of the regular file at `vault_path`, empty when there is none to read.
+fn file_metadata(vault_path: &VaultPath) -> HitMetadata {
+    let absolute: &Path = vault_path.into();
+    // Only regular files: opening a FIFO or device node named like a note
+    // could block the query indefinitely.
+    if !std::fs::metadata(absolute).is_ok_and(|metadata| metadata.is_file()) {
+        return HitMetadata::default();
+    }
+    // Checked again on the open handle, without waiting, in case the path was replaced since.
+    let Ok((file, metadata)) = contextos_fs::open_regular_file(absolute, std::fs::OpenOptions::new().read(true)) else {
+        return HitMetadata::default();
+    };
+    let modified = metadata.modified().ok().map(OffsetDateTime::from);
+
+    let mut leading = Vec::new();
+    let limit = u64::try_from(METADATA_READ_LIMIT).unwrap_or(u64::MAX);
+    if file.take(limit).read_to_end(&mut leading).is_err() {
+        return HitMetadata::default();
+    }
+    described(vault_path, &String::from_utf8_lossy(&leading), modified)
+}
+
+/// The metadata the leading `content` of the note at `vault_path` declares.
+fn described(vault_path: &VaultPath, content: &str, modified: Option<OffsetDateTime>) -> HitMetadata {
+    let document = IndexedDocument::from(DocumentSource {
+        path: vault_path,
+        content,
+        modified: modified.unwrap_or(OffsetDateTime::UNIX_EPOCH),
+    });
+    let frontmatter = document.frontmatter();
+    HitMetadata {
+        title: Some(document.title().to_owned()).filter(|title| !title.is_empty()),
+        description: text_field(frontmatter, "description"),
+        summary: text_field(frontmatter, "summary"),
+        excerpt: text_field(frontmatter, "excerpt"),
+        status: text_field(frontmatter, "status"),
+        note_type: text_field(frontmatter, "type"),
+        updated: text_field(frontmatter, "updated"),
+        modified,
     }
 }
 

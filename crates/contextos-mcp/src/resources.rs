@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use base64::Engine;
-use contextos_core::{VaultPath, VaultPathInput, VaultSet};
+use contextos_core::{PathError, VaultPath, VaultPathInput, VaultSet};
 use contextos_fs::{
     Filesystem, FsError, ListDirectoryRequest, ReadTextRequest, SearchFilesRequest, mime_type_for_extension,
 };
@@ -22,6 +22,7 @@ use serde::Serialize;
 
 use crate::resource_support::{ResourceError, path_for_resource_uri, resource_uri, resource_uri_template};
 use crate::server::ContextOsServer;
+use crate::tools::diagnostics::StructuredDiagnosticToolResult;
 use crate::tools::fs_types::EntryKindToolResult;
 
 /// One immediate child in a directory resource's `resources/read` payload:
@@ -41,6 +42,9 @@ struct DirectoryResourceEntry {
 #[derive(Serialize)]
 struct DirectoryResourceListing {
     entries: Vec<DirectoryResourceEntry>,
+    /// Each base of records that could not be read, and so may be missing from the entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<StructuredDiagnosticToolResult>,
 }
 
 #[tool_handler(router = self.effective_catalogue())]
@@ -193,12 +197,23 @@ pub(crate) fn list_vault_resources(
                     continue;
                 }
                 let uri = resource_uri(root.name(), std::path::Path::new(&relative));
+                let name = relative.replace(std::path::MAIN_SEPARATOR, "/");
                 let mime_type =
                     mime_type_for_extension(&absolute).unwrap_or_else(|| "application/octet-stream".to_owned());
-                let size = metadata
-                    .filter(std::fs::Metadata::is_file)
-                    .map(|metadata| metadata.len());
-                let name = relative.replace(std::path::MAIN_SEPARATOR, "/");
+                let path = VaultPath::try_from(VaultPathInput {
+                    roots,
+                    raw: &format!("{}://{name}", root.name()),
+                });
+                // Nothing can name a sealed path, so none is offered.
+                if matches!(path, Err(PathError::Sealed { .. })) {
+                    continue;
+                }
+                let record = path.ok().and_then(|path| filesystem.record_size(&path));
+                let size = record.or_else(|| {
+                    metadata
+                        .filter(std::fs::Metadata::is_file)
+                        .map(|metadata| metadata.len())
+                });
                 let mut resource = Resource::new(uri, name).with_mime_type(mime_type);
                 if let Some(size) = size {
                     resource = resource.with_size(size);
@@ -321,11 +336,17 @@ fn read_vault_resource_directory(
             }
         })
         .collect();
-    let body = serde_json::to_string(&DirectoryResourceListing { entries }).map_err(|source| {
-        ResourceError::DirectoryListingSerialisation {
-            path: <&std::path::Path>::from(path).to_path_buf(),
-            source,
-        }
+    let body = serde_json::to_string(&DirectoryResourceListing {
+        entries,
+        diagnostics: listing
+            .left_out
+            .iter()
+            .map(StructuredDiagnosticToolResult::from)
+            .collect(),
+    })
+    .map_err(|source| ResourceError::DirectoryListingSerialisation {
+        path: <&std::path::Path>::from(path).to_path_buf(),
+        source,
     })?;
     Ok(ReadResourceResult::new(vec![
         ResourceContents::text(body, uri.to_owned()).with_mime_type("application/json".to_owned()),

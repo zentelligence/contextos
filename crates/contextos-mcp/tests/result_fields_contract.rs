@@ -74,7 +74,15 @@ fn every_delivered_tool_advertises_its_exact_result_fields() -> Result<(), Box<d
         ),
         (
             "fs_list_directory",
-            vec!["code", "entries", "message", "path", "remediation", "rendered"],
+            vec![
+                "code",
+                "diagnostics",
+                "entries",
+                "message",
+                "path",
+                "remediation",
+                "rendered",
+            ],
         ),
         (
             "fs_move_file",
@@ -103,7 +111,7 @@ fn every_delivered_tool_advertises_its_exact_result_fields() -> Result<(), Box<d
         ),
         (
             "fs_search_files",
-            vec!["code", "message", "path", "paths", "remediation"],
+            vec!["code", "diagnostics", "message", "path", "paths", "remediation"],
         ),
         (
             "fs_get_file_info",

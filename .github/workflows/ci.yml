@@ -61,8 +61,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # One package at a time: `cargo fmt --all` names every crate root and test file in a single `rustfmt` command, and
+      # the workspace has more of them than fit in the 32,767 characters Windows allows. Every package is checked, so
+      # one run reports all the drift.
       - name: cargo fmt --check
-        run: cargo fmt --all --check
+        shell: bash
+        run: |
+          packages="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | tr -d '\r')"
+          [[ -n "$packages" ]]
+          failed=0
+          for package in $packages; do
+            cargo fmt --package "$package" --check || failed=1
+          done
+          exit "$failed"
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features semantic-local -- -D warnings

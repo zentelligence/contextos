@@ -1,4 +1,5 @@
 use std::fmt::{self, Display, Formatter};
+use std::sync::Arc;
 
 use contextos_core::{
     Clock, LocalClock, NoCreationReports, NoSubstrateServices, OperatorTimeZone, Origin, SystemClock, TimeZoneSource,
@@ -6,11 +7,9 @@ use contextos_core::{
 };
 use contextos_fs::{
     Filesystem, FilesystemConfig, FilesystemService, FilesystemServiceConfig, FsError, FsLimits, ReadTextRequest,
-    SearchFilesRequest,
 };
 use contextos_git::{Git2Vault, Git2VaultConfig};
 use contextos_index::{IndexService, IndexServiceConfig};
-use contextos_obsidian::FrontmatterDocument;
 use contextos_search::{SearchError, SemanticHealth, VectorStoreState};
 use thiserror::Error;
 use time::UtcOffset;
@@ -19,10 +18,12 @@ use crate::doctor_kind::DoctorKind;
 use crate::doctor_projection::ProjectionChecks;
 use crate::projection_setup::ProjectionSetup;
 use crate::projection_wiring::{Projection, ProjectionWiringInput};
+use crate::record_store::{DerivedReads, VaultRecords, only_looking};
 use crate::server::semantic_config;
 use crate::{Config, ConfigError};
 pub(crate) use links::LinkSources;
 use links::link_integrity_check;
+use unentered::{Looks, Unentered};
 
 /// A read-only, actionable assessment of one effective server configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,7 +43,7 @@ impl TryFrom<&Config> for DoctorReport {
     type Error = DoctorError;
 
     fn try_from(value: &Config) -> Result<Self, Self::Error> {
-        Self::assess(value, None, None, LinkSources::Open)
+        Self::assess(value, None, None, LinkSources::Open(value))
     }
 }
 
@@ -68,8 +69,18 @@ impl DoctorReport {
         projection: Option<&Projection>,
         links: LinkSources<'_>,
     ) -> Result<Self, DoctorError> {
+        only_looking(|| Self::assess_looking(value, target_vault_index, projection, links))
+    }
+
+    fn assess_looking(
+        value: &Config,
+        target_vault_index: Option<usize>,
+        projection: Option<&Projection>,
+        links: LinkSources<'_>,
+    ) -> Result<Self, DoctorError> {
         let roots = VaultSet::try_from(value)?;
-        let filesystem = filesystem_for(value, &roots)?;
+        // A folder that cannot be entered is for the checks to name, not to stop at.
+        let filesystem = filesystem_for(value, &roots)?.passing_over_unentered();
         // The same local clock the server writes with, so an index preview stamps exactly as a real rebuild would.
         let clock = LocalClock::from(OperatorTimeZone::try_from(&value.server)?);
         let writer = FilesystemService::from(FilesystemServiceConfig {
@@ -84,9 +95,21 @@ impl DoctorReport {
         );
         let mut checks = vec![configuration];
 
+        let records = Arc::new(record_databases::inspector(value, &roots, &filesystem)?);
+        // What the checks of a vault's files read: they cover the records that have no note.
+        let whole = |files_where_refused| {
+            filesystem.clone().with_record_store(Arc::new(DerivedReads {
+                records: Arc::clone(&records),
+                files_where_refused,
+            }))
+        };
+        let (indexed, files) = (whole(false), whole(true));
         let context = VaultContext {
+            records: &records,
             roots: &roots,
             filesystem: &filesystem,
+            indexed: &indexed,
+            files: &files,
             writer: &writer,
             clock: &clock,
             links,
@@ -95,7 +118,9 @@ impl DoctorReport {
             if target_vault_index.is_some_and(|target| target != index) {
                 continue;
             }
-            checks.extend(vault_checks(&context, index, vault, root)?);
+            let unseen = Unentered::of(&filesystem, root, &root_path(root, &roots)?)?;
+            let found = vault_checks(&context, index, vault, root, &unseen)?;
+            checks.extend(found.into_iter().map(|check| unseen.withhold(check)));
         }
         let composed;
         let projection = if let Some(projection) = projection {
@@ -121,13 +146,19 @@ impl DoctorReport {
 struct VaultContext<'a> {
     roots: &'a VaultSet,
     filesystem: &'a Filesystem,
+    /// The vault with its records, as the managed indexes are written from.
+    indexed: &'a Filesystem,
+    /// The vault with its records, each file of a refused base as it is on disk.
+    files: &'a Filesystem,
     writer: &'a FilesystemService<LocalClock>,
     clock: &'a LocalClock,
     links: LinkSources<'a>,
+    /// The record databases of every vault, only ever looked at.
+    records: &'a VaultRecords,
 }
 
 /// The filesystem over every configured vault, with each vault's read limit and hidden folders.
-fn filesystem_for(value: &Config, roots: &VaultSet) -> Result<Filesystem, DoctorError> {
+pub(crate) fn filesystem_for(value: &Config, roots: &VaultSet) -> Result<Filesystem, DoctorError> {
     let limits = value
         .vaults
         .iter()
@@ -156,11 +187,13 @@ fn filesystem_for(value: &Config, roots: &VaultSet) -> Result<Filesystem, Doctor
 }
 
 /// Every check of the vault at `index`: its access, then, for a managed vault, its indexes, Git, stores, and records.
+/// Each that looks through the vault's folders is judged by what of them `unseen` says it could not.
 fn vault_checks(
     context: &VaultContext<'_>,
     index: usize,
     vault: &crate::VaultConfig,
     root: &contextos_core::VaultRoot,
+    unseen: &Unentered,
 ) -> Result<Vec<DoctorCheck>, DoctorError> {
     let VaultContext {
         roots,
@@ -168,42 +201,99 @@ fn vault_checks(
         writer,
         clock,
         links,
+        records,
+        indexed,
+        files,
     } = context;
     let name = root.name();
-    let mut checks = vec![
-        DoctorCheck::pass(
-            DoctorKind::VaultAccess,
-            if vault.managed {
-                "accessible managed vault"
-            } else {
-                "accessible filesystem-only vault"
-            },
-        )
-        .with_subject(format!("Vault {}", root.path().display()))
-        .for_vault(index, name),
-    ];
+    let access = DoctorCheck::pass(
+        DoctorKind::VaultAccess,
+        if vault.managed {
+            "accessible managed vault"
+        } else {
+            "accessible filesystem-only vault"
+        },
+    )
+    .with_subject(format!("Vault {}", root.path().display()));
+    // A check that is switched off looks nowhere.
+    let looking = |check: DoctorCheck, looks_at_all: bool| {
+        if looks_at_all {
+            unseen.judge(check, Looks::Everywhere)
+        } else {
+            check
+        }
+    };
+    let database_checks = || -> Result<Vec<DoctorCheck>, DoctorError> {
+        Ok(record_databases::checks(records, index, name)?
+            .into_iter()
+            // A finding stands as it is. That nothing was found holds only of what was looked at.
+            .map(|check| looking(check.clone(), check.status == DoctorStatus::Pass))
+            .collect())
+    };
+    let mut checks = vec![looking(access, vault.managed).for_vault(index, name)];
     if !vault.managed {
         checks.push(DoctorCheck::pass(DoctorKind::ManagedIndexes, "disabled").for_vault(index, name));
         checks.push(DoctorCheck::pass(DoctorKind::GitRecovery, "disabled").for_vault(index, name));
+        checks.extend(database_checks()?);
         return Ok(checks);
     }
-    checks.push(index_check(vault, root, roots, filesystem, writer, clock)?.for_vault(index, name));
-    checks.push(git_check(vault, root, roots).for_vault(index, name));
-    checks.push(uncommitted_check(vault, root, roots).for_vault(index, name));
+    // Asked first: reading a record may finish a write another process left half done, which is one to report.
+    let databases = database_checks()?;
+    let indexes = index_check(vault, root, roots, indexed, writer, clock)?;
+    checks.push(looking(indexes, vault.index_md.enabled).for_vault(index, name));
+    checks.push(looking(git_check(vault, root, roots), vault.git.enabled).for_vault(index, name));
+    checks.push(looking(uncommitted_check(vault, root, roots), vault.git.enabled).for_vault(index, name));
     checks.push(semantic_check(vault, root)?.for_vault(index, name));
     checks.extend(
         stores::store_checks(vault, root)?
             .into_iter()
             .map(|check| check.for_vault(index, name)),
     );
-    checks.push(frontmatter_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(duplicate_ids::duplicate_id_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(record_conformance::record_conformance_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(crate::doctor_team::team_config_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(crate::doctor_fences::fence_vocabulary_check(root, roots, filesystem)?.for_vault(index, name));
-    checks.push(link_integrity_check(*links, vault, root, index).for_vault(index, name));
-    checks.extend(event_checks_of(index, root, roots, filesystem)?);
+    for (kind, looks, check) in [
+        (
+            DoctorKind::Frontmatter,
+            Looks::Everywhere,
+            frontmatter::frontmatter_check(root, roots, files),
+        ),
+        (
+            DoctorKind::DuplicateIds,
+            Looks::Everywhere,
+            duplicate_ids::duplicate_id_check(root, roots, files),
+        ),
+        (
+            DoctorKind::RecordConformance,
+            Looks::Everywhere,
+            record_conformance::record_conformance_check(root, roots, files),
+        ),
+        (
+            DoctorKind::TeamConfig,
+            Looks::In(&[".contextos", "registry"]),
+            crate::doctor_team::team_config_check(root, roots, filesystem),
+        ),
+        (
+            DoctorKind::FenceVocabulary,
+            Looks::In(&[".contextos"]),
+            crate::doctor_fences::fence_vocabulary_check(root, roots, filesystem),
+        ),
+    ] {
+        checks.push(unseen.attempted(kind, looks, check)?.for_vault(index, name));
+    }
+    let asks_the_graph = vault.search.graph && !matches!(links, LinkSources::Skip);
+    checks.push(looking(link_integrity_check(*links, vault, root, index), asks_the_graph).for_vault(index, name));
+    checks.extend(databases);
+    checks.extend(event_checks_of(index, root, roots, filesystem, unseen)?);
     Ok(checks)
+}
+
+/// The vault root itself as a [`VaultPath`].
+fn root_path(root: &contextos_core::VaultRoot, roots: &VaultSet) -> Result<VaultPath, DoctorError> {
+    Ok(VaultPath::try_from(VaultPathInput {
+        roots,
+        raw: root
+            .path()
+            .to_str()
+            .ok_or_else(|| DoctorError::NonUtf8VaultPath(root.path().to_path_buf()))?,
+    })?)
 }
 
 /// The event checks of one vault, tagged with the vault they apply to.
@@ -212,10 +302,24 @@ fn event_checks_of(
     root: &contextos_core::VaultRoot,
     roots: &VaultSet,
     filesystem: &Filesystem,
+    unseen: &Unentered,
 ) -> Result<Vec<DoctorCheck>, DoctorError> {
-    Ok(crate::doctor_events::event_checks(root, roots, filesystem)?
+    const EVENTS: Looks = Looks::In(&["memory/events"]);
+    let mut checks = crate::doctor_events::event_checks(root, roots, filesystem)?;
+    // A vault whose events cannot be reached has no check of them to fail, so one is made to say so.
+    if unseen.hides(EVENTS) && !checks.iter().any(|check| check.kind == DoctorKind::EventUnreadable) {
+        checks.push(DoctorCheck::pass(DoctorKind::EventUnreadable, "no event note was read"));
+    }
+    Ok(checks
         .into_iter()
-        .map(|check| check.for_vault(index, root.name()))
+        .map(|check| {
+            let looks = if check.kind == DoctorKind::EventUnreadable {
+                EVENTS
+            } else {
+                Looks::Everywhere
+            };
+            unseen.judge(check, looks).for_vault(index, root.name())
+        })
         .collect())
 }
 
@@ -277,12 +381,18 @@ pub(crate) fn configuration_check(source: TimeZoneSource, name: Option<&str>, of
 
 #[path = "doctor_duplicate_ids.rs"]
 mod duplicate_ids;
+#[path = "doctor_frontmatter.rs"]
+mod frontmatter;
 #[path = "doctor_links.rs"]
 mod links;
 #[path = "doctor_record_conformance.rs"]
 mod record_conformance;
+#[path = "doctor_record_databases.rs"]
+pub(crate) mod record_databases;
 #[path = "doctor_stores.rs"]
 mod stores;
+#[path = "doctor_unentered.rs"]
+mod unentered;
 
 #[cfg(test)]
 #[path = "doctor_fixture_test.rs"]
@@ -301,13 +411,7 @@ fn index_check(
     if !vault.index_md.enabled {
         return Ok(DoctorCheck::pass(DoctorKind::ManagedIndexes, "disabled"));
     }
-    let path = VaultPath::try_from(VaultPathInput {
-        roots,
-        raw: root
-            .path()
-            .to_str()
-            .ok_or_else(|| DoctorError::NonUtf8VaultPath(root.path().to_path_buf()))?,
-    })?;
+    let path = root_path(root, roots)?;
     let service = DoctorIndexService::try_from(IndexServiceConfig {
         root: root.clone(),
         roots: roots.clone(),
@@ -331,7 +435,11 @@ fn index_check(
     match report {
         Ok(report) if report.indexes_created == 0 && report.indexes_updated == 0 => Ok(DoctorCheck::pass(
             DoctorKind::ManagedIndexes,
-            format!("{} directories are current", report.directories_scanned),
+            format!(
+                "{} directories are current{}",
+                report.directories_scanned,
+                crate::tools::doctor::left_as_they_are(report.indexes_left)
+            ),
         )),
         Ok(report) => Ok(DoctorCheck::fail_auto_fixable(
             DoctorKind::ManagedIndexes,
@@ -533,92 +641,6 @@ fn semantic_check(vault: &crate::VaultConfig, root: &contextos_core::VaultRoot) 
     })
 }
 
-/// Vault-wide YAML frontmatter validity scan. Reuses the same
-/// strict parser `frontmatter_read`/`frontmatter_update`
-/// (`contextos_obsidian::FrontmatterDocument`) already enforce, so a file
-/// this check passes is guaranteed parseable by those tools too. Always
-/// `auto_fixable: false`: reformatting or repairing a caller's YAML is out
-/// of scope, per the reject-never-repair non-negotiable.
-///
-/// Reuses `Filesystem::search_files` (the same traversal `fs_search_files`
-/// uses, already honouring the vault's `hidden` configuration) rather than
-/// a bespoke walk, for consistent behaviour across every enumeration
-/// surface. A file that cannot be read as UTF-8 text
-/// at all (binary, oversized, or a genuine I/O race) is skipped rather
-/// than reported: that is a different problem outside this check's scope,
-/// and every other doctor check already leaves file-level read failures to
-/// the purpose-built reading tools.
-fn frontmatter_check(
-    root: &contextos_core::VaultRoot,
-    roots: &VaultSet,
-    filesystem: &Filesystem,
-) -> Result<DoctorCheck, DoctorError> {
-    const MAX_REPORTED: usize = 10;
-
-    let root_path = VaultPath::try_from(VaultPathInput {
-        roots,
-        raw: root
-            .path()
-            .to_str()
-            .ok_or_else(|| DoctorError::NonUtf8VaultPath(root.path().to_path_buf()))?,
-    })?;
-    let matches = filesystem.search_files(&SearchFilesRequest {
-        path: root_path,
-        pattern: "**/*.md".to_owned(),
-        exclude_patterns: Vec::new(),
-        max_results: usize::MAX,
-    })?;
-
-    let mut invalid = Vec::new();
-    for relative in &matches {
-        let absolute = root.path().join(relative);
-        let Some(raw) = absolute.to_str() else {
-            continue;
-        };
-        let Ok(file_path) = VaultPath::try_from(VaultPathInput { roots, raw }) else {
-            continue;
-        };
-        let Ok(read) = filesystem.read_text(&ReadTextRequest {
-            path: file_path,
-            limit: None,
-        }) else {
-            continue;
-        };
-        if let Err(error) = FrontmatterDocument::try_from(read.content.as_str())
-            && !is_valid_once_placeholders_are_substituted(&read.content)
-        {
-            invalid.push(format!("{relative}: {error}"));
-        }
-    }
-
-    if invalid.is_empty() {
-        return Ok(DoctorCheck::pass(
-            DoctorKind::Frontmatter,
-            format!("{} markdown files scanned", matches.len()),
-        ));
-    }
-    let mut listed = invalid
-        .iter()
-        .take(MAX_REPORTED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if invalid.len() > MAX_REPORTED {
-        use std::fmt::Write as _;
-        let _ = write!(listed, ", and {} more", invalid.len() - MAX_REPORTED);
-    }
-    Ok(DoctorCheck::fail(
-        DoctorKind::Frontmatter,
-        format!(
-            "{} of {} markdown files have invalid YAML frontmatter: {listed}",
-            invalid.len(),
-            matches.len()
-        ),
-        "Correct the YAML frontmatter in the listed file(s) without changing the note body, \
-         then rerun the doctor.",
-    ))
-}
-
 /// Whether `relative` exists as a readable file under `root`, used only for a presence check - never returns the
 /// file's own content. A read error other than "not found" (a permissions problem, a non-UTF-8 path) is reported
 /// as a doctor error rather than silently treated as absent, the same as every other check in this module.
@@ -640,55 +662,6 @@ pub(crate) fn file_exists(
         Err(FsError::NotFound { .. }) => Ok(false),
         Err(other) => Err(DoctorError::from(other)),
     }
-}
-
-/// True when `content`'s frontmatter parses once every `{{...}}` token is
-/// replaced by a YAML-safe placeholder scalar. `{{...}}` is the vault's
-/// operator-facing "unresolved placeholder" convention (the same one
-/// the plugin's `vault_lint.py` `UNRESOLVED_PLACEHOLDER_RE`
-/// recognises), used generally, not only under a `templates/` directory.
-/// An unquoted `{` opens a YAML flow mapping, so a plain scalar value
-/// containing this convention fails strict parsing on syntax alone. This
-/// re-check exists to tell that apart from a genuine structural error: the
-/// substitution only ever changes placeholder spans, so an unrelated
-/// mistake elsewhere in the same frontmatter block still fails both
-/// attempts and is still reported.
-fn is_valid_once_placeholders_are_substituted(content: &str) -> bool {
-    if !content.contains("{{") {
-        return false;
-    }
-    FrontmatterDocument::try_from(substitute_placeholders(content).as_str()).is_ok()
-}
-
-/// Replaces every `{{...}}` span with a fixed, unquoted placeholder word.
-/// Non-nesting: the first `}}` after a `{{` closes it. A `{{` with no
-/// closing `}}` is left untouched (not a well-formed placeholder).
-///
-/// Deliberately unquoted rather than a quoted scalar (`"placeholder"`):
-/// real placeholders are not always the entire value. A quoted
-/// replacement breaks in two cases found live against an operator vault:
-/// trailing literal text after the placeholder on the same line (`{{Hat
-/// Name}} Hat` becomes `"placeholder" Hat`, invalid: text after a closed
-/// quoted scalar), and a placeholder already nested inside a quoted
-/// string (`"[[{{slug}}]]"` becomes `"[["placeholder"]]"`, injecting `"`
-/// characters mid-string). A single unquoted word is a valid YAML plain
-/// scalar fragment in both positions.
-fn substitute_placeholders(content: &str) -> String {
-    let mut result = String::with_capacity(content.len());
-    let mut rest = content;
-    while let Some(start) = rest.find("{{") {
-        result.push_str(&rest[..start]);
-        let after_open = &rest[start + 2..];
-        if let Some(end) = after_open.find("}}") {
-            result.push_str("PLACEHOLDER");
-            rest = &after_open[end + 2..];
-        } else {
-            result.push_str(&rest[start..]);
-            rest = "";
-        }
-    }
-    result.push_str(rest);
-    result
 }
 
 impl Display for DoctorReport {

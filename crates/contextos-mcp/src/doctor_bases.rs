@@ -190,7 +190,14 @@ fn selected_records(
     let scope = identity_scope(document.definition().get("filters"));
     let selected = scope_records(filesystem, roots, root_id, scope.as_ref())
         .map_err(|error| format!("its filters could not be evaluated ({error})"))?;
+    if let Some(error) = selected.left_out {
+        return Err(format!(
+            "records in its scope cannot be read ({}: {error})",
+            error.code()
+        ));
+    }
     Ok(selected
+        .records
         .into_iter()
         .filter(|record| !is_template(&record.path) && !sidecars.contains(&record.path))
         .map(|record| BaseRecord {

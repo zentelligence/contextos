@@ -31,12 +31,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::SearchError;
 use crate::store::{DerivedStore, StoreFailure, StoreFailureKind, StoreHealth, StoreWriteLock};
+use contextos_core::UnreadableRecords;
 
 mod fjall_store;
 mod inspect;
 mod mutate;
 mod query;
 mod resolve;
+mod retain;
 mod serde_store;
 mod sqlite_store;
 mod sync;
@@ -237,6 +239,8 @@ pub struct VaultScan {
     pub bases: BTreeMap<String, String>,
     /// Each note's file as it was when read, by the note's path.
     pub stamps: BTreeMap<String, NoteStamp>,
+    /// Where there are records the scan could not read: what the graph already holds of them is kept.
+    pub unread_records: Vec<UnreadableRecords>,
 }
 
 /// Where [`LinkGraph::rebuild_from`] takes its scan from: given the notes written or removed through the store since

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use contextos_core::{OperationEvent, VaultPath, VaultPathInput};
 
-use crate::{Git2Vault, GitError, GitWriteError, PendingBatch, open_repository};
+use crate::{Git2Vault, GitError, GitWriteError, PendingBatch};
 
 const DERIVED_IGNORE: &str = ".contextos/";
 const OBSIDIAN_WORKSPACE_IGNORE: &str = ".obsidian/workspace*";
@@ -35,7 +35,7 @@ where
             if let Some(event) = self.maintain_ignore_policy(writer)? {
                 self.stage_event(&event)?;
             }
-            let repository = open_repository(self.root.path())?;
+            let repository = self.repository()?;
             let commit_id = repository
                 .head()
                 .ok()
@@ -75,10 +75,13 @@ where
             });
         }
 
+        // Settled before anything is made: a vault whose sealed folders Git cannot leave out gets no repository.
+        self.sealed_rules()?;
         let _ignore_event = self.maintain_ignore_policy(writer)?;
         let mut options = RepositoryInitOptions::new();
         options.initial_head("main");
         let repository = Repository::init_opts(self.root.path(), &options).map_err(GitError::Repository)?;
+        self.ignore_sealed(&repository)?;
         let mut index = repository.index().map_err(GitError::Repository)?;
         index
             .add_all(["*"], IndexAddOption::DEFAULT, None)

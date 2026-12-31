@@ -218,6 +218,13 @@ pub trait StoresVectors: Send + Sync {
     /// database cannot be written.
     fn commit_path(&self, commit: &PathCommit<'_>) -> Result<PathCommitOutcome, SearchError>;
 
+    /// Every path vectors are held for.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the store cannot be read.
+    fn paths(&self) -> Result<Vec<String>, SearchError>;
+
     /// Returns aggregate counts of currently stored chunks, for
     /// `query_index_status` reporting.
     ///
@@ -435,6 +442,17 @@ impl StoresVectors for SqliteVecStore {
             self.prune_within(transaction, commit.path, commit.chunk_count)?;
             Ok(PathCommitOutcome::Committed)
         })
+    }
+
+    fn paths(&self) -> Result<Vec<String>, SearchError> {
+        let connection = self.locked();
+        let read = || {
+            connection
+                .prepare("SELECT DISTINCT path FROM chunks ORDER BY path")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        };
+        read().map_err(|source| storage_error(&self.db_path, source))
     }
 
     fn stats(&self) -> Result<VectorStoreStats, SearchError> {

@@ -119,3 +119,61 @@ fn a_configured_vocabulary_decides_which_types_and_prefixes_are_offered() {
         Some("chore")
     );
 }
+
+/// A complete sidecar of a base that keeps its records in SQLite, with `key_prefixes` as given.
+fn sqlite_sidecar(key_prefixes: &Value) -> Map<String, Value> {
+    frontmatter(json!({
+        "key_prefix": "A",
+        "key_format": "{key_prefix}-{key_id}",
+        "key_prefixes": key_prefixes,
+        "primary": "sqlite",
+        "template": "[[templates/task]]",
+        "last_create": "t0",
+        "last_update": "t0",
+    }))
+}
+
+#[test]
+fn a_base_of_records_declares_its_listed_prefixes_in_order() {
+    let sidecar = sqlite_sidecar(&json!(["D", "A", "Q"]));
+
+    assert_eq!(declared_prefixes(&sidecar), vec!["D", "A", "Q"]);
+}
+
+#[test]
+fn a_list_of_one_prefix_declares_that_prefix_whether_or_not_it_is_the_default() {
+    let mut sidecar = sqlite_sidecar(&json!(["D"]));
+    sidecar.remove("key_prefix");
+    assert_eq!(declared_prefixes(&sidecar), vec!["D"]);
+
+    assert_eq!(declared_prefixes(&sqlite_sidecar(&json!(["A"]))), vec!["A"]);
+}
+
+#[test]
+fn a_base_of_records_may_still_declare_its_prefixes_as_a_map() {
+    let sidecar = sqlite_sidecar(&json!({"A": 0, "D": 0}));
+
+    assert_eq!(declared_prefixes(&sidecar), vec!["A", "D"]);
+}
+
+#[test]
+fn an_invalid_list_leaves_only_the_default_prefix() {
+    for list in [
+        json!([]),
+        json!(["D", "D"]),
+        json!(["D", "d"]),
+        json!(["D", 5]),
+        json!(["D", "not a prefix"]),
+        json!(["D", "Q"]),
+    ] {
+        assert_eq!(declared_prefixes(&sqlite_sidecar(&list)), vec!["A"], "{list}");
+    }
+}
+
+#[test]
+fn a_list_is_not_read_for_a_base_of_notes() {
+    let mut sidecar = sqlite_sidecar(&json!(["A", "D"]));
+    sidecar.remove("primary");
+
+    assert_eq!(declared_prefixes(&sidecar), vec!["A"]);
+}

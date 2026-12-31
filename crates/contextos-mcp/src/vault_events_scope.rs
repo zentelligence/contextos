@@ -148,7 +148,13 @@ pub(crate) fn rebuild_table(
             return table;
         }
     };
-    for record in records {
+    if let Some(error) = records.left_out {
+        tracing::warn!(
+            code = error.code(),
+            "the last-written task table was rebuilt without the task records that cannot be read"
+        );
+    }
+    for record in records.records {
         if except.contains(&record.path) {
             continue;
         }

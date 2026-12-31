@@ -2,10 +2,10 @@
 //! file of any size, or a single line longer than any part, can be read inline part by part.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use contextos_core::VaultPath;
+use contextos_core::{RecordText, VaultPath};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -87,7 +87,13 @@ impl Filesystem {
                 path: path.to_path_buf(),
             });
         }
-        let (mut file, metadata) = open_regular_file(path, hook)?;
+        if let Some(record) = self.record(&request.path)? {
+            return self.read_record_part(request, &record);
+        }
+        let (mut file, metadata) = match open_regular_file(path, hook) {
+            Err(FsError::NotFound { .. }) => return Err(self.absent_file(&request.path)),
+            opened => opened?,
+        };
         let version = FileVersion::from(&metadata);
         if let Some(expected) = &request.expected_version
             && *expected != version
@@ -98,24 +104,9 @@ impl Filesystem {
             });
         }
 
-        if request.part.length < MINIMUM_PART_BYTES {
-            return Err(FsError::PartTooShort {
-                length: request.part.length,
-                minimum: MINIMUM_PART_BYTES,
-            });
-        }
         let size = metadata.len();
-        let offset = request.part.offset;
-        if offset > size {
-            return Err(FsError::PartOutOfRange {
-                path: path.to_path_buf(),
-                offset,
-                size,
-            });
-        }
-        let maximum = self.limits(&request.path)?.max_read_bytes;
-        let length = request.part.length.min(maximum);
-        let content = read_whole_characters(&mut file, path, offset, length, size)?;
+        let length = self.part_length(request, size)?;
+        let content = read_whole_characters(&mut file, path, request.part.offset, length, size)?;
         hook(ReadStage::ContentRead);
 
         let after = file.metadata().map_err(|source| FsError::ReadMetadata {
@@ -130,6 +121,83 @@ impl Filesystem {
             });
         }
 
+        PartRead {
+            path,
+            offset: request.part.offset,
+            content,
+            size,
+            version,
+            created: metadata.created().ok().map(OffsetDateTime::from),
+            modified: metadata.modified().ok().map(OffsetDateTime::from),
+        }
+        .try_into()
+    }
+
+    /// One byte part of a record's text, under the same rules as a file holding that text. The text is already one
+    /// state of the record, so nothing can change while the part is taken from it.
+    fn read_record_part(&self, request: &ReadPartRequest, record: &RecordText) -> Result<ReadPartResult, FsError> {
+        let path: &Path = (&request.path).into();
+        let version = Self::record_version(&request.path, record, request.expected_version.as_ref())?;
+        let size = record.entry.size;
+        let length = self.part_length(request, size)?;
+        let mut text = Cursor::new(record.content.as_bytes());
+        let content = read_whole_characters(&mut text, path, request.part.offset, length, size)?;
+        PartRead {
+            path,
+            offset: request.part.offset,
+            content,
+            size,
+            version,
+            created: Some(record.entry.created),
+            modified: Some(record.entry.modified),
+        }
+        .try_into()
+    }
+
+    /// How many bytes to read for the part asked of a text of `size` bytes, refusing a part that cannot be served.
+    fn part_length(&self, request: &ReadPartRequest, size: u64) -> Result<u64, FsError> {
+        if request.part.length < MINIMUM_PART_BYTES {
+            return Err(FsError::PartTooShort {
+                length: request.part.length,
+                minimum: MINIMUM_PART_BYTES,
+            });
+        }
+        if request.part.offset > size {
+            let path: &Path = (&request.path).into();
+            return Err(FsError::PartOutOfRange {
+                path: path.to_path_buf(),
+                offset: request.part.offset,
+                size,
+            });
+        }
+        Ok(request.part.length.min(self.limits(&request.path)?.max_read_bytes))
+    }
+}
+
+/// A part as read, before where the next one starts is worked out.
+struct PartRead<'a> {
+    path: &'a Path,
+    offset: u64,
+    content: String,
+    size: u64,
+    version: FileVersion,
+    created: Option<OffsetDateTime>,
+    modified: Option<OffsetDateTime>,
+}
+
+impl TryFrom<PartRead<'_>> for ReadPartResult {
+    type Error = FsError;
+
+    fn try_from(value: PartRead<'_>) -> Result<Self, Self::Error> {
+        let PartRead {
+            path,
+            offset,
+            content,
+            size,
+            version,
+            created,
+            modified,
+        } = value;
         let part_length = u64::try_from(content.len()).map_err(|_| FsError::ReadContent {
             path: path.to_path_buf(),
             source: std::io::Error::other("the part is longer than the largest representable length"),
@@ -143,7 +211,7 @@ impl Filesystem {
                 source: std::io::Error::other("the part ends beyond the largest representable offset"),
             })?
         };
-        Ok(ReadPartResult {
+        Ok(Self {
             content,
             size,
             version,
@@ -151,8 +219,8 @@ impl Filesystem {
             length: part_length,
             next_offset,
             truncated: !(offset == 0 && end_offset >= size),
-            created: metadata.created().ok().map(OffsetDateTime::from),
-            modified: metadata.modified().ok().map(OffsetDateTime::from),
+            created,
+            modified,
         })
     }
 }
@@ -193,7 +261,13 @@ fn open_regular_file(path: &Path, hook: ReadHook<'_>) -> Result<(File, std::fs::
 /// Seeks to `offset` and reads at most `length` bytes, and validates only those bytes as text. A part that ends
 /// inside a character before the end of the file drops that incomplete character (at most three bytes); any other
 /// invalid byte, a NUL, or a part that could not advance is refused as binary.
-fn read_whole_characters(file: &mut File, path: &Path, offset: u64, length: u64, size: u64) -> Result<String, FsError> {
+fn read_whole_characters(
+    file: &mut (impl Read + Seek),
+    path: &Path,
+    offset: u64,
+    length: u64,
+    size: u64,
+) -> Result<String, FsError> {
     let wanted = length.min(size - offset);
     let read_error = |source| FsError::ReadContent {
         path: path.to_path_buf(),

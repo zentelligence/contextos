@@ -4,16 +4,14 @@ use contextos_core::{
     FirstReportedCreation, LocalClock, LocalClockInput, LogsOperations, MaintainsIndexes, OperationEvent,
     OperationRouter, OperationWarning, OperatorTimeZone, VaultRootId, VaultSet,
 };
-use contextos_fs::{
-    FileNameIndex, Filesystem, FilesystemService, FilesystemServiceConfig, FsError, RoutedFilesystemServiceConfig,
-};
+use contextos_fs::{FileNameIndex, Filesystem, FilesystemService, FilesystemServiceConfig, FsError};
 use contextos_git::{Git2Vault, GitCommitResult, GitError};
 use contextos_index::IndexService;
 use contextos_mermaid::MermanParser;
 use contextos_oplog::{OperationLog, OperationLogError};
 use contextos_search::{
-    ApiKeySource, EmbeddingProviderConfig, EmbedsText, SearchError, SemanticConfig, VaultSearchConfig,
-    VaultSearchService,
+    ApiKeySource, EmbeddingProviderConfig, EmbedsText, RecordSource, RecordedVaultSearch, SearchError, SemanticConfig,
+    VaultSearchConfig, VaultSearchService,
 };
 use rmcp::handler::server::router::tool::ToolRoute;
 use rmcp::handler::server::tool::ToolCallContext;
@@ -24,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::commit_schedule::VersionCollection;
 use crate::module::{ModuleContext, ModuleRegistry};
 use crate::projection_wiring::Projection;
+use crate::record_store::{NoteRouter, VaultRecords};
 use crate::server_clock::ServerClock;
 use crate::server_compose as compose;
 pub use crate::server_error::{ServerBuildError, ShutdownFlushError};
@@ -47,6 +46,8 @@ pub struct ContextOsServer {
     pub(crate) clock: VaultClock,
     pub(crate) roots: Arc<VaultSet>,
     pub(crate) filesystem: Arc<Filesystem>,
+    /// The records of SQLite bases, which `filesystem` and `mutations` serve at their vault paths.
+    pub(crate) records: Arc<VaultRecords>,
     pub(crate) mutations: Arc<RoutedMutationService>,
     /// The router `mutations` delivers to, kept so a service that writes on its own account (a rebuild, a manual log
     /// entry, a log flush) hands every write it makes to the same Git and search services.
@@ -95,7 +96,7 @@ pub(crate) type SubstrateRouter = OperationRouter<
     Projection,
     VaultEvents,
 >;
-pub(crate) type RoutedMutationService = FilesystemService<VaultClock, SubstrateRouter>;
+pub(crate) type RoutedMutationService = FilesystemService<VaultClock, NoteRouter>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IndexCollection {
@@ -292,12 +293,21 @@ impl ContextOsServer {
             clock: time,
             zone: OperatorTimeZone::try_from(&value.server)?,
         });
-        let filesystem = compose::filesystem(&value, &roots)?;
+        let directories = compose::directories(&value, &roots)?;
+        let state_directories: Vec<std::path::PathBuf> = directories
+            .iter()
+            .map(|directories| directories.state.clone())
+            .collect();
+        let compose::RecordFilesystems {
+            records,
+            tools,
+            derived: filesystem,
+        } = compose::with_records(compose::filesystem(&value, &roots)?, &roots, &directories, &clock);
         let plain_mutations = FilesystemService::from(FilesystemServiceConfig {
             filesystem: filesystem.clone(),
             clock: clock.clone(),
         });
-        let git = Arc::new(compose::git_services(&value, &roots, &clock)?);
+        let git = Arc::new(compose::git_services(&value, &roots, &clock, &records)?);
         let indexes = Arc::new(compose::index_services(&compose::IndexWiring {
             config: &value,
             roots: &roots,
@@ -317,10 +327,10 @@ impl ContextOsServer {
                 .map(|vault| vault.git.commit_debounce_s)
                 .collect::<Vec<_>>(),
         );
-        let (search, search_unavailable) = compose::search_services(&value, &roots, purpose)?;
+        let record_source = compose::record_source(&records, &roots);
+        let (search, search_unavailable) = compose::search_services(&value, &roots, &record_source, purpose)?;
         let search = Arc::new(search);
         let (doctor_projection, projection) = compose::projections(&value, &roots, &filesystem, purpose)?;
-        let state_directories = compose::state_directories(&value, &roots)?;
         let events = compose::vault_events(
             &value,
             &state_directories,
@@ -346,13 +356,7 @@ impl ContextOsServer {
             projection: projection.clone(),
             events,
         });
-        let mutations = FilesystemService::from(RoutedFilesystemServiceConfig {
-            filesystem: filesystem
-                .clone()
-                .with_server_owned_folders(crate::server_owned_folders::server_owned_folders()),
-            clock: clock.clone(),
-            services: router.clone(),
-        });
+        let mutations = compose::record_mutations(&records, &tools, &clock, &router, purpose);
         let module_router = Self::module_router(&modules)?;
         let resource_link_threshold_bytes = Self::resource_link_threshold_bytes(&value)?;
         let file_names = compose::file_name_indexes(&roots, &filesystem)?;
@@ -370,11 +374,10 @@ impl ContextOsServer {
             roots: Arc::new(roots),
             // The same owned folders as the mutation service, so a tool that plans before it writes can be refused up
             // front by the same rule.
-            filesystem: Arc::new(
-                filesystem.with_server_owned_folders(crate::server_owned_folders::server_owned_folders()),
-            ),
+            filesystem: Arc::new(tools.with_server_owned_folders(crate::server_owned_folders::server_owned_folders())),
+            records,
             file_names: Arc::new(file_names),
-            mutations: Arc::new(mutations),
+            mutations,
             router: Arc::new(router),
             writes,
             indexes,
@@ -480,6 +483,7 @@ pub(crate) fn open_vault_search(
     config: &VaultConfig,
     root: &contextos_core::VaultRoot,
     root_id: VaultRootId,
+    records: &RecordSource,
     purpose: Purpose,
 ) -> Result<VaultSearchService, ServerBuildError> {
     let state_directory = crate::state_dir::resolve_state_directory(config.state_directory.as_deref(), root.path())?;
@@ -495,7 +499,7 @@ pub(crate) fn open_vault_search(
         semantic_enabled = semantic.is_some(),
         "opening vault search service"
     );
-    VaultSearchService::try_from(VaultSearchConfig {
+    let search = VaultSearchConfig {
         root_id,
         root: root.path().to_path_buf(),
         excludes: config.search.exclude.clone(),
@@ -507,6 +511,10 @@ pub(crate) fn open_vault_search(
         graph_enabled: config.search.graph,
         graph_backend: config.search.graph_backend.into(),
         semantic,
+    };
+    VaultSearchService::try_from(RecordedVaultSearch {
+        config: search,
+        records: records.clone(),
     })
     .inspect_err(|error| log_search_unopened(root, &state_directory, error, purpose))
     .map_err(ServerBuildError::from)

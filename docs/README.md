@@ -8,6 +8,7 @@ Usage documentation for the `contextos` MCP server and the `contextos-web` web i
 - [`mcp-service.md`](mcp-service.md): running the MCP server as a background service over HTTP: installing, starting, stopping, and recovering it
 - [`mcp-tools.md`](mcp-tools.md): the MCP tools the server registers
 - [`search.md`](search.md): full-text, semantic, and blended search: paging, sorting, relevance, and degradation
+- [`record-storage.md`](record-storage.md): keeping a base's records in SQLite: a working example, moving a base of notes, backups, and rebuilding
 
 - [`link-expansion.md`](link-expansion.md): how `fs_attach_file` and `frontmatter_read` resolve every link in a note to a vault path
 - [`rendering.md`](rendering.md): how the web interface renders notes, Base, Canvas, and diagram files: the pipeline, the dialect, the fence vocabulary, and the author HTML allowlist

@@ -15,6 +15,11 @@ pub enum SearchError {
     InvalidQuery { query: String, reason: String },
     #[error("document {path} could not be read for indexing: {source}")]
     DocumentRead { path: String, source: std::io::Error },
+    #[error("the record at {path} cannot be read: {source}")]
+    Record {
+        path: String,
+        source: contextos_core::RecordStoreError,
+    },
     #[error("frontmatter filter '{field}' must be a string, number, or boolean")]
     InvalidFieldFilter { field: String },
     #[error("link graph cache {path} could not be persisted: {source}")]
@@ -125,7 +130,12 @@ impl SearchError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::IndexStorage { .. }
+            Self::Record {
+                source: contextos_core::RecordStoreError::Refused { code, .. },
+                ..
+            } => code,
+            Self::Record { .. }
+            | Self::IndexStorage { .. }
             | Self::IndexDirectory { .. }
             | Self::DocumentRead { .. }
             | Self::GraphStorage { .. } => "index/storage",
@@ -164,8 +174,9 @@ impl SearchError {
 
     /// Returns an actionable remediation hint for the operator.
     #[must_use]
-    pub const fn remediation(&self) -> &'static str {
+    pub fn remediation(&self) -> &str {
         match self {
+            Self::Record { source, .. } => record_remediation(source),
             Self::IndexStorage { .. }
             | Self::IndexDirectory { .. }
             | Self::DocumentRead { .. }
@@ -261,10 +272,17 @@ impl SearchError {
             }
             Self::EmbeddingPathInvalid { source, .. } | Self::GraphPathInvalid { source, .. } => source.remediation(),
             Self::HiddenPatternsInvalid { .. } => {
-                "Correct the vault's `hidden` patterns in the configuration, which use the same syntax as a .gitignore \
-                 file."
+                "Correct the vault's `hidden` patterns in the configuration, which use the same syntax as a .gitignore file."
             }
         }
+    }
+}
+
+/// The store's own remedy for a refusal, or the general one.
+fn record_remediation(source: &contextos_core::RecordStoreError) -> &str {
+    match source {
+        contextos_core::RecordStoreError::Refused { remediation, .. } => remediation,
+        _ => "Retry once the record store can be read; run doctor if it cannot.",
     }
 }
 

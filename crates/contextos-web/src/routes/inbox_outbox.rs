@@ -735,6 +735,15 @@ struct CreateTaskResult {
     key: Option<String>,
 }
 
+/// Why the server refused to create the task, in its own words.
+#[derive(Debug, Default, Deserialize)]
+struct CreateTaskRefusal {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
 /// `body` with each named path normalised and required to lie inside the pending Inbox: an ingest creates a task
 /// for the curator agent naming that path, so a request may never name anything else in the vault.
 fn confined_to_pending_inbox(config: &InboxOutboxConfig, body: IngestBody) -> Result<IngestBody, String> {
@@ -870,16 +879,14 @@ async fn ingest_dispatch(
             };
             inbox_response(&client, vault_name, &config, raw_path, None, Some(notice)).await
         }
-        Ok(_) => {
-            inbox_response(
-                &client,
-                vault_name,
-                &config,
-                raw_path,
-                Some("The task could not be created.".to_owned()),
-                None,
-            )
-            .await
+        Ok(refused) => {
+            let CreateTaskRefusal { code, message } = refused.into_typed().unwrap_or_default();
+            let code = code.map(|code| format!(" ({code})")).unwrap_or_default();
+            let reason = match message {
+                Some(message) => format!("The task could not be created: {message}{code}"),
+                None => format!("The task could not be created{code}."),
+            };
+            inbox_response(&client, vault_name, &config, raw_path, Some(reason), None).await
         }
         Err(McpCallError::Unreachable { .. } | McpCallError::Refused { .. }) => unreachable(),
     }

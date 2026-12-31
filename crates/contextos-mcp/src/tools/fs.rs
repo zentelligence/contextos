@@ -569,7 +569,7 @@ impl ContextOsServer {
                 exclude_patterns: input.exclude_patterns,
                 max_results,
             };
-            Ok(SearchToolResult::from(filesystem.search_files(&request)?))
+            Ok(SearchToolResult::from(filesystem.find_paths(&request)?))
         })
         .await
     }

@@ -33,7 +33,7 @@ pub struct IndexStatusReport {
 pub struct ScanFailure {
     pub code: &'static str,
     pub message: String,
-    pub remediation: &'static str,
+    pub remediation: String,
 }
 
 impl From<&SearchError> for ScanFailure {
@@ -41,7 +41,7 @@ impl From<&SearchError> for ScanFailure {
         Self {
             code: value.code(),
             message: value.to_string(),
-            remediation: value.remediation(),
+            remediation: value.remediation().to_owned(),
         }
     }
 }

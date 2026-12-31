@@ -7,7 +7,7 @@ use contextos_core::{Clock, ContentHash, OpKind, OperationEvent, Origin};
 use git2::{IndexAddOption, IndexEntry};
 use sha2::{Digest, Sha256};
 
-use crate::{Git2Vault, GitCommitFailure, GitError, PENDING_DIRECTORY, PendingBatch, open_repository};
+use crate::{Git2Vault, GitCommitFailure, GitError, PENDING_DIRECTORY, PendingBatch};
 
 /// One explicit or debounced commit outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,7 +42,7 @@ where
                 message: None,
             });
         }
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let mut index = repository.index().map_err(GitError::Repository)?;
         for path in &recorded {
             let absolute = self.root.path().join(path);
@@ -170,7 +170,7 @@ where
             });
         }
 
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let parent = repository
             .head()
             .and_then(|head| head.peel_to_commit())
@@ -219,19 +219,32 @@ where
 
     pub(crate) fn stage_event(&self, event: &OperationEvent) -> Result<(), GitError> {
         let mut pending = self.pending.lock().map_err(|_| GitError::PendingStateUnavailable)?;
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         let mut index = repository.index().map_err(GitError::Repository)?;
 
+        let mut staged = false;
         for path in &event.paths {
             let relative = self.relative_path(path)?;
+            // A path with no file that Git does not track, such as that of a record held in a database, leaves
+            // nothing to stage.
+            let absent = std::fs::symlink_metadata(<&Path>::from(path))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if absent && !index.iter().any(|entry| entry_is_within(&entry, relative)) {
+                continue;
+            }
+            staged = true;
             self.record_pending_path(relative)?;
-            let remove = event.kind == OpKind::Delete || (event.kind == OpKind::Move && !<&Path>::from(path).exists());
+            let remove =
+                absent || event.kind == OpKind::Delete || (event.kind == OpKind::Move && !<&Path>::from(path).exists());
             if remove {
                 index.remove_all([relative], None).map_err(GitError::Repository)?;
             } else {
                 Self::stage_present_path(&mut index, relative, <&Path>::from(path))?;
             }
             pending.paths.insert(relative.to_path_buf());
+        }
+        if !staged {
+            return Ok(());
         }
         index.write().map_err(GitError::Repository)?;
         pending.events.push(event.clone());
@@ -362,7 +375,7 @@ where
     }
 
     fn pending_directory(&self) -> Result<PathBuf, GitError> {
-        Ok(open_repository(self.root.path())?.path().join(PENDING_DIRECTORY))
+        Ok(self.repository()?.path().join(PENDING_DIRECTORY))
     }
 
     pub(crate) fn stage_present_path(
@@ -393,7 +406,8 @@ fn entry_is_within(entry: &IndexEntry, path: &Path) -> bool {
     let Some(path) = path.to_str() else {
         return false;
     };
-    let normalised = path.replace('\\', "/");
+    // Only where it is the separator is a backslash one: elsewhere it is part of a name.
+    let normalised = path.replace(std::path::MAIN_SEPARATOR, "/");
     entry.path == normalised.as_bytes() || entry.path.starts_with(format!("{normalised}/").as_bytes())
 }
 

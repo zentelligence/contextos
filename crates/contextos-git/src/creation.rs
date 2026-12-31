@@ -4,7 +4,7 @@ use contextos_core::{Clock, ReportsCreation, VaultPath};
 use git2::{Repository, Sort};
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::{Git2Vault, GitError, open_repository};
+use crate::{Git2Vault, GitError};
 
 impl<C> ReportsCreation for Git2Vault<C>
 where
@@ -32,7 +32,7 @@ where
 {
     fn first_commit_time(&self, path: &VaultPath) -> Result<Option<OffsetDateTime>, GitError> {
         self.relative_path(path)?;
-        let repository = match open_repository(self.root.path()) {
+        let repository = match self.repository() {
             Ok(repository) => repository,
             Err(GitError::NotRepository) => return Ok(None),
             Err(error) => return Err(error),

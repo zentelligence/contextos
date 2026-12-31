@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use contextos_core::{
-    Clock, OperationEvent, OperationWarning, VaultPath, VaultPathInput, VaultRoot, VaultSet, VersionsVault,
+    Clock, OperationEvent, OperationWarning, RecordStore, VaultPath, VaultPathInput, VaultRoot, VaultSet, VersionsVault,
 };
 use git2::{Repository, Signature, Time};
 
@@ -58,6 +58,7 @@ pub struct Git2Vault<C> {
     author_email: String,
     allow_destructive_restore: bool,
     protected_restore_paths: Vec<PathBuf>,
+    records: Option<Arc<dyn RecordStore>>,
     pending: Arc<Mutex<PendingBatch>>,
 }
 
@@ -108,8 +109,50 @@ impl<C> TryFrom<Git2VaultConfig<C>> for Git2Vault<C> {
             author_email: value.author_email,
             allow_destructive_restore: value.allow_destructive_restore,
             protected_restore_paths: value.protected_restore_paths,
+            records: None,
             pending: Arc::new(Mutex::new(PendingBatch::default())),
         })
+    }
+}
+
+impl<C> Git2Vault<C> {
+    /// This adapter with the records of `store`: a restore of a path that holds a record starts from the record, as
+    /// writes there do, and not from a note generated from it, which may have been edited since.
+    #[must_use]
+    pub fn with_record_store(mut self, store: Arc<dyn RecordStore>) -> Self {
+        self.records = Some(store);
+        self
+    }
+}
+
+/// `text` as an ignore rule reads it literally, given that it holds no line break.
+fn literal(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let escape = matches!(character, '*' | '?' | '[' | ']' | '!' | '#' | '\\').then_some('\\');
+            escape.into_iter().chain([character])
+        })
+        .collect()
+}
+
+/// A name as an ignore rule matches it in any letter case, since a file system may open it under any.
+struct AnyCase<'a>(&'a str);
+
+impl std::fmt::Display for AnyCase<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for character in self.0.chars() {
+            if character.is_ascii_alphabetic() {
+                write!(
+                    formatter,
+                    "[{}{}]",
+                    character.to_ascii_lowercase(),
+                    character.to_ascii_uppercase()
+                )?;
+            } else {
+                formatter.write_str(&literal(character.encode_utf8(&mut [0; 4])))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -117,6 +160,58 @@ impl<C> Git2Vault<C>
 where
     C: Clock,
 {
+    /// The vault's repository, taking up nothing in a sealed folder.
+    pub(crate) fn repository(&self) -> Result<Repository, GitError> {
+        let repository = open_repository(self.root.path())?;
+        self.ignore_sealed(&repository)?;
+        Ok(repository)
+    }
+
+    /// Has `repository`, for as long as it is open, ignore what lies in a sealed folder of this vault, so that nothing
+    /// there is read or committed.
+    pub(crate) fn ignore_sealed(&self, repository: &Repository) -> Result<(), GitError> {
+        for rule in self.sealed_rules()? {
+            repository.add_ignore_rule(&rule).map_err(GitError::Repository)?;
+        }
+        Ok(())
+    }
+
+    /// The ignore rules that keep Git from what is sealed in this vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitError::Unignorable`] for a sealed folder no rule can name, so that Git takes up nothing rather than
+    /// take up what is sealed.
+    pub(crate) fn sealed_rules(&self) -> Result<Vec<String>, GitError> {
+        // `None` for a folder outside this vault, which needs no rule.
+        let below = |folder: &Path| -> Result<Option<String>, GitError> {
+            let Ok(below) = folder.strip_prefix(self.root.path()) else {
+                return Ok(None);
+            };
+            // A rule is one line of text.
+            let below = below
+                .to_str()
+                .filter(|below| !below.contains(['\n', '\r']))
+                .ok_or_else(|| GitError::Unignorable {
+                    path: folder.to_path_buf(),
+                })?;
+            Ok(Some(literal(&below.replace(std::path::MAIN_SEPARATOR, "/"))))
+        };
+        let mut rules = Vec::new();
+        for folder in self.roots.sealed() {
+            if let Some(folder) = below(folder)? {
+                rules.push(format!("/{folder}/"));
+            }
+        }
+        for sealed in self.roots.sealed_names() {
+            if let Some(folder) = below(&sealed.folder)? {
+                let separator = if folder.is_empty() { "" } else { "/" };
+                rules.push(format!("/{folder}{separator}{}*", AnyCase(&sealed.beginning)));
+            }
+        }
+        Ok(rules)
+    }
+
     /// Reports whether this vault currently contains a Git repository.
     #[must_use]
     pub fn is_repository(&self) -> bool {
@@ -130,7 +225,7 @@ where
     ///
     /// Returns a typed repository error when the vault has no readable repository.
     pub fn has_commits(&self) -> Result<bool, GitError> {
-        let repository = open_repository(self.root.path())?;
+        let repository = self.repository()?;
         match repository.head() {
             Ok(_) => Ok(true),
             Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(false),

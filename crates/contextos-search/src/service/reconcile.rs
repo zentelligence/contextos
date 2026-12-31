@@ -8,16 +8,14 @@
 //! never-built graph is repaired.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use contextos_core::VaultSet;
 
-use crate::sync::SourceStamp;
 use crate::{FileEntry, NoteStamp, SearchError};
 
 use super::VaultSearchService;
 use super::maintenance::read_graph_note;
-use super::scan::{resolve_single_root_set, walk_files};
+use super::scan::resolve_single_root_set;
 
 /// What bringing the graph up to date found.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,9 +54,8 @@ impl VaultSearchService {
     pub fn reconcile_graph(&self) -> Result<GraphReconcileReport, SearchError> {
         let graph = self.graph_store()?;
         let roots = resolve_single_root_set(&self.root)?;
-        let mut listed = Vec::new();
-        walk_files(&self.root, &self.root, &self.hidden, &mut listed)?;
-        let disk: BTreeSet<String> = listed.into_iter().collect();
+        let snapshot = self.documents.snapshot();
+        let disk: BTreeSet<String> = self.documents.files_below(&snapshot, &self.hidden, "")?;
         let known = Self::locked(&graph).knowledge()?;
 
         let mut report = GraphReconcileReport {
@@ -67,6 +64,13 @@ impl VaultSearchService {
         };
         let mut entries = Vec::new();
         for gone in known.files.union(&known.nodes).filter(|path| !disk.contains(*path)) {
+            if snapshot.retains(gone) {
+                // Still a file links resolve against, although it cannot be read now.
+                if !known.files.contains(gone) {
+                    entries.push(FileEntry::File(gone.clone()));
+                }
+                continue;
+            }
             report.files_removed = report.files_removed.saturating_add(1);
             entries.push(FileEntry::Removed {
                 path: gone.clone(),
@@ -82,23 +86,28 @@ impl VaultSearchService {
                 }
                 continue;
             }
-            let absolute = self.root.join(path);
-            let Some(stamp) = SourceStamp::of(&absolute) else {
+            let Some(stamp) = self.documents.stamp(&snapshot, path) else {
                 continue;
             };
-            let unchanged = matches!(known.notes.get(path), Some(Some(read)) if *read == NoteStamp::from(stamp));
+            let unchanged = snapshot.withholds(path)
+                || matches!(known.notes.get(path), Some(Some(read)) if *read == NoteStamp::from(stamp));
             if unchanged {
                 if !held {
                     entries.push(FileEntry::File(path.clone()));
                 }
                 continue;
             }
-            if let Some(entry) = Self::reread_note(&roots, path, &absolute)? {
+            let source = match self.documents.read_listed(&snapshot, path) {
+                Ok(source) => source,
+                Err(SearchError::Record { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(source) = source {
                 if !held {
                     report.files_added = report.files_added.saturating_add(1);
                 }
                 report.notes_read = report.notes_read.saturating_add(1);
-                entries.push(entry);
+                entries.push(FileEntry::from(read_graph_note(&roots, path, &source)?));
             }
         }
         if entries.is_empty() {
@@ -124,17 +133,12 @@ impl VaultSearchService {
         }
     }
 
-    /// The graph's entry for the note at `absolute`, read now, or `None` when the file vanished before it was read.
-    pub(super) fn reread_note(
-        roots: &VaultSet,
-        relative: &str,
-        absolute: &Path,
-    ) -> Result<Option<FileEntry>, SearchError> {
-        match read_graph_note(roots, relative, absolute) {
-            Ok(note) => Ok(Some(FileEntry::from(note))),
-            Err(_) if SourceStamp::of(absolute).is_none() => Ok(None),
-            Err(error) => Err(error),
-        }
+    /// The graph's entry for the note at `relative`, read now, or `None` when it vanished before it was read.
+    pub(super) fn reread_note(&self, roots: &VaultSet, relative: &str) -> Result<Option<FileEntry>, SearchError> {
+        self.documents
+            .read(relative)?
+            .map(|source| read_graph_note(roots, relative, &source).map(FileEntry::from))
+            .transpose()
     }
 }
 

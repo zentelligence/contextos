@@ -526,6 +526,31 @@ async fn ingesting_a_pending_item_creates_a_task_assigned_to_the_curator_and_lea
 }
 
 #[tokio::test]
+async fn an_ingest_the_server_refuses_says_why_and_creates_no_task() -> Result<(), BoxError> {
+    let vault_dir = tempfile::tempdir()?;
+    let config_dir = tempfile::tempdir()?;
+    write(vault_dir.path(), "index.md", "# Root\n")?;
+    write(vault_dir.path(), "inbox/draft.md", "# Draft\n")?;
+    seed_tasks_base(vault_dir.path())?;
+    write(vault_dir.path(), "memory/tasks.md", "---\nkey_format: nonsense\n---\n")?;
+    seed_karla(vault_dir.path())?;
+    let router = router_over(vault_dir.path(), config_dir.path()).await?;
+
+    let (status, body) = post_json(
+        &router,
+        &format!("/{VAULT_NAME}/inbox/execute/ingest"),
+        r#"{"file_path": "inbox/draft.md"}"#,
+    )
+    .await?;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("The task could not be created: "), "{body}");
+    assert!(body.contains("(format/base-sidecar)"), "{body}");
+    assert!(!vault_dir.path().join("memory/tasks").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn ingesting_with_an_unregistered_curator_agent_refuses_and_creates_no_task() -> Result<(), BoxError> {
     let vault_dir = tempfile::tempdir()?;
     let config_dir = tempfile::tempdir()?;

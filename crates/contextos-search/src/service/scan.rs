@@ -11,17 +11,14 @@ use time::OffsetDateTime;
 
 use crate::SearchError;
 
-/// Reports whether `relative` is an in-scope markdown path: it must end
-/// with `.md` and must not fall under any configured exclude prefix. This
-/// mirrors `sync::in_scope`, duplicated here (rather than shared) to keep
-/// the already-delivered `sync` module unchanged.
-pub(super) fn is_markdown(relative: &str) -> bool {
+/// Reports whether `relative` names a Markdown file by its extension.
+pub(crate) fn is_markdown(relative: &str) -> bool {
     Path::new(relative)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }
 
-pub(super) fn is_excluded(excludes: &[String], relative: &str) -> bool {
+pub(crate) fn is_excluded(excludes: &[String], relative: &str) -> bool {
     excludes.iter().any(|prefix| {
         relative == prefix.as_str()
             || relative
@@ -37,7 +34,7 @@ fn forward_slash(path: &Path) -> String {
         .join("/")
 }
 
-pub(super) fn walk_markdown(
+pub(crate) fn walk_markdown(
     root: &Path,
     directory: &Path,
     excludes: &[String],
@@ -78,7 +75,7 @@ pub(super) fn walk_markdown(
 /// links resolve against: it is not narrowed by the search exclusions, because a link to an image, a canvas, or a note
 /// in an excluded folder resolves all the same, but it is narrowed by the hidden patterns every other tool honours, so
 /// a link never reaches a file they all hide.
-pub(super) fn walk_files(
+pub(crate) fn walk_files(
     root: &Path,
     directory: &Path,
     hidden: &HiddenPaths,
@@ -129,7 +126,7 @@ pub(super) fn walk_files(
 /// Builds a single-root `VaultSet` from the already-resolved vault root,
 /// used to construct throwaway `VaultPath`s for files discovered by the
 /// rebuild walk.
-pub(super) fn resolve_single_root_set(root: &Path) -> Result<VaultSet, SearchError> {
+pub(crate) fn resolve_single_root_set(root: &Path) -> Result<VaultSet, SearchError> {
     let vault_root = VaultRoot::try_from(root.to_path_buf()).map_err(|source| root_set_error(root, source))?;
     VaultSet::try_from(vec![vault_root]).map_err(|source| root_set_error(root, source))
 }
@@ -143,7 +140,7 @@ fn root_set_error(root: &Path, source: PathError) -> SearchError {
 
 /// Returns the newest modification time of any file under `dir`, or `None`
 /// when `dir` is missing or contains no files.
-pub(super) fn newest_mtime_under(dir: &Path) -> Result<Option<OffsetDateTime>, SearchError> {
+pub(crate) fn newest_mtime_under(dir: &Path) -> Result<Option<OffsetDateTime>, SearchError> {
     let mut newest: Option<OffsetDateTime> = None;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {

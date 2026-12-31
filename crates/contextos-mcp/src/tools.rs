@@ -11,6 +11,7 @@ pub(crate) mod base_sidecar;
 pub(crate) mod diagnostics;
 pub(crate) mod doctor;
 mod doctor_projection;
+mod doctor_records;
 pub(crate) mod ephemeris;
 pub(crate) mod frontmatter_link;
 pub(crate) mod frontmatter_link_types;

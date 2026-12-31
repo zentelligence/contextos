@@ -264,7 +264,7 @@ impl ModuleContextError {
     /// Actionable remediation suitable for an MCP error response, matching
     /// every core tool's own error shape.
     #[must_use]
-    pub fn remediation(&self) -> &'static str {
+    pub fn remediation(&self) -> &str {
         match self {
             Self::Path(error) => error.remediation(),
             Self::Filesystem(error) => error.remediation(),

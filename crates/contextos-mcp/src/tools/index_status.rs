@@ -162,7 +162,7 @@ impl From<&ScanFailure> for StoreFailureToolResult {
         Self {
             code: value.code.to_owned(),
             message: value.message.clone(),
-            remediation: value.remediation.to_owned(),
+            remediation: value.remediation.clone(),
         }
     }
 }

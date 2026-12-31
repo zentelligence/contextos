@@ -60,6 +60,9 @@ impl IntoCallToolResult for ToolFailure {
 pub(crate) enum ToolError {
     #[error(transparent)]
     Path(#[from] PathError),
+    /// A record store's refusal met by a tool before it writes.
+    #[error(transparent)]
+    Records(#[from] contextos_core::RecordStoreError),
     #[error(transparent)]
     Filesystem(FsError),
     #[error(transparent)]
@@ -292,11 +295,16 @@ fn classify_wrapped(value: &ToolError) -> Option<Classified<'_>> {
             error.path().map(std::path::Path::to_path_buf),
             error.remediation(),
         ),
-        ToolError::Filesystem(error) => (
+        // A record store's refusal of a restored file keeps its own code and remedy.
+        ToolError::Filesystem(error)
+        | ToolError::GitWrite(contextos_git::GitWriteError::Write(error @ FsError::Record { .. })) => (
             error.code(),
             error.path().map(std::path::Path::to_path_buf),
             error.remediation(),
         ),
+        ToolError::Records(contextos_core::RecordStoreError::Refused { code, remediation, .. }) => {
+            (code, None, remediation)
+        }
         ToolError::KeyReservedNoteNotWritten { source, .. } => (
             "io/key-reserved-note-not-written",
             source.path().map(std::path::Path::to_path_buf),
@@ -328,9 +336,17 @@ fn classify_wrapped(value: &ToolError) -> Option<Classified<'_>> {
         ToolError::Git(error) => (
             error.code(),
             None,
-            "Initialise the repository or correct the Git request, and retry.",
+            error
+                .remediation()
+                .unwrap_or("Initialise the repository or correct the Git request, and retry."),
         ),
-        ToolError::GitWrite(error) => (error.code(), None, "Resolve the Git or vault write error, and retry."),
+        ToolError::GitWrite(error) => (
+            error.code(),
+            None,
+            error
+                .remediation()
+                .unwrap_or("Resolve the Git or vault write error, and retry."),
+        ),
         ToolError::Search(error) => (error.code(), None, error.remediation()),
         ToolError::Resource(error) => {
             let (code, remediation) = error.code_and_remediation();
@@ -449,6 +465,8 @@ fn classify_server_worded(value: &ToolError) -> Classified<'_> {
         ),
         ToolError::Join(_)
         | ToolError::BatchAssembly
+        // A store refusal carries its own code; the rest of its failures reach callers as filesystem errors.
+        | ToolError::Records(_)
         | ToolError::RootLockMissing { .. }
         | ToolError::MermaidRenderNotUtf8
         | ToolError::MermaidDiagnosticSerialisation(_)
