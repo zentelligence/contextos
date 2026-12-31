@@ -224,7 +224,7 @@ async fn a_base_is_deleted_only_once_its_database_holds_no_record() -> Result<()
 #[tokio::test]
 async fn a_base_whose_database_is_missing_is_not_deleted() -> Result<(), BoxError> {
     let (vault, server) = one_book().await?;
-    std::fs::remove_file(vault.database())?;
+    let server = vault.lose_under(server, support::record_notes::server)?;
 
     assert_eq!(
         refused(&server, "fs_delete_file", deleting("memory/reading.base")).await?,

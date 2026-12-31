@@ -67,8 +67,11 @@ fn a_row_that_is_not_there_to_be_asked_about_is_taken_to_hold_records() -> Resul
     let root = removal.path.root_id();
 
     assert!(vault.server.records.holds_records(root, &unregistered));
-    std::fs::remove_file(vault.database_file())?;
-    assert!(vault.server.records.holds_records(root, &unregistered));
+    // The server has the database open, and Windows removes no file that is.
+    if cfg!(unix) {
+        std::fs::remove_file(vault.database_file())?;
+        assert!(vault.server.records.holds_records(root, &unregistered));
+    }
     Ok(())
 }
 

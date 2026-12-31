@@ -3,18 +3,22 @@
 
 mod support;
 
+#[cfg(unix)]
 use contextos_mcp::ContextOsServer;
 use serde_json::{Value, json};
 use support::record_lost::{findings, text};
-use support::record_notes::{WITHOUT_NOTES, server};
-use support::record_vault::{
-    BoxError, READING_BASE, RecordVault, SQLITE, TEMPLATE, book, call, note, ok, refused, sidecar,
-};
+use support::record_notes::server;
+use support::record_vault::{BoxError, RecordVault, SQLITE, TEMPLATE, book, call, note, ok, refused, sidecar};
+#[cfg(unix)]
+use support::{record_notes::WITHOUT_NOTES, record_vault::READING_BASE};
 
+#[cfg(unix)]
 const SHELVED: &str = "shelf/reading.base";
+#[cfg(unix)]
 const FIRST: &str = "memory/reading/book-001.md";
 
 /// The reading base kept in a folder of its own, away from its records, holding one book.
+#[cfg(unix)]
 async fn shelved() -> Result<RecordVault, BoxError> {
     let vault = RecordVault::empty()?;
     vault.put("templates/reading.md", TEMPLATE)?;

@@ -58,6 +58,8 @@ async fn restoring_generated_notes_restores_their_records() -> Result<(), BoxErr
     Ok(())
 }
 
+/// A commit waiting its turn keeps the database open after the server has gone, and Windows removes no file that is.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_restore_over_a_base_whose_database_is_gone_says_so_and_how_to_mend_it() -> Result<(), BoxError> {
     let (vault, server, baseline) = changed_books().await?;

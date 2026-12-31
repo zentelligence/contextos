@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::test_support::{Readings, TestResult, bases, code, open};
+use crate::test_support::{Readings, TestResult, bases, code};
 use crate::{Access, VaultDatabase};
 
 fn sqlite(state: &Path, sql: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -183,9 +183,13 @@ fn files(folder: &Path) -> Result<BTreeMap<OsString, Vec<u8>>, std::io::Error> {
 #[test]
 fn looking_at_a_file_that_is_no_database_changes_nothing_beside_it() -> TestResult {
     for beside in [&["-journal"][..], &["-wal"], &["-journal", "-wal"], &[]] {
-        // A folder name holding what a URI would read as syntax.
+        // A folder name holding what a URI would read as syntax, as far as Windows allows it in a name.
         let root = tempfile::tempdir()?;
-        let state = root.path().join("a state #1 100%?");
+        let state = root.path().join(if cfg!(windows) {
+            "a state #1 100%"
+        } else {
+            "a state #1 100%?"
+        });
         std::fs::create_dir(&state)?;
         let file = database_file(&state);
         std::fs::write(
@@ -242,7 +246,7 @@ fn a_database_that_permission_refuses_is_unreadable_and_not_damaged() -> TestRes
     }
 
     assert!(matches!(inspect_database(state), DatabaseCondition::Unreadable));
-    assert_eq!(code(open(state)), Some("records/storage"));
+    assert_eq!(code(crate::test_support::open(state)), Some("records/storage"));
     Ok(())
 }
 

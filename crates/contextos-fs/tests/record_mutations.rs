@@ -465,7 +465,8 @@ fn trash_record_child() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
+/// Only here can the trash be moved to a folder of the test's own, and so blocked.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_record_that_cannot_be_trashed_is_not_deleted() -> TestResult {
     let data_home = tempfile::tempdir()?;
@@ -483,7 +484,7 @@ fn a_record_that_cannot_be_trashed_is_not_deleted() -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn untrashable_record_child() -> TestResult {
     if std::env::var_os("CONTEXTOS_RECORD_UNTRASHABLE").is_none() {

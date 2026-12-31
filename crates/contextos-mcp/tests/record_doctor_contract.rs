@@ -58,7 +58,7 @@ async fn healthy_record_databases_pass_as_one_check() -> Result<(), BoxError> {
 async fn a_missing_database_is_reported_with_what_a_rebuild_would_use_and_lose() -> Result<(), BoxError> {
     let vault = noted().await?;
     let server = server(&vault)?;
-    lose(&vault)?;
+    let server = vault.lose_under(server, support::record_notes::server)?;
 
     let found = looked(&vault, &server, "record_database_missing").await?;
 

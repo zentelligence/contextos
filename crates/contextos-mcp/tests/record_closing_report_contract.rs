@@ -23,15 +23,13 @@ async fn a_rebuild_is_reported_when_the_closing_report_cannot_be_made() -> Resul
     let vault = noted().await?;
     let other = tempfile::Builder::new().prefix("other").tempdir()?;
     let mut config = vault.configured()?;
-    let mut second = RecordVault::config(
-        other.path(),
-        &other.path().join(".state"),
-        &other.path().join(".sqlite"),
-    )?;
+    // Kept outside the vault that is to go, since Windows removes no folder holding a file that is open.
+    let kept = tempfile::tempdir()?;
+    let mut second = RecordVault::config(other.path(), &kept.path().join("state"), &kept.path().join("sqlite"))?;
     config.vaults.append(&mut second.vaults);
-    let server = ContextOsServer::try_from(config)?;
+    let server = ContextOsServer::try_from(config.clone())?;
     let database = vault.database();
-    std::fs::remove_file(&database)?;
+    let server = vault.lose_under(server, |_| Ok(ContextOsServer::try_from(config)?))?;
     // The assessment reads every configured vault, and one of them has gone.
     other.close()?;
 
@@ -54,14 +52,12 @@ async fn the_report_of_such_a_call_says_it_could_not_be_made() -> Result<(), Box
     let vault = noted().await?;
     let other = tempfile::Builder::new().prefix("other").tempdir()?;
     let mut config = vault.configured()?;
-    let mut second = RecordVault::config(
-        other.path(),
-        &other.path().join(".state"),
-        &other.path().join(".sqlite"),
-    )?;
+    // Kept outside the vault that is to go, since Windows removes no folder holding a file that is open.
+    let kept = tempfile::tempdir()?;
+    let mut second = RecordVault::config(other.path(), &kept.path().join("state"), &kept.path().join("sqlite"))?;
     config.vaults.append(&mut second.vaults);
-    let server = ContextOsServer::try_from(config)?;
-    std::fs::remove_file(vault.database())?;
+    let server = ContextOsServer::try_from(config.clone())?;
+    let server = vault.lose_under(server, |_| Ok(ContextOsServer::try_from(config)?))?;
     other.close()?;
 
     let result = structured(&server, "doctor_resolve", json!({"path": named(&vault)?})).await?;

@@ -107,6 +107,7 @@ fn a_base_that_can_be_read_is_carried_as_it_was_and_one_that_cannot_is_named() -
     let readable = held(&mut readings.database, &readings.id, &readings.columns)?;
     let summary = readings.database.base_with_id(&readings.id)?;
     damage(&readings.database, readings.directory.path(), "records_2")?;
+    let readings = readings.closed()?;
     assert_eq!(inspect_database(readings.directory.path()), DatabaseCondition::Damaged);
     let before = files(readings.directory.path())?;
 
@@ -221,6 +222,7 @@ fn nothing_is_salvaged_from_a_database_that_is_not_damaged() -> TestResult {
         code(survey_damaged(readings.directory.path(), |_| true)),
         Some("records/database-not-lost")
     );
+    let readings = readings.closed()?;
     std::fs::remove_file(database_file(readings.directory.path()))?;
     assert_eq!(
         code(survey_damaged(readings.directory.path(), |_| true)),
@@ -258,6 +260,7 @@ fn a_carried_base_keeps_its_folder_and_takes_another_that_holds_its_records() ->
     let (readings, _, _) = vault()?;
     let before = readings.database.record_paths(&readings.id)?;
     damage(&readings.database, readings.directory.path(), "records_2")?;
+    let readings = readings.closed()?;
 
     let mut rebuild = Rebuild::begin(readings.directory.path())?;
     rebuild.carry(|_| true)?;

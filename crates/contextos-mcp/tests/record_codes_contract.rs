@@ -1,4 +1,7 @@
-//! Refusals of a base's records that need a particular state of the vault or its database to be reached.
+//! Refusals of a base's records that need a particular state of the vault or its database to be reached, which Unix
+//! permissions make.
+
+#![cfg(unix)]
 
 mod support;
 
@@ -8,7 +11,6 @@ use support::record_notes::{WITHOUT_NOTES, server};
 use support::record_vault::{BoxError, RecordVault, refused};
 
 /// The database is made and marked, and the sidecar that would name it cannot be written.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_new_database_whose_id_cannot_be_written_to_the_sidecar_says_so() -> Result<(), BoxError> {
     use std::os::unix::fs::PermissionsExt;
@@ -31,7 +33,6 @@ async fn a_new_database_whose_id_cannot_be_written_to_the_sidecar_says_so() -> R
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_database_left_part_way_through_a_write_that_cannot_be_finished_is_reported() -> Result<(), BoxError> {
     use std::os::unix::fs::PermissionsExt;

@@ -59,7 +59,7 @@ async fn a_missing_database_is_rebuilt_from_the_notes_with_its_counters() -> Res
     let vault = noted().await?;
     let server = server(&vault)?;
     let texts = [read(&server, FIRST).await?, read(&server, SECOND).await?];
-    lose(&vault)?;
+    let server = vault.lose_under(server, support::record_notes::server)?;
     assert_lost(&server, "records/database-missing").await?;
     let notes = files(vault.vault.path())?;
 
@@ -419,7 +419,7 @@ async fn a_rebuild_is_logged_and_what_it_took_from_the_notes_is_searched() -> Re
     let server = server(&vault)?;
     let query = json!({"query": "zanzibar"});
     assert_eq!(ok(&server, "query_text", query.clone()).await?["hits"], json!([]));
-    lose(&vault)?;
+    let server = vault.lose_under(server, support::record_notes::server)?;
     let edited = vault.file(FIRST)? + "\nzanzibar\n";
     vault.put(FIRST, &edited)?;
     assert!(!log_of(&vault)?.contains("doctor_resolve"));

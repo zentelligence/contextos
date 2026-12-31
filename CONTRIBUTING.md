@@ -38,6 +38,8 @@ cargo audit
 just licences-check
 ```
 
+On Windows, `cargo fmt --all` stops with `The filename or extension is too long`, because the workspace has more files than one command line can name there. Check each crate you changed instead, with `cargo fmt --package <crate> --check`.
+
 After any dependency change, regenerate the third-party attribution file with `just licences` (it needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) 0.9.2) and commit it with the change; `just licences-check` fails when the file is stale or a dependency's licence is not in `about.toml`'s accepted list.
 
 Or run the full repository gate, including guidance checks:

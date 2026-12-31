@@ -112,7 +112,7 @@ async fn no_base_may_start_a_database_in_the_place_of_a_lost_one() -> Result<(),
     let vault = RecordVault::sqlite()?;
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
-    std::fs::remove_file(vault.database())?;
+    let server = vault.lose_under(server, RecordVault::server)?;
     // A base that has never had records, one that keeps a copy, and the same asked of a server just started.
     declare_games(&vault)?;
     vault.put("memory/films.base", "filters: file.inFolder(\"memory/films\")\n")?;
@@ -144,7 +144,7 @@ async fn a_database_is_not_started_for_a_new_base_when_only_a_stranded_sidecar_s
     let vault = RecordVault::sqlite()?;
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
-    std::fs::remove_file(vault.database())?;
+    drop(vault.lose_under(server, RecordVault::server)?);
     vault.rename(READING, "memory/books.unused")?;
     declare_games(&vault)?;
 

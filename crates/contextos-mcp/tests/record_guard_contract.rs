@@ -87,7 +87,7 @@ async fn no_write_parts_a_base_from_records_whose_database_cannot_be_used() -> R
         let held = vault.file(SIDECAR)?;
         let writes = writes(&vault)?;
         let replaced = replacing(&server, String::new()).await?;
-        let holder = fault.put(&vault.database())?;
+        let (server, holder) = fault.put_under(&vault, server, support::record_notes::server)?;
 
         for (tool, mut arguments, expected) in writes {
             if tool == "fs_write_file" {
@@ -111,7 +111,7 @@ async fn no_write_parts_a_base_from_records_whose_database_cannot_be_used() -> R
 async fn a_write_that_keeps_the_id_is_made_while_the_database_is_lost() -> Result<(), BoxError> {
     let vault = noted().await?;
     let server = server(&vault)?;
-    Fault::Missing.put(&vault.database())?;
+    let server = vault.lose_under(server, support::record_notes::server)?;
 
     let kept = json!({"path": SIDECAR, "patch": {"last_update": "t1"}});
     let result = call(&server, "frontmatter_update", kept).await?;
@@ -150,6 +150,8 @@ async fn an_id_removed_by_hand_once_the_database_is_gone_leaves_a_base_of_notes_
     Ok(())
 }
 
+/// A commit waiting its turn keeps the database open after the server has gone, and Windows removes no file that is.
+#[cfg(unix)]
 #[tokio::test]
 async fn restoring_an_earlier_sidecar_over_a_lost_database_is_refused() -> Result<(), BoxError> {
     let vault = RecordVault::sqlite()?;

@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use contextos_mcp::ContextOsServer;
+
 use super::record_lost::{files, record_state};
 use super::record_vault::{BoxError, RecordVault};
 
@@ -53,6 +55,20 @@ impl Fault {
             }
         }
         Ok(None)
+    }
+
+    /// As [`Self::put`], while `server` runs over `vault`, returning the server to go on with as
+    /// [`RecordVault::lose_under`] does.
+    pub fn put_under(
+        self,
+        vault: &RecordVault,
+        server: ContextOsServer,
+        start: impl FnOnce(&RecordVault) -> Result<ContextOsServer, BoxError>,
+    ) -> Result<(ContextOsServer, Option<rusqlite::Connection>), BoxError> {
+        match self {
+            Self::Missing => Ok((vault.lose_under(server, start)?, None)),
+            Self::Damaged | Self::Locked => Ok((server, self.put(&vault.database())?)),
+        }
     }
 }
 

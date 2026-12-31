@@ -114,6 +114,23 @@ impl RecordVault {
         contextos_records::database_file(self.sqlite.path())
     }
 
+    /// Removes the database while `server` runs, returning the server to go on with. That is the same one, except on
+    /// Windows, where a file that is open cannot be removed: there the server is stopped first, and `start` makes
+    /// the next.
+    pub fn lose_under(
+        &self,
+        server: ContextOsServer,
+        start: impl FnOnce(&Self) -> Result<ContextOsServer, BoxError>,
+    ) -> Result<ContextOsServer, BoxError> {
+        if cfg!(windows) {
+            drop(server);
+            std::fs::remove_file(self.database())?;
+            return start(self);
+        }
+        std::fs::remove_file(self.database())?;
+        Ok(server)
+    }
+
     /// Every base the database registers, as its path, id, role, and whether it holds records, in path order.
     pub fn register(&self) -> Result<Vec<Registered>, BoxError> {
         if !self.database().is_file() {

@@ -3,6 +3,8 @@
 
 mod record_support;
 
+use std::path::PathBuf;
+
 use record_support::{RefusedMove, TestResult, Vault, code};
 
 const RECORD: &str = "memory/readings/2026/r-001.md";
@@ -100,7 +102,7 @@ fn files_that_cannot_go_back_are_named_where_they_are() -> TestResult {
         .ok_or("the move was not refused")?;
 
     let message = error.to_string();
-    let now = vault.disk("config/bases").canonicalize()?;
+    let now: PathBuf = vault.disk("config/bases").components().collect();
     assert!(message.contains("its files are now at"), "{message}");
     assert!(message.contains(&now.display().to_string()), "{message}");
     assert_eq!(code::<()>(Err(error)), Some("fs/left-moved"));

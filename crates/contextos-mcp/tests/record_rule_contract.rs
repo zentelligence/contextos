@@ -131,7 +131,7 @@ async fn a_base_is_not_moved_while_the_database_cannot_record_it() -> Result<(),
     for fault in [Fault::Damaged, Fault::Missing, Fault::Locked] {
         let vault = books(WITHOUT_NOTES).await?;
         let server = server(&vault)?;
-        let holder = fault.put(&vault.database())?;
+        let (server, holder) = fault.put_under(&vault, server, support::record_notes::server)?;
         let held = (vault.file(BASE)?, vault.file(SIDECAR)?);
 
         let request = json!({"source": BASE, "destination": MOVED});

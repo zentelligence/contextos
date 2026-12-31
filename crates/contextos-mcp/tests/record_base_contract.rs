@@ -369,7 +369,7 @@ async fn a_lost_database_is_refused_and_never_replaced() -> Result<(), BoxError>
     let server = vault.server()?;
     ok(&server, "base_record_create", book("next")).await?;
     let before = vault.file("memory/reading.md")?;
-    std::fs::remove_file(vault.database())?;
+    let server = vault.lose_under(server, RecordVault::server)?;
 
     for (server, other) in [(server, "memory/other.md"), (vault.server()?, "memory/another.md")] {
         for (tool, arguments) in [
@@ -616,7 +616,7 @@ async fn a_file_cannot_take_the_place_of_a_record_folder_or_lie_inside_a_record(
         ok(&server, "fs_write_file", json!({"path": path, "content": "x"})).await?;
     }
     // A base whose database cannot be read is left out, and costs other files nothing.
-    std::fs::remove_file(vault.database())?;
+    let server = vault.lose_under(server, RecordVault::server)?;
     ok(
         &server,
         "fs_write_file",

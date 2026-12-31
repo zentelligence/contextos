@@ -118,7 +118,31 @@ impl Readings {
         self.database.records_of(&self.id, &self.columns)
     }
 
+    /// Closes the database, as a rebuild needs on Windows, which replaces no file that is open. What is left finds it
+    /// again.
+    pub(crate) fn closed(self) -> Result<Closed, RecordsError> {
+        self.database.close()?;
+        Ok(Closed {
+            directory: self.directory,
+            id: self.id,
+            columns: self.columns,
+        })
+    }
+
     /// Another connection to the same database, as another process has.
+    pub(crate) fn again(&self) -> Result<VaultDatabase, RecordsError> {
+        open(self.directory.path())
+    }
+}
+
+/// [`Readings`] whose database is open nowhere.
+pub(crate) struct Closed {
+    pub(crate) directory: tempfile::TempDir,
+    pub(crate) id: BaseId,
+    pub(crate) columns: RecordColumns,
+}
+
+impl Closed {
     pub(crate) fn again(&self) -> Result<VaultDatabase, RecordsError> {
         open(self.directory.path())
     }
