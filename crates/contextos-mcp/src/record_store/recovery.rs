@@ -376,7 +376,11 @@ impl VaultRecords {
             if carried {
                 held = rebuild.database().record_paths(&id).map_err(failed)?;
             }
-            kept = rebuild.install(&HostFiles, &id, self.clock.now()).map_err(failed)?;
+            let at = self.clock.now();
+            kept = self
+                .database(root, relative)?
+                .released(|| rebuild.install(&HostFiles, &id, at))
+                .map_err(failed)?;
         }
         // What was held to be said of the lost records no longer holds.
         self.unreported

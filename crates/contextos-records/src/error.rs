@@ -126,7 +126,11 @@ impl RecordsError {
             Self::OutsideFolder { .. } => "Use a path in the folder the base's filters name, and retry.",
             Self::Conflict { .. } => "Read the record again, reapply the change, and retry with its new content_hash.",
             Self::Columns(error) => error.remediation(),
-            Self::Storage { .. } | Self::Folder { .. } | Self::Place { .. } => {
+            Self::Place { .. } => {
+                "Check that the vault's sqlite directory is writable and has free space, stop any other program that has \
+                 bases.sqlite open, such as another contextos server, and retry."
+            }
+            Self::Storage { .. } | Self::Folder { .. } => {
                 "Check that the vault's sqlite directory is writable and has free space, and retry."
             }
         }

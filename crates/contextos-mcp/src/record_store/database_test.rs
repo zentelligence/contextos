@@ -1,4 +1,6 @@
-//! Which database is read after the file has been changed under the one held open.
+//! Which database is read after the file has been changed under the one held open. Windows lets no file that is open be
+//! replaced, and lists no open files as Linux does, so neither can be tried there.
+#![cfg(unix)]
 
 use contextos_records::{Access, VaultDatabase, database_file};
 
@@ -10,6 +12,33 @@ type BoxError = Box<dyn std::error::Error>;
 /// Which opening of the database answered.
 fn opening(database: &Database) -> Result<Option<super::Seen>, RecordIssue> {
     database.with(Access::Change, |held| Ok(held.map(|(_, seen)| seen)))
+}
+
+/// The paths of the files this process has open.
+#[cfg(target_os = "linux")]
+fn open_files() -> Result<Vec<std::path::PathBuf>, BoxError> {
+    Ok(std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .collect())
+}
+
+/// Windows replaces no file that is open, so a rebuild could not put a new database in the place of one held here.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_about_to_be_replaced_is_let_go_and_opened_again_afterwards() -> Result<(), BoxError> {
+    let directory = tempfile::tempdir()?;
+    drop(VaultDatabase::open_or_create(directory.path())?);
+    let file = database_file(directory.path()).canonicalize()?;
+    let database = Database::from(Some(directory.path().to_path_buf()));
+    let first = opening(&database)?.ok_or("there is a database")?;
+    assert!(open_files()?.contains(&file), "the database is not held open");
+
+    let open = database.released(open_files)?;
+    let next = opening(&database)?.ok_or("there is a database")?;
+
+    assert!(!open.contains(&file), "the database is still open");
+    assert_ne!(first.opened, next.opened);
+    Ok(())
 }
 
 /// A restore can put another file in place while an operation is under way on the one that was there.

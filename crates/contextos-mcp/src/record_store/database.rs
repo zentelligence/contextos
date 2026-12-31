@@ -146,6 +146,15 @@ impl Database {
         result
     }
 
+    /// Runs `operation`, which may put another file in the database's place, with the database not open here and not
+    /// opened by another thread meanwhile. Windows replaces no file that is open. `operation` must not use this
+    /// database through [`Self::with`].
+    pub(super) fn released<T>(&self, operation: impl FnOnce() -> T) -> T {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.open = None;
+        operation()
+    }
+
     /// Makes the database if there is none. The caller holds the vault's write lock and has settled that no base's
     /// records are lost by its being absent.
     ///
