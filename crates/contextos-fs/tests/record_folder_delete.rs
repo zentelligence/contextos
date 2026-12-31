@@ -3,9 +3,7 @@
 
 mod record_support;
 
-use std::path::PathBuf;
-
-use record_support::{TestResult, Vault, code, tool};
+use record_support::{TestResult, Vault, code, shown, tool};
 
 const FOLDER: &str = "memory/readings/2026";
 const RECORD: &str = "memory/readings/2026/r-001.md";
@@ -95,8 +93,8 @@ fn a_folder_that_cannot_be_put_back_after_a_refusal_is_named_where_it_now_is() -
         .into_iter()
         .find(|name| name.starts_with(".tmp"))
         .ok_or("no folder is set aside")?;
-    let now: PathBuf = parent.join(aside).join("2026").components().collect();
-    assert!(refused.to_string().contains(&now.display().to_string()), "{refused}");
+    let now = parent.join(aside).join("2026");
+    assert!(refused.to_string().contains(&shown(&now)?), "{refused}");
     assert_eq!(names(&now)?, ["scan.pdf"]);
     assert_eq!(vault.records.paths(), [RECORD]);
     Ok(())

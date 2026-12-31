@@ -559,3 +559,10 @@ pub fn code<T>(result: Result<T, Box<dyn std::error::Error>>) -> Option<&'static
             .map(contextos_fs::FsError::code)
     })
 }
+
+/// `path` as a message shows it: the folder it really is, since a temporary folder can be reached through a link or a
+/// shortened Windows name, without the prefix Windows gives a resolved path.
+pub fn shown(path: &Path) -> std::io::Result<String> {
+    let resolved = path.canonicalize()?.display().to_string();
+    Ok(resolved.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(resolved))
+}
